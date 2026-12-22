@@ -2959,8 +2959,9 @@ pub fn shape_record(b: Bounds, kind: u64) -> Block {
 }
 
 /// A button (§2.5) running `step`, labelled `label`: style 80. The
-/// calculation of the step's part 0 (Perform Script's parameter) goes to
-/// `05/<id>/11/0000`.
+/// calculation of the step's first part holding one (Perform Script's
+/// parameter in part 0, Go to Layout's name in part 5) goes to
+/// `05/<id>/11/<part>`.
 pub fn button_record(
     b: Bounds,
     step: &Step,
@@ -2968,10 +2969,15 @@ pub fn button_record(
 ) -> Result<NewObject, ScriptError> {
     let mut r = common(OBJ_BUTTON, b, 80);
     r.0.push((16, nested(&button_field(step, 0, 8)?)));
+    let calc = step
+        .parts
+        .iter()
+        .find_map(|(n, p)| Some((*n, p.calc.clone()?)));
     Ok(NewObject {
         record: r,
         text: label.map(str::to_string),
-        step_calc: step.parts.get(&0).and_then(|p| p.calc.clone()),
+        step_part: calc.as_ref().map_or(0, |(n, _)| *n),
+        step_calc: calc.map(|(_, c)| c),
         ..NewObject::default()
     })
 }
@@ -3360,8 +3366,11 @@ pub struct NewObject {
     pub record: Block,
     /// `01`: a text object's text or a button's label.
     pub text: Option<String>,
-    /// `11/0000`: a button step's calculation.
+    /// `11/<step_part>`: a button step's calculation.
     pub step_calc: Option<Calc>,
+    /// The step part [`NewObject::step_calc`] belongs to (0: a script
+    /// parameter, 5: Go to Layout's name or number).
+    pub step_part: u16,
     /// `0A`: a portal's sort; its fields join the field index.
     pub sort: Option<Vec<SortEntry>>,
     /// `25`: a portal's filter.
@@ -3703,7 +3712,8 @@ fn add_in(
         name_entry(m, e, n, new, true)?;
     }
     if let Some(c) = &obj.step_calc {
-        put_calc(m, &join(&on, &[&[STEP_CALC], &[0, 0], &[0x05]]), c);
+        let part = obj.step_part.to_be_bytes();
+        put_calc(m, &join(&on, &[&[STEP_CALC], &part, &[0x05]]), c);
     }
     if let Some(c) = &obj.filter {
         put_calc(m, &join(&on, &[&[FILTER]]), c);

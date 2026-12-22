@@ -2407,37 +2407,68 @@ impl App {
         }
         // Parts below the body move down by the extra list rows.
         let shift = |y: f64| if y >= btop + bh { y + extra } else { y };
+        // The navigation parts stay at the window's top and bottom while
+        // the rest scrolls: each one's (top, bottom, kind, offset).
+        use fmp12::layouts::part::{BOTTOM_NAVIGATION, TOP_NAVIGATION};
+        let pins: Vec<(f64, f64, u64, f32)> = layout
+            .parts
+            .iter()
+            .filter(|_| live)
+            .filter_map(|p| {
+                let (a, b) = (shift(p.top) as f32, shift(p.top + p.height) as f32);
+                let dy = match p.kind {
+                    TOP_NAVIGATION => (window.top() - origin.y - a).max(0.0),
+                    BOTTOM_NAVIGATION => window.bottom() - origin.y - b,
+                    _ => return None,
+                };
+                Some((p.top, p.top + p.height, p.kind, dy))
+            })
+            .collect();
+        let pin = |y: f64| pins.iter().find(|x| y >= x.0 && y < x.1).map(|x| x.3);
+        // Everything else is cut at the pinned parts' edges.
+        let mut free = window;
+        for &(a, b, k, dy) in &pins {
+            if k == TOP_NAVIGATION {
+                free.min.y = free.min.y.max(origin.y + shift(b) as f32 + dy);
+            } else {
+                free.max.y = free.max.y.min(origin.y + shift(a) as f32 + dy);
+            }
+        }
+        let full = painter.clone();
+        let painter = painter.with_clip_rect(free);
         for (pi, p) in layout.parts.iter().enumerate() {
             if flowed.contains(&pi) {
                 continue;
             }
+            let pinned = pin(p.top);
+            let (painter, dy) = match pinned {
+                Some(dy) => (&full, dy),
+                None => (&painter, 0.0),
+            };
             if live {
                 let pl = look::resolve(
                     theme.as_ref(),
                     &fmp12::theme::ObjectStyle::parse(&p.style_raw),
                 );
-                if let Some(c) = pl.background {
+                // A pinned part hides what scrolls under it.
+                if let Some(c) = pl.background.or(pinned.map(|_| bg)) {
                     let (top, bottom) = if p.kind == 4 {
                         (p.top.min(flow_top), p.top + p.height + extra)
                     } else {
                         (shift(p.top), shift(p.top + p.height))
                     };
                     let r = Rect::from_min_max(
-                        origin + Vec2::new(0.0, top as f32),
-                        origin + Vec2::new(layout.width as f32, bottom as f32),
+                        origin + Vec2::new(0.0, top as f32 + dy),
+                        origin + Vec2::new(layout.width as f32, bottom as f32 + dy),
                     );
                     painter.rect_filled(r, 0.0, c);
-                    if matches!(
-                        p.kind,
-                        fmp12::layouts::part::TOP_NAVIGATION
-                            | fmp12::layouts::part::BOTTOM_NAVIGATION
-                    ) {
+                    if pinned.is_some() && pl.background.is_some() {
                         let r = Rect::from_x_y_ranges(beyond.clone(), r.y_range());
                         ui.painter().rect_filled(r, 0.0, c);
                     }
                 }
             }
-            let y = origin.y + shift(p.top + p.height) as f32;
+            let y = origin.y + shift(p.top + p.height) as f32 + dy;
             painter.line_segment(
                 [
                     Pos2::new(origin.x, y),
@@ -2486,6 +2517,7 @@ impl App {
                 && ui.ctx().layer_id_at(g) == Some(ui.layer_id())
                 && let p = phone::to_global(ui).inverse() * g
                 && resp.rect.contains(p)
+                && free.contains(p)
             {
                 let y = (p.y - origin.y) as f64;
                 clicked_row = body_y.iter().position(|t| y >= *t && y < t + bh);
@@ -2584,6 +2616,9 @@ impl App {
                 continue;
             }
             let ab = layout.absolute(o);
+            let pinned = pin(ab.top);
+            // A pinned part's objects are not cut by its own edges.
+            ui.set_clip_rect(if pinned.is_some() { window } else { free });
             let in_body = ab.top >= btop && ab.top < btop + bh;
             // In List view an object of the body or of a flowed
             // sub-summary is drawn in each of its part's rows.
@@ -2608,11 +2643,13 @@ impl App {
                     .map(|(i, r)| (i as f64 * bh, *r))
                     .collect()
             } else {
-                vec![(shift(ab.top) - ab.top, record)]
+                let dy = pinned.unwrap_or(0.0) as f64;
+                vec![(shift(ab.top) - ab.top + dy, record)]
             };
             // A portal row's object: its calculations in the row's record.
             let (ct, cto) = prow.map_or((t, layout_to), |w| (w.table, w.to));
             let dx = prow.map_or(0.0, |w| w.dx);
+            let painter = if pinned.is_some() { &full } else { &painter };
             let painter = prow.map_or_else(|| painter.clone(), |w| painter.with_clip_rect(w.clip));
             for (dy, rec) in instances {
                 let r = Rect::from_min_max(
@@ -2924,6 +2961,11 @@ impl App {
                             if let Some(id) = id {
                                 if focused {
                                     self.m8.portal_row = Some((pto, ptable, id));
+                                    // A master-detail row's field entered:
+                                    // its record is the current one.
+                                    if pto == layout_to {
+                                        clicked_row = found.iter().position(|&x| Some(x) == rr);
+                                    }
                                 }
                                 rows_shown.push((pto, ptable, id));
                             }
@@ -3044,6 +3086,7 @@ impl App {
                 }
             }
         }
+        ui.set_clip_rect(window);
         if let Some(i) = clicked_row.filter(|i| *i != pos) {
             self.go_to(i);
         }

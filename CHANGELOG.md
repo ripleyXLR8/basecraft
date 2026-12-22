@@ -136,6 +136,12 @@ issue #1, among others:
   panels.
 - A button with an icon and a plain text label (no label calculation)
   showed its icon without its label in Browse mode.
+- Buttons kept their normal look under the pointer unless their own
+  style had a hover rule; they now take the hover and pressed looks of
+  their theme and named style too (the buttons inside a popover).
+- A narrow button's one-word label was cut between two letters (« Id »
+  drawn « I »); it now runs into the padding when it fits inside the
+  border.
 - File › Save did not add a new file to Recent.
 - An unstored calculation over related fields (such as `Count (
   Related::id )`) with « do not evaluate if all referenced fields are

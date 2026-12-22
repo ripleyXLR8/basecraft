@@ -879,6 +879,11 @@ fn popover_app() -> (App, u64) {
         let c = Value::Color(RED);
         s = with_local_prop(&s, SELF, NORMAL, prop::BORDER_COLOR + i, Some(&c));
     }
+    // Hovered: navy text on white.
+    let hover = crate::look::HOVER;
+    s = with_local_prop(&s, SELF, hover, prop::COLOR, Some(&Value::Color(NAVY)));
+    let fill = Value::Color(WHITE);
+    s = with_local_prop(&s, SELF, hover, prop::BACKGROUND_COLOR, Some(&fill));
     let rules = local_rules(&s).unwrap();
     let named = |name: &str| {
         pb(
@@ -1010,6 +1015,31 @@ fn popover_buttons_draw_icon_label_and_border() {
             .iter()
             .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "Popover")),
         "a hidden title bar was drawn"
+    );
+}
+
+/// Issue #1: under the pointer, a button takes its named style's hover
+/// text and fill colours.
+#[test]
+fn popover_buttons_take_their_hover_look() {
+    let (app, _) = popover_app();
+    let (mut h, _) = open_popover(app);
+    let button = h.get_by_label("Go Sales").rect();
+    h.event(egui::Event::PointerMoved(button.center()));
+    h.run_steps(2);
+    let shapes = painted(&h);
+    let label = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == "Go Sales" => Some(t.fallback_color),
+            _ => None,
+        })
+        .expect("no label drawn");
+    assert_eq!(label, crate::look::color(NAVY), "the hover text colour");
+    assert!(
+        shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+            if r.fill == Color32::WHITE && r.rect.expand(0.5).contains_rect(button.shrink(1.0)))),
+        "no hover fill"
     );
 }
 

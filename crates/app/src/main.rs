@@ -2687,10 +2687,10 @@ impl App {
                     lk
                 };
                 // LAY-04 v1.2 §2.6: the object's own hover, pressed and
-                // focus rules.
+                // focus rules (a button's from its theme and style too).
                 let state_look;
                 let lk = match browse
-                    .then(|| object_state(ui, doc, o, (ct, cto, rec), r))
+                    .then(|| object_state(ui, doc, theme.as_ref(), o, (ct, cto, rec), r))
                     .flatten()
                 {
                     Some((state, style)) => {
@@ -3662,18 +3662,23 @@ fn draw_object(
 
 /// LAY-04 v1.2 §2.6: the state Browse mode draws object `o` in (shown
 /// at `r` for record `rec`), with its style, when its own overrides have
-/// a rule for it: focus (one of its editors, as [`draw_field`] names
-/// them, has the focus), pressed (the mouse button down over it), hover
-/// (the pointer over it).
+/// a rule for it (a button: when `theme`'s or its named style's rules
+/// change its look in it too): focus (one of its editors, as
+/// [`draw_field`] names them, has the focus), pressed (the mouse button
+/// down over it), hover (the pointer over it).
 fn object_state(
     ui: &egui::Ui,
     doc: &Doc,
+    theme: Option<&fmp12::theme::Theme>,
     o: &fmp12::layouts::LayoutObject,
     (t, layout_to, rec): (u32, u32, Option<usize>),
     r: Rect,
 ) -> Option<(u32, fmp12::theme::ObjectStyle)> {
+    use fmp12::layouts::kind;
     let style = fmp12::theme::ObjectStyle::parse(&o.style_raw);
-    let has = |s| look::has_state(&style, s);
+    let button = matches!(o.kind, kind::BUTTON | kind::POPOVER_BUTTON);
+    let has =
+        |s| look::has_state(&style, s) || button && look::state_differs(theme, &style, s);
     if ![look::FOCUS, look::PRESSED, look::HOVER]
         .into_iter()
         .any(has)

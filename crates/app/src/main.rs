@@ -3677,8 +3677,7 @@ fn object_state(
     use fmp12::layouts::kind;
     let style = fmp12::theme::ObjectStyle::parse(&o.style_raw);
     let button = matches!(o.kind, kind::BUTTON | kind::POPOVER_BUTTON);
-    let has =
-        |s| look::has_state(&style, s) || button && look::state_differs(theme, &style, s);
+    let has = |s| look::has_state(&style, s) || button && look::state_differs(theme, &style, s);
     if ![look::FOCUS, look::PRESSED, look::HOVER]
         .into_iter()
         .any(has)

@@ -1043,6 +1043,32 @@ fn popover_buttons_take_their_hover_look() {
     );
 }
 
+/// Issue #1: a one-word label wider than its button's text box but not
+/// than the box inside its border runs into the padding (CSS: a word is
+/// not broken): "Id" is drawn whole, not cut to "I".
+#[test]
+fn narrow_button_keeps_its_short_label_whole() {
+    let (mut app, _) = menu_app();
+    let top = body_top(&app) + 200.0;
+    let step = set_var(&app, "$$x", "1");
+    add(
+        &mut app,
+        button("Id", at(top, 20.0, 20.0, 18.0), None, step),
+    );
+    let h = browse(app);
+    let button = h.get_by_label("Id").rect();
+    let texts: Vec<_> = painted(&h)
+        .into_iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) if button.intersects(t.visual_bounding_rect()) => {
+                Some(t.galley.text().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "Id"), "{texts:?}");
+}
+
 /// The popover's title bar follows its "Show title bar" flag (18.1 bit 2),
 /// not whether it has a title.
 #[test]

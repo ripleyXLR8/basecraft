@@ -2672,8 +2672,15 @@ impl App {
                     }
                     _ => display::Turn::start(&painter, o, r),
                 };
+                // LAY-04 v1.2 §2.6: the object's own hover, pressed and
+                // focus rules (a button's from its theme and style too).
+                let state = browse
+                    .then(|| object_state(ui, doc, theme.as_ref(), o, (ct, cto, rec), r))
+                    .flatten();
                 // LAY-05 v1.2 §2.5: conditional formatting applies in
-                // Find mode too, `Self` being the typed request.
+                // Find mode too, `Self` being the typed request; it stays
+                // on in the state (its rules are the object's own normal
+                // ones, over the theme's and style's state rules).
                 let cond_look;
                 let lk = if (browse || find) && !o.conditions.is_empty() {
                     let v = if find {
@@ -2681,23 +2688,14 @@ impl App {
                     } else {
                         objects::object_value(doc, o, owner(doc))
                     };
-                    cond_look = objects::conditional_look(doc, theme.as_ref(), o, &v, cc);
+                    let s = state.as_ref().map_or(fmp12::theme::NORMAL, |s| s.0);
+                    cond_look = objects::conditional_look(doc, theme.as_ref(), o, &v, cc, s);
+                    &cond_look
+                } else if let Some((s, style)) = &state {
+                    cond_look = look::resolve_in(theme.as_ref(), style, *s);
                     &cond_look
                 } else {
                     lk
-                };
-                // LAY-04 v1.2 §2.6: the object's own hover, pressed and
-                // focus rules (a button's from its theme and style too).
-                let state_look;
-                let lk = match browse
-                    .then(|| object_state(ui, doc, theme.as_ref(), o, (ct, cto, rec), r))
-                    .flatten()
-                {
-                    Some((state, style)) => {
-                        state_look = look::resolve_in(theme.as_ref(), &style, state);
-                        &state_look
-                    }
-                    None => lk,
                 };
                 match o.kind {
                     // Popovers, slide controls, web viewers, charts and

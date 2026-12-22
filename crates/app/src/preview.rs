@@ -264,7 +264,8 @@ pub fn draw(
                 let v = value
                     .clone()
                     .unwrap_or_else(|| calc::Value::text(o.text.clone().unwrap_or_default()));
-                cond_look = crate::objects::conditional_look(doc, theme, o, &v, oc);
+                cond_look =
+                    crate::objects::conditional_look(doc, theme, o, &v, oc, fmp12::theme::NORMAL);
                 &cond_look
             };
             lk.paint_box(&painter, r);

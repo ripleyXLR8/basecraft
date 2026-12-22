@@ -1069,6 +1069,48 @@ fn narrow_button_keeps_its_short_label_whole() {
     assert!(texts.iter().any(|t| t == "Id"), "{texts:?}");
 }
 
+/// Under the pointer, a button keeps its conditional fill over its named
+/// style's hover fill.
+#[test]
+fn hovered_buttons_keep_their_conditional_fill() {
+    use fmp12::layouts::{Condition, MASK_FILL, MASK_ON, op};
+    use fmp12::theme::{NORMAL, SELF, Value, prop, with_local_prop};
+    let (mut app, _) = popover_app();
+    let doc = app.doc.as_mut().unwrap();
+    let names = fmp12::calc::FileNames::load(&doc.file).unwrap();
+    let k = Condition {
+        op: op::FORMULA,
+        calc: Some(fmp12::calc::compile("1", 0, &names).unwrap().tokens),
+        ..Default::default()
+    };
+    let fill = Some(&Value::Color(RED));
+    let style = with_local_prop(&[], SELF, NORMAL, prop::BACKGROUND_COLOR, fill);
+    let k = Condition {
+        format: k.with_style(&style, MASK_ON | MASK_FILL),
+        ..k
+    };
+    let lid = doc.layouts[app.layout].id;
+    let db = doc.db.layouts.iter_mut().find(|l| l.id == lid).unwrap();
+    for l in [&mut doc.layouts[app.layout], db] {
+        for o in l.objects.iter_mut().filter(|o| o.kind == kind::BUTTON) {
+            o.conditions = vec![k.clone()];
+        }
+    }
+    let (mut h, _) = open_popover(app);
+    let button = h.get_by_label("Go Sales").rect();
+    h.event(egui::Event::PointerMoved(button.center()));
+    h.run_steps(2);
+    let fill = |c| {
+        painted(&h).iter().any(|s| {
+            matches!(s, egui::Shape::Rect(r)
+            if r.fill == c && (r.rect.min - button.min).length() < 2.0
+                && (r.rect.max - button.max).length() < 2.0)
+        })
+    };
+    assert!(fill(crate::look::color(RED)), "no conditional fill");
+    assert!(!fill(Color32::WHITE), "the hover fill covers it");
+}
+
 /// The popover's title bar follows its "Show title bar" flag (18.1 bit 2),
 /// not whether it has a title.
 #[test]

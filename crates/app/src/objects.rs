@@ -151,16 +151,18 @@ pub fn request_value(
     calc::Value::text(request.get(&key).cloned().unwrap_or_default())
 }
 
-/// The object's look with its conditional formats applied for `value`.
+/// The object's look in `state` (LAY-04 §2.6) with its conditional
+/// formats applied for `value`.
 pub fn conditional_look(
     doc: &Doc,
     theme: Option<&fmp12::theme::Theme>,
     o: &LayoutObject,
     value: &calc::Value,
     c: print::objects::Context,
+    state: u32,
 ) -> Look {
     let style = print::objects::conditional_style(&doc.db, o, value, c);
-    look::resolve(theme, &fmp12::theme::ObjectStyle::parse(&style))
+    look::resolve_in(theme, &fmp12::theme::ObjectStyle::parse(&style), state)
 }
 
 /// A field's value as its data formats show it, with the negative colour;

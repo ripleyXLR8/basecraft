@@ -2954,16 +2954,22 @@ impl App {
                             jobs.extend(inside.iter().map(|&j| (j, Some(w))));
                             // The row whose field has the focus is the active one.
                             let id = rid;
-                            let focused = toolbar::last_focus(ui.ctx())
+                            let focus = toolbar::last_focus(ui.ctx())
                                 .filter(|f| ui.memory(|m| m.has_focus(f.id)))
-                                .and_then(|f| f.record)
-                                .is_some_and(|f| f.0 == ptable && Some(f.1) == rr);
+                                .filter(|f| {
+                                    f.record.is_some_and(|f| f.0 == ptable && Some(f.1) == rr)
+                                });
                             if let Some(id) = id {
-                                if focused {
+                                if let Some(f) = focus {
                                     self.m8.portal_row = Some((pto, ptable, id));
-                                    // A master-detail row's field entered:
-                                    // its record is the current one.
-                                    if pto == layout_to {
+                                    // A master-detail row's field just entered
+                                    // (not merely still focused, or record
+                                    // navigation would be undone): its record
+                                    // is the current one.
+                                    let entered = f.id.with("entered");
+                                    if pto == layout_to
+                                        && ui.data_mut(|d| d.remove_temp::<bool>(entered)).is_some()
+                                    {
                                         clicked_row = found.iter().position(|&x| Some(x) == rr);
                                     }
                                 }
@@ -4521,6 +4527,7 @@ fn draw_field(
                         // Back after a cancelled OnObjectValidate: no OnObjectEnter.
                         let back = edit_id.with("refocus");
                         if r.gained_focus() {
+                            ui.data_mut(|d| d.insert_temp(edit_id.with("entered"), true));
                             if select_all {
                                 select_all_text(ui.ctx(), edit_id, s.chars().count());
                             }

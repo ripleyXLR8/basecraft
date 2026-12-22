@@ -811,6 +811,14 @@ fn portal_on_own_occurrence_lists_found_set() {
         "the field is not entered"
     );
     assert_eq!(current(&mut h), "Bob");
+    // Ctrl+Down with the row's field still entered moves on.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(
+        current(&mut h),
+        "Cy",
+        "the entered row undid the navigation"
+    );
 }
 
 /// A Top Navigation part stays at the window's top while the body

@@ -498,7 +498,7 @@ impl CustomFunctions {
         for f in &fns {
             out.formulas.insert(f.id, f.formula(&shown));
             // The engine's spelling of field names (`${…}`).
-            let src = fmp12::calc::decompile(&f.tokens, 0, names).unwrap_or_default();
+            let src = fmp12::calc::source(&f.tokens, 0, names).unwrap_or_default();
             let c = calc::CustomFunction::new(&f.name, f.params.clone(), &src, &|n| {
                 fns.iter()
                     .find(|g| g.name.eq_ignore_ascii_case(n))
@@ -636,7 +636,7 @@ impl Database {
                         .and_then(|(k4, _)| fmp12::calc::context(k4))
                         .unwrap_or(0);
                     let source =
-                        stream.and_then(|(_, k5)| fmp12::calc::decompile(k5, context, &names).ok());
+                        stream.and_then(|(_, k5)| fmp12::calc::source(k5, context, &names).ok());
                     // The same node holds a calculated field's formula or an auto-enter calculation.
                     let (calc, auto_calc) = if f.kind() == FieldKind::Calculated {
                         (source, None)
@@ -649,7 +649,7 @@ impl Database {
                         .filter(|_| v.calculation)
                         .and_then(|(k4, k5)| {
                             let to = fmp12::calc::context(k4).unwrap_or(context);
-                            fmp12::calc::decompile(k5, to, &names).ok()
+                            fmp12::calc::source(k5, to, &names).ok()
                         });
                     Field {
                         id: *id,
@@ -1871,7 +1871,7 @@ impl Database {
                 .map(|f| (f.id, f.name.clone()))
                 .collect(),
         };
-        fmp12::calc::decompile(tokens, to, &names)
+        fmp12::calc::source(tokens, to, &names)
             .map_err(|e| calc::EvalError::new(calc::error::code::GENERIC, e.to_string()))
     }
 

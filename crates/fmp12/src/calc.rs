@@ -234,8 +234,17 @@ fn spaced(toks: Vec<Tok>) -> Vec<Tok> {
     out
 }
 
-/// Decompiles a source form. `context` is the calculation's table occurrence.
+/// Decompiles a source form as FileMaker shows it (a line break typed
+/// inside quotes reads `¶`). `context` is the calculation's table occurrence.
 pub fn decompile(b: &[u8], context: u32, names: &dyn Names) -> Result<String, CalcError> {
+    fmformula::decode(b, Form::Source)
+        .and_then(|t| fmformula::shown_text(&spaced(t), loc(), &Shown { names, context }))
+        .map_err(CalcError)
+}
+
+/// [`decompile`] for evaluation: the text means exactly what is stored
+/// (a line break typed inside quotes stays U+E004, evaluated as a space).
+pub fn source(b: &[u8], context: u32, names: &dyn Names) -> Result<String, CalcError> {
     fmformula::decode(b, Form::Source)
         .and_then(|t| fmformula::source_text(&spaced(t), loc(), &Shown { names, context }))
         .map_err(CalcError)
@@ -447,6 +456,14 @@ mod tests {
         // $x & "y", from a Set Variable step
         let b = hex("1a027e220c13017a00500c13017a0013012300");
         assert_eq!(decompile(&b, 0, &N).unwrap(), "$x & \"y\"");
+    }
+
+    #[test]
+    fn typed_line_break_shows_as_pilcrow() {
+        // "a<line break>b": shown `¶`, evaluated from U+E004.
+        let b = hex("13033b4132de3800");
+        assert_eq!(decompile(&b, 0, &N).unwrap(), "\"a¶b\"");
+        assert_eq!(source(&b, 0, &N).unwrap(), "\"a\u{E004}b\"");
     }
 
     #[test]

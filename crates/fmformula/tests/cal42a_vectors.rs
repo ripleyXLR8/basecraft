@@ -572,6 +572,10 @@ fn line_break_in_text_literal() -> R {
     let toks = decode(&k5, Form::Source)?;
     assert_eq!(encode(&toks, Form::Source)?, k5);
     assert_eq!(encode(&exec_of_source(&toks, &[])?, Form::Exec)?, k6);
+    // Shown with a pilcrow; the stored text keeps U+E004 and compiles back.
+    assert_eq!(shown_text(&toks, loc(), &names())?, "\"a¶b\"");
+    let kept = source_text(&toks, loc(), &names())?;
+    assert_eq!(compile(&kept, loc(), &names())?.source, k5);
     let e = cal01::parse("\"a\u{E004}b\"", loc(), &MemoryContext::default()).unwrap();
     assert_eq!(eval(&e), "a b");
     Ok(())

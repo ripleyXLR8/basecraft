@@ -1198,7 +1198,12 @@ impl Engine {
         let (pto, shown) = portal
             .portal
             .map_or((0, (1, 1)), |p| ((p.0 & 0xFFF) as u32, (p.1, p.2)));
-        let related = rec.map_or(Vec::new(), |r| db.related(to, r, pto));
+        // A portal on the layout's own occurrence lists the found set.
+        let related = match rec {
+            Some(_) if pto == to => w.found.clone(),
+            Some(r) => db.related(to, r, pto),
+            None => Vec::new(),
+        };
         Ok((pto, related, shown))
     }
 
@@ -1212,7 +1217,7 @@ impl Engine {
     ) -> Result<Flow, u32> {
         use fmstore::runtime::foundsteps::Dest;
         self.commit(host)?;
-        let (_, related, (rows, first)) = self.active_portal_rows(host)?;
+        let (pto, related, (rows, first)) = self.active_portal_rows(host)?;
         let reach = navsteps::reachable(first, rows, related.len());
         let to = match s.arg {
             1 => Dest::First,
@@ -1238,7 +1243,18 @@ impl Engine {
             }
             return Err(error::RECORD_MISSING);
         };
-        host.window().portal_row = row as usize;
+        let (_, to, _) = Self::context(host);
+        let w = host.window();
+        w.portal_row = row as usize;
+        // A master-detail row's record becomes the current one.
+        if pto == to
+            && let Some(i) = (row as usize)
+                .checked_sub(1)
+                .and_then(|i| related.get(i))
+                .and_then(|r| w.found.iter().position(|x| x == r))
+        {
+            w.current = i;
+        }
         Ok(Flow::Next)
     }
 

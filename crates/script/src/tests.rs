@@ -1641,6 +1641,58 @@ fn v13_layout_cases() {
     assert_eq!(h.db.value(T, 0, CITY).to_text(), "Paris");
 }
 
+/// Go to Portal Row on a portal of the layout's own occurrence (a
+/// master-detail list): its rows are the found set, and the row reached
+/// is the current record.
+#[test]
+fn go_to_portal_row_master_detail() {
+    use fmp12::layouts::LayoutObject;
+    use fmp12::schema::DataType;
+    use fmp12::schema_edit::FieldSpec;
+    let mut file =
+        fmp12::File::from_bytes(fmp12::schema_edit::new_file("Clients").unwrap()).unwrap();
+    let mut db = Database::load(&file).unwrap();
+    let t = db.tables[0].id;
+    let name = db
+        .add_field(&mut file, t, &FieldSpec::new("Name", DataType::Text))
+        .unwrap();
+    for n in ["Ada", "Bob", "Cy"] {
+        let r = db.new_record(t).unwrap();
+        db.set_values(t, r, &[(name, n.into())]);
+    }
+    let cto = db
+        .occurrences
+        .iter()
+        .find(|o| o.name == "Clients")
+        .unwrap()
+        .id;
+    let layout = db.layouts.iter().find(|l| l.name == "Clients").unwrap().id;
+    let l = db.layouts.iter_mut().find(|l| l.id == layout).unwrap();
+    l.objects = vec![LayoutObject {
+        id: 1,
+        portal: Some((cto as u64, 3, 1)),
+        ..Default::default()
+    }];
+    let win = Window::new(&db, layout);
+    let mut h = TestHost {
+        db,
+        win,
+        answers: VecDeque::new(),
+        dialogs: Vec::new(),
+        errors: Vec::new(),
+    };
+    let mut e = Engine::new(vec![]);
+    let last = Step {
+        arg: 2,
+        ..step(id::GO_TO_PORTAL_ROW, StepParams::default())
+    };
+    assert_eq!(e.run_step(&mut h, &last).last_error, 0);
+    assert_eq!((h.win.portal_row, h.win.current), (3, 2));
+    let first = Step { arg: 1, ..last };
+    assert_eq!(e.run_step(&mut h, &first).last_error, 0);
+    assert_eq!((h.win.portal_row, h.win.current), (1, 0));
+}
+
 /// Clients (Id, Name, Rp with 3 repetitions) and Invoices (ClientId,
 /// Note); the Clients layout shows Name at the top and the bottom, `rpB`
 /// (Rp's repetition 2 only) and, on a tab panel, a portal of Invoices

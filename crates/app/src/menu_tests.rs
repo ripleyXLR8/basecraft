@@ -879,6 +879,11 @@ fn popover_app() -> (App, u64) {
         let c = Value::Color(RED);
         s = with_local_prop(&s, SELF, NORMAL, prop::BORDER_COLOR + i, Some(&c));
     }
+    // Hovered: navy text on white.
+    let hover = crate::look::HOVER;
+    s = with_local_prop(&s, SELF, hover, prop::COLOR, Some(&Value::Color(NAVY)));
+    let fill = Value::Color(WHITE);
+    s = with_local_prop(&s, SELF, hover, prop::BACKGROUND_COLOR, Some(&fill));
     let rules = local_rules(&s).unwrap();
     let named = |name: &str| {
         pb(
@@ -1011,6 +1016,99 @@ fn popover_buttons_draw_icon_label_and_border() {
             .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "Popover")),
         "a hidden title bar was drawn"
     );
+}
+
+/// Issue #1: under the pointer, a button takes its named style's hover
+/// text and fill colours.
+#[test]
+fn popover_buttons_take_their_hover_look() {
+    let (app, _) = popover_app();
+    let (mut h, _) = open_popover(app);
+    let button = h.get_by_label("Go Sales").rect();
+    h.event(egui::Event::PointerMoved(button.center()));
+    h.run_steps(2);
+    let shapes = painted(&h);
+    let label = shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == "Go Sales" => Some(t.fallback_color),
+            _ => None,
+        })
+        .expect("no label drawn");
+    assert_eq!(label, crate::look::color(NAVY), "the hover text colour");
+    assert!(
+        shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r)
+            if r.fill == Color32::WHITE && r.rect.expand(0.5).contains_rect(button.shrink(1.0)))),
+        "no hover fill"
+    );
+}
+
+/// Issue #1: a one-word label wider than its button's text box but not
+/// than the box inside its border runs into the padding (CSS: a word is
+/// not broken): "Id" is drawn whole, not cut to "I".
+#[test]
+fn narrow_button_keeps_its_short_label_whole() {
+    let (mut app, _) = menu_app();
+    let top = body_top(&app) + 200.0;
+    let step = set_var(&app, "$$x", "1");
+    add(
+        &mut app,
+        button("Id", at(top, 20.0, 20.0, 18.0), None, step),
+    );
+    let h = browse(app);
+    let button = h.get_by_label("Id").rect();
+    let texts: Vec<_> = painted(&h)
+        .into_iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) if button.intersects(t.visual_bounding_rect()) => {
+                Some(t.galley.text().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "Id"), "{texts:?}");
+}
+
+/// Under the pointer, a button keeps its conditional fill over its named
+/// style's hover fill.
+#[test]
+fn hovered_buttons_keep_their_conditional_fill() {
+    use fmp12::layouts::{Condition, MASK_FILL, MASK_ON, op};
+    use fmp12::theme::{NORMAL, SELF, Value, prop, with_local_prop};
+    let (mut app, _) = popover_app();
+    let doc = app.doc.as_mut().unwrap();
+    let names = fmp12::calc::FileNames::load(&doc.file).unwrap();
+    let k = Condition {
+        op: op::FORMULA,
+        calc: Some(fmp12::calc::compile("1", 0, &names).unwrap().tokens),
+        ..Default::default()
+    };
+    let fill = Some(&Value::Color(RED));
+    let style = with_local_prop(&[], SELF, NORMAL, prop::BACKGROUND_COLOR, fill);
+    let k = Condition {
+        format: k.with_style(&style, MASK_ON | MASK_FILL),
+        ..k
+    };
+    let lid = doc.layouts[app.layout].id;
+    let db = doc.db.layouts.iter_mut().find(|l| l.id == lid).unwrap();
+    for l in [&mut doc.layouts[app.layout], db] {
+        for o in l.objects.iter_mut().filter(|o| o.kind == kind::BUTTON) {
+            o.conditions = vec![k.clone()];
+        }
+    }
+    let (mut h, _) = open_popover(app);
+    let button = h.get_by_label("Go Sales").rect();
+    h.event(egui::Event::PointerMoved(button.center()));
+    h.run_steps(2);
+    let fill = |c| {
+        painted(&h).iter().any(|s| {
+            matches!(s, egui::Shape::Rect(r)
+            if r.fill == c && (r.rect.min - button.min).length() < 2.0
+                && (r.rect.max - button.max).length() < 2.0)
+        })
+    };
+    assert!(fill(crate::look::color(RED)), "no conditional fill");
+    assert!(!fill(Color32::WHITE), "the hover fill covers it");
 }
 
 /// The popover's title bar follows its "Show title bar" flag (18.1 bit 2),

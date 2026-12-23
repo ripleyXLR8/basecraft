@@ -17,6 +17,7 @@ use crate::look::Look;
 const OVAL: u64 = 7;
 const LINE: u64 = 4;
 const PORTAL: u64 = 9;
+const BUTTON: u64 = 10;
 
 /// A font as both egui and the display list see it: the same face.
 pub struct Font {
@@ -159,6 +160,22 @@ pub fn render(
     // LAY-09 v1.7 §2.5 (P09): without bit 02 a text read from a file
     // stays on one line; BaseCraft's own (no 7.1) wraps as before.
     st.one_line = o.wraps() == Some(false);
+    // A button's one-word label too wide for its text box runs into the
+    // padding, centred on it (CSS: a word is not broken), as long as it
+    // fits inside the border; LAY-08 would cut it ("Id" drawn "I").
+    if let (BUTTON, Some(t), Some(tt)) = (o.kind, text, fonts.first())
+        && !t.is_empty()
+        && !t.contains(char::is_whitespace)
+    {
+        let run = pdf::Run::new(t, 0, st.size);
+        let w: f64 = t.chars().map(|c| pdf::run_advance(tt, &run, c)).sum();
+        let inner = f64::from(r.width()) - 2.0 * st.border.map_or(0.0, |b| b.width);
+        let over = w - (inner - st.pad_left - st.pad_right);
+        if over > 0.0 && w <= inner {
+            st.pad_left = (st.pad_left - over / 2.0).max(0.0);
+            st.pad_right = inner - w - st.pad_left;
+        }
+    }
     // LAY-02 §2.6: the vertical scroll bar (0x01), not when it only shows
     // while scrolling (0x100).
     {

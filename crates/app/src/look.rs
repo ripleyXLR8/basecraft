@@ -169,9 +169,21 @@ pub const PRESSED: u32 = fmstore::themes::STATE_PRESSED as u32;
 pub const FOCUS: u32 = fmstore::themes::STATE_FOCUS as u32;
 pub const PLACEHOLDER: u32 = fmstore::themes::STATE_PLACEHOLDER as u32;
 
+/// Whether `state` changes how `style` looks under `theme`, by a rule of
+/// any layer (the theme's default, the named style, the object's own):
+/// buttons' hover and pressed looks ([`has_state`] for other objects).
+pub fn state_differs(theme: Option<&Theme>, style: &ObjectStyle, state: u32) -> bool {
+    theme.is_some_and(|th| {
+        [SELF, TEXT, INNER_BORDER, fmp12::theme::ICON]
+            .into_iter()
+            .any(|e| th.resolve(style, e, state) != th.resolve(style, e, NORMAL))
+    })
+}
+
 /// Whether the object's own overrides have a rule for `state`.
-// ponytail: only an object's own state rules switch its look, so Claris
-// themes' hover / pressed rules stay undrawn; widen when they are wanted.
+// ponytail: other than buttons ([`state_differs`]), only an object's own
+// state rules switch its look, so Claris themes' field hover rules stay
+// undrawn; widen when they are wanted.
 pub fn has_state(style: &ObjectStyle, state: u32) -> bool {
     style
         .local

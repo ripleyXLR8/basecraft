@@ -967,9 +967,21 @@ fn o07() -> R {
         || format!("{s:?}"),
     )?;
     check(
-        ob.step_calc == Some(abc) && ob.text.as_deref() == Some("Lancer"),
+        ob.step_calc.as_ref() == Some(&abc) && ob.text.as_deref() == Some("Lancer"),
         || format!("{ob:?}"),
     )?;
+    // Go to Layout by name keeps its calculation in part 5: read back too.
+    let go = fmstore::scripts::go_to_layout_by_name(abc.clone());
+    let go = e(button_record(b(240.0, 10.0, 270.0, 140.0), &go, None))?;
+    let gid = e(add_object(&mut f, id, go, Place::Auto, WHO, lay()))?;
+    is(
+        &f,
+        &format!("04/05/{id:02X}/05/{gid:02X}/11/0005/05/05"),
+        Some("13 03 3B 38 39 00"),
+    )?;
+    let o2 = e(read_objects(&f, id))?;
+    let got = o2.get(gid).and_then(|g| g.step_calc.clone());
+    check(got == Some(abc), || format!("{got:?}"))?;
     // v1.3: field 16 is stored with the tag `82 01`.
     let enc = ob.record.encode();
     let f16 = ob.record.bytes(16).ok_or("16")?;

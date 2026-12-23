@@ -1192,3 +1192,47 @@ fn popover_title_bar_follows_its_flag() {
         "no title bar"
     );
 }
+
+/// Issue #1: a single button whose own step is Go to Layout by name
+/// calculation (parameter 5, as FileMaker stores it), written to the file
+/// and opened again, goes to that layout when clicked in Browse mode.
+#[test]
+fn issue1_button_goes_to_layout_by_name() {
+    use fmstore::layouts as fl;
+    let (app, _) = menu_app();
+    let d = app.doc.as_ref().unwrap();
+    let lid = d.layouts[app.layout].id;
+    let top = body_top(&app);
+    let source = compile(&app, "\"Me\" & \"nu\"").0;
+    let exec = fmp12::calc::compiled(&source).unwrap();
+    let step = fmstore::scripts::go_to_layout_by_name(fmstore::scripts::Calc { source, exec });
+    let b = fl::Bounds {
+        top: top + 20.0,
+        left: 20.0,
+        bottom: top + 50.0,
+        right: 140.0,
+    };
+    let go = fl::button_record(b, &step, Some("Go Menu")).unwrap();
+    let mut bytes = d.file.bytes().to_vec();
+    let who = fmp12::save::AUTHOR;
+    fl::add_object(
+        &mut bytes,
+        lid,
+        go,
+        fl::Place::Auto,
+        who,
+        Default::default(),
+    )
+    .unwrap();
+    let mut app = App::default();
+    app.open("Menu".into(), bytes);
+    let doc = app.doc.as_ref().unwrap();
+    app.layout = doc.layouts.iter().position(|l| l.id == lid).unwrap();
+    let menu = doc.layouts.iter().position(|l| l.name == "Menu").unwrap();
+    let mut h = browse(app);
+    let at = buttons(&h, "Go Menu");
+    assert_eq!(at.len(), 1);
+    click_at(&mut h, at[0]);
+    h.run_steps(2);
+    assert_eq!(h.state().layout, menu, "the button went nowhere");
+}

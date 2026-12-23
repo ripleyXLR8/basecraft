@@ -450,7 +450,7 @@ impl App {
     /// standard menu's name.
     fn menu_title_text(&self, m: &mn::Menu) -> String {
         match (&m.title, self.doc.as_ref()) {
-            (Some(c), Some(d)) => crate::design::objects::calc_text(d, &c.source),
+            (Some(c), Some(d)) => crate::design::objects::calc_shown(d, &c.source),
             _ => mn::standard_base(m.base())
                 .map_or("", |b| b.name)
                 .to_string(),

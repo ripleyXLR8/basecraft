@@ -551,7 +551,25 @@ fn unquote(s: &str) -> &str {
 /// The formula text FileMaker shows for `05` (§2.1): numbers canonical with
 /// the locale's decimal separator, names through `names`, functions by
 /// their English name (🔸 the French application shows French names).
+///
+/// A line break typed inside quotes (U+E004) stays as is, so the text
+/// compiles back to the same `05`; [`shown_text`] shows it as `¶`.
 pub fn source_text(toks: &[Tok], loc: &LocaleElements, names: &dyn Names) -> Result<String, Error> {
+    text_of(toks, loc, names, false)
+}
+
+/// [`source_text`] as FileMaker displays it (Specify Calculation, script
+/// steps, Data Viewer): a line break typed inside quotes shows as `¶`.
+pub fn shown_text(toks: &[Tok], loc: &LocaleElements, names: &dyn Names) -> Result<String, Error> {
+    text_of(toks, loc, names, true)
+}
+
+fn text_of(
+    toks: &[Tok],
+    loc: &LocaleElements,
+    names: &dyn Names,
+    shown: bool,
+) -> Result<String, Error> {
     let mut s = String::new();
     for t in toks {
         match t {
@@ -565,6 +583,7 @@ pub fn source_text(toks: &[Tok], loc: &LocaleElements, names: &dyn Names) -> Res
                             s.push(c);
                         }
                         '\r' => s.push('¶'),
+                        '\u{E004}' if shown => s.push('¶'),
                         c => s.push(c),
                     }
                 }

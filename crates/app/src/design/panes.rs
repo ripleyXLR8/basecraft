@@ -1366,7 +1366,7 @@ impl Designer {
         calc_box(ui, r, t("Calculation"), calc_on);
         let cur = (obj.entry_calc.as_ref())
             .filter(|_| calc_on)
-            .map(|c| super::objects::calc_text(doc, c))
+            .map(|c| super::objects::calc_shown(doc, c))
             .unwrap_or_default();
         ui.painter_at(r).text(
             r.left_center() + egui::vec2(3.0, 0.0),

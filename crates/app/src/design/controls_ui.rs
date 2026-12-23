@@ -890,7 +890,7 @@ impl Designer {
                                 ui.label(
                                     parameter
                                         .as_ref()
-                                        .map(|c| super::objects::calc_text(doc, &c.0))
+                                        .map(|c| super::objects::calc_shown(doc, &c.0))
                                         .unwrap_or_default(),
                                 );
                                 // LAY-02 v1.14 §2.5: *Options*, collapsed.

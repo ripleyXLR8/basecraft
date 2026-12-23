@@ -136,6 +136,28 @@ fn added_table_and_fields_read_back() {
     assert_eq!(key.auto_enter.calculation.as_deref(), Some("Get ( UUID )"));
 }
 
+/// A line break typed inside quotes (U+E004, evaluated as a space) stays
+/// U+E004 when another option of the field changes: it is not rewritten
+/// as a real line break.
+#[test]
+fn rename_keeps_typed_line_break() {
+    let (f, t) = people();
+    let mut ed = Editor::open(&f).unwrap();
+    let id = ed
+        .add_field(
+            t,
+            &FieldSpec::calculated("Gap", DataType::Text, "\"a\u{E004}b\""),
+        )
+        .unwrap();
+    ed.rename_field(t, id, "Gap 2").unwrap();
+    let spec = ed.field_spec(t, id).unwrap();
+    assert!(
+        matches!(spec.field_type, FieldType::Calculated { ref formula, .. } if formula == "\"a\u{E004}b\""),
+        "{:?}",
+        spec.field_type
+    );
+}
+
 #[test]
 fn rename_and_delete() {
     let (f, t) = people();

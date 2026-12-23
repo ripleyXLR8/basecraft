@@ -162,7 +162,7 @@ use crate::stream::{FullKey, Key};
 use crate::tables::{
     Author, ENTRIES, HEADER, Items, Meta, NAME, TableError, commit, get, get_text, id_value, items,
     join, key_number, marker, new_uid, parse_id_value, parse_key_number, read_cat, read_meta,
-    remove_under, set_text, touch,
+    remove_under, set_text, touch, under,
 };
 use crate::tree::{ItemKey, ItemKind};
 use crate::update::Layout as Storage;
@@ -1603,8 +1603,8 @@ pub struct Object {
     pub portal: Option<Portal>,
     /// A button's step (16.3).
     pub step: Option<Step>,
-    /// `05/<id>/11/0000`: the button step's calculation (a script
-    /// parameter).
+    /// `05/<id>/11/<part>`: the button step's calculation (a script
+    /// parameter in part 0, Go to Layout's name or number in part 5).
     pub step_calc: Option<Calc>,
     /// `05/<id>/0A`: a portal's sort.
     pub sort: Option<Vec<SortEntry>>,
@@ -1941,7 +1941,14 @@ fn object_of(rec: &[u8], m: &Items, e: &[Key]) -> Result<Object, ScriptError> {
         field,
         portal,
         step: r.block(16).and_then(|b| step_of(&b.block(3)?)),
-        step_calc: calc_at(m, &join(&on, &[&[STEP_CALC], &[0, 0], &[0x05]])),
+        // The first step part holding one (as `button_record` writes it).
+        step_calc: {
+            let sc = join(&on, &[&[STEP_CALC]]);
+            under(m, &sc).find_map(|(k, _)| {
+                (k.full.get(sc.len() + 1)? == &[0x05]).then_some(())?;
+                calc_at(m, &k.full[..sc.len() + 2])
+            })
+        },
         sort: get(m, join(&on, &[&[SORT]])).and_then(|v| sort_of(v)),
         filter: calc_at(m, &join(&on, &[&[FILTER]])),
         shape: r.block(9).and_then(|s| s.int(1)),

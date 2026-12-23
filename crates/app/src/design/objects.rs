@@ -828,6 +828,12 @@ pub(crate) fn calc_text(doc: &Doc, tokens: &[u8]) -> String {
     fmp12::calc::decompile(tokens, 0, &names(doc)).unwrap_or_default()
 }
 
+/// [`calc_text`] for display only (a line break typed inside quotes reads
+/// `¶`): never compile it back.
+pub(crate) fn calc_shown(doc: &Doc, tokens: &[u8]) -> String {
+    fmp12::calc::shown(tokens, 0, &names(doc)).unwrap_or_default()
+}
+
 /// The data type of the field object `o` shows; text for other objects.
 fn field_type(doc: &Doc, o: Option<&LayoutObject>) -> DataType {
     o.and_then(|o| o.field)
@@ -3955,7 +3961,7 @@ pub(super) fn paint(
             let url = o
                 .url
                 .as_ref()
-                .map(|t| calc_text(doc, t))
+                .map(|t| calc_shown(doc, t))
                 .unwrap_or_default();
             // The address stays inside the box, as in Browse mode.
             painter.with_clip_rect(r.shrink(4.0)).text(

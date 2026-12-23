@@ -797,10 +797,73 @@ fn portal_on_own_occurrence_lists_found_set() {
     let at = egui::pos2(row("Cy").right() + 150.0, ys[2]);
     click_at(&mut h, at);
     h.run_steps(2);
-    let st = h.state_mut();
-    let r = st.current_record().unwrap();
-    let db = &st.doc.as_ref().unwrap().db;
-    assert_eq!(db.value(c, r, name).to_text(), "Cy");
+    let current = |h: &mut Harness<'_, App>| {
+        let st = h.state_mut();
+        let r = st.current_record().unwrap();
+        st.doc.as_ref().unwrap().db.value(c, r, name).to_text()
+    };
+    assert_eq!(current(&mut h), "Cy");
+    // A click into row 2's field enters it and makes Bob current.
+    click_at(&mut h, row("Bob").center());
+    h.run_steps(2);
+    assert!(
+        h.ctx.memory(|m| m.focused()).is_some(),
+        "the field is not entered"
+    );
+    assert_eq!(current(&mut h), "Bob");
+    // Ctrl+Down with the row's field still entered moves on.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::ArrowDown);
+    h.run_steps(2);
+    assert_eq!(
+        current(&mut h),
+        "Cy",
+        "the entered row undid the navigation"
+    );
+}
+
+/// A Top Navigation part stays at the window's top while the body
+/// scrolls: its button is where it was.
+#[test]
+fn top_navigation_stays_while_body_scrolls() {
+    let (mut app, _) = menu_app();
+    let l = &mut app.doc.as_mut().unwrap().layouts[app.layout];
+    let mut body = l.parts.iter().find(|p| p.kind == 4).unwrap().clone();
+    let mut nav = body.clone();
+    (nav.id, nav.kind, nav.top, nav.height) = (0, fmp12::layouts::part::TOP_NAVIGATION, 0.0, 60.0);
+    (body.top, body.height) = (60.0, 3000.0);
+    l.parts = vec![nav, body];
+    l.objects.clear();
+    let beep = Step::new(id::BEEP);
+    add(
+        &mut app,
+        button("Nav", at(10.0, 20.0, 30.0, 120.0), None, beep.clone()),
+    );
+    add(
+        &mut app,
+        button("Deep", at(1500.0, 20.0, 30.0, 120.0), None, beep),
+    );
+    let mut h = browse(app);
+    let origin = |h: &Harness<'_, App>| -> egui::Pos2 {
+        h.ctx
+            .data(|d| d.get_temp(egui::Id::NULL.with("bc_browse_origin")))
+            .unwrap()
+    };
+    let (o0, nav0) = (origin(&h), buttons(&h, "Nav")[0]);
+    h.event(egui::Event::PointerMoved(egui::pos2(500.0, 500.0)));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -600.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(6);
+    assert!(origin(&h).y < o0.y - 100.0, "the body did not scroll");
+    assert_eq!(
+        buttons(&h, "Nav"),
+        vec![nav0],
+        "the navigation part scrolled"
+    );
 }
 
 /// Protocol-buffer length-delimited field `f` holding `b`.

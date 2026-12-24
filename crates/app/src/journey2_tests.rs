@@ -661,23 +661,20 @@ fn journey_styled_text() {
     );
     assert!(j.app().app15.color.is_some(), "no « Color » dialog");
     // The fourth basic colour, then OK.
-    // The swatches have no names: the fourth 20 × 16 box.
-    let sw =
-        j.h.root()
-            .query_all(egui_kittest::kittest::by())
-            .filter_map(|n| n.accesskit_node().bounding_box())
-            .filter(|b| (b.width() - 20.0).abs() < 0.5 && (b.height() - 16.0).abs() < 0.5)
-            .nth(3)
-            .expect("the basic colours");
-    press(
-        &mut j.h,
-        egui::pos2(
-            ((sw.x0 + sw.x1) / 2.0) as f32,
-            ((sw.y0 + sw.y1) / 2.0) as f32,
-        ),
-    );
+    // Every control of the dialog is named (the layout behind is not its).
+    let bad = crate::ui_tests::unnamed(&j.h);
+    let bad: Vec<_> = (bad.iter())
+        .filter(|b| !b.contains("Bonjour") && !b.contains("[0.0 "))
+        .collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    let fourth = if crate::i18n::french() {
+        "Couleur de base 4 (#00FF80)"
+    } else {
+        "Basic color 4 (#00FF80)"
+    };
+    assert!(j.click(fourth), "the basic colours");
     let rgb = j.app().app15.color.as_ref().unwrap().rgb;
-    assert_ne!(rgb, [0, 0, 0], "no basic colour picked");
+    assert_eq!(rgb, [0, 255, 128]);
     assert!(j.click("OK"), "Color's OK");
     // A click on the layout outside the field commits the record.
     let at = j.field_box("Nom").unwrap();

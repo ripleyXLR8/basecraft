@@ -1077,17 +1077,17 @@ const TIME_PARTS: [(TimeStyle, u8); 6] = [
     (TimeStyle::S, 4),
 ];
 
-/// A combo box over `values` named `name(i)`; `v` changes only when one
+/// A combo box `caption` over `values`, shown `name(i)`; `v` changes only when one
 /// is picked (a value outside the list is kept).
 fn pick<T: PartialEq + Copy>(
     ui: &mut egui::Ui,
-    salt: &str,
+    (salt, caption): (&str, &str),
     values: &[T],
     v: &mut T,
     name: impl Fn(usize) -> String,
 ) {
     let cur = values.iter().position(|x| x == v);
-    egui::ComboBox::from_id_salt(salt)
+    let r = egui::ComboBox::from_id_salt(salt)
         .selected_text(cur.map(&name).unwrap_or_default())
         .show_ui(ui, |ui| {
             for (i, x) in values.iter().enumerate() {
@@ -1096,6 +1096,7 @@ fn pick<T: PartialEq + Copy>(
                 }
             }
         });
+    crate::chrome::named(r.response, caption);
 }
 
 const DATE_ELEMENTS: [&str; 11] = [
@@ -1113,13 +1114,14 @@ const DATE_ELEMENTS: [&str; 11] = [
 ];
 const PADS: [&str; 3] = ["None", "Leading zero", "Leading space"];
 
-fn char_edit(ui: &mut egui::Ui, c: &mut char) -> bool {
+fn char_edit(ui: &mut egui::Ui, name: &str, c: &mut char) -> bool {
     let mut s = if *c == '\0' {
         String::new()
     } else {
         c.to_string()
     };
     let r = ui.add(egui::TextEdit::singleline(&mut s).desired_width(24.0));
+    let r = crate::chrome::named(r, name);
     if r.changed() {
         *c = s.chars().next().unwrap_or('\0');
         return true;
@@ -1439,7 +1441,7 @@ impl Designer {
                         .find(|n| Some(n.0) == v)
                         .map_or(tr("<None>").to_string(), |n| n.1.clone())
                 };
-                egui::ComboBox::from_id_salt("bar_active")
+                let r = egui::ComboBox::from_id_salt("bar_active")
                     .selected_text(shown(sel))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut sel, None, tr("<None>"));
@@ -1447,6 +1449,7 @@ impl Designer {
                             ui.selectable_value(&mut sel, Some(*id), n);
                         }
                     });
+                crate::chrome::named(r.response, tr("Active segment"));
                 if sel != o.selected {
                     self.touch("bar_active");
                     if let Some(x) = self.object_mut(o.id) {
@@ -2261,9 +2264,19 @@ impl Designer {
         set: fn(&mut LayoutObject, Option<Vec<u8>>),
     ) {
         let Some(o) = self.object(id) else { return };
+        let popover = o.kind == kind::POPOVER;
         let cur = get(o).map(|t| calc_text(doc, t)).unwrap_or_default();
         let buf = self.extra.calcs.entry((id, slot)).or_insert(cur);
         let r = ui.add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY));
+        let name = match slot {
+            "tooltip" => tr("Tooltip"),
+            "placeholder" => tr("Placeholder text"),
+            "hide" => tr("Hide object when"),
+            "url" => tr("Web address"),
+            _ if popover => tr("Title"),
+            _ => tr("Label"),
+        };
+        let r = crate::chrome::named(r, name);
         let text = buf.clone();
         let result = if text.trim().is_empty() {
             Ok(None)
@@ -2370,7 +2383,10 @@ impl Designer {
                 let mut n = count;
                 ui.horizontal(|ui| {
                     ui.label(super::controls_ui::t("Panels"));
-                    ui.add(egui::DragValue::new(&mut n).range(1..=20));
+                    crate::chrome::named(
+                        ui.add(egui::DragValue::new(&mut n).range(1..=20)),
+                        super::controls_ui::t("Panels"),
+                    );
                 });
                 if n != count {
                     self.set_slide_panels(id, n);
@@ -2387,10 +2403,13 @@ impl Designer {
                 ui.add_enabled_ui(flags & ly::slide::NO_DOTS == 0, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(tr("Navigation dot size"));
-                        ui.add(
-                            egui::DragValue::new(&mut size)
-                                .range(2.0..=40.0)
-                                .suffix(" pt"),
+                        crate::chrome::named(
+                            ui.add(
+                                egui::DragValue::new(&mut size)
+                                    .range(2.0..=40.0)
+                                    .suffix(" pt"),
+                            ),
+                            tr("Navigation dot size"),
                         );
                     });
                 });
@@ -2409,7 +2428,10 @@ impl Designer {
                     let mut n = name.clone();
                     ui.horizontal(|ui| {
                         ui.label(format!("{} {}", tr("Panel"), i + 1));
-                        ui.add(egui::TextEdit::singleline(&mut n).desired_width(140.0));
+                        crate::chrome::named(
+                            ui.add(egui::TextEdit::singleline(&mut n).desired_width(140.0)),
+                            &format!("{} {}", tr("Panel"), i + 1),
+                        );
                     });
                     if n != name {
                         self.touch("panel_name");
@@ -2701,9 +2723,12 @@ impl Designer {
         let mut i = icon;
         ui.horizontal(|ui| {
             ui.label(tr("Icon size"));
-            ui.add(egui::DragValue::new(&mut i.size).range(4..=256));
+            crate::chrome::named(
+                ui.add(egui::DragValue::new(&mut i.size).range(4..=256)),
+                tr("Icon size"),
+            );
         });
-        egui::ComboBox::from_id_salt("icon_position")
+        let r = egui::ComboBox::from_id_salt("icon_position")
             .selected_text(
                 ICON_POSITIONS
                     .iter()
@@ -2715,6 +2740,7 @@ impl Designer {
                     ui.selectable_value(&mut i.position, v, tr(n));
                 }
             });
+        crate::chrome::named(r.response, super::panes::t("Icon position"));
         if i != icon {
             self.set_icon(id, Some(i));
         }
@@ -2767,13 +2793,14 @@ impl Designer {
                     ui.indent(("trigger", e), |ui| {
                         ui.horizontal(|ui| {
                             ui.label(layout_setup::t("Script:"));
-                            egui::ComboBox::from_id_salt(("trigger_script", id, e))
+                            let r = egui::ComboBox::from_id_salt(("trigger_script", id, e))
                                 .selected_text(script_name(tg.script))
                                 .show_ui(ui, |ui| {
                                     for (sid, n) in &scripts {
                                         ui.selectable_value(&mut tg.script, *sid, n);
                                     }
                                 });
+                            crate::chrome::named(r.response, layout_setup::t("Script:"));
                         });
                         ui.horizontal(|ui| {
                             ui.label(layout_setup::t("Enable in:"));
@@ -2793,6 +2820,7 @@ impl Designer {
                         let buf = params.entry((id, e)).or_insert(cur);
                         let resp =
                             ui.add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY));
+                        let resp = crate::chrome::named(resp, layout_setup::t("Parameter:"));
                         let result = if buf.trim().is_empty() {
                             Ok(None)
                         } else {
@@ -3700,30 +3728,42 @@ fn format_editor(ui: &mut egui::Ui, doc: &Doc, f: &mut Format) {
         .default_open(true)
         .show(ui, |ui| {
             let n = &mut f.fmt.number;
-            pick(ui, "num_kind", &NUMBER_STYLES, &mut n.style, |i| {
-                tr(NUMBER_FORMATS[i]).to_string()
-            });
+            pick(
+                ui,
+                ("num_kind", tr("Number")),
+                &NUMBER_STYLES,
+                &mut n.style,
+                |i| tr(NUMBER_FORMATS[i]).to_string(),
+            );
             match n.style {
                 NumberStyle::Decimal | NumberStyle::Currency | NumberStyle::Percent => {
                     ui.horizontal(|ui| {
                         let mut on = n.decimals.is_some();
                         let mut d = n.decimals.unwrap_or(2);
                         ui.checkbox(&mut on, tr("Fixed number of decimal digits"));
-                        ui.add(egui::DragValue::new(&mut d).range(0..=15));
+                        crate::chrome::named(
+                            ui.add(egui::DragValue::new(&mut d).range(0..=15)),
+                            tr("Decimal places"),
+                        );
                         n.decimals = on.then_some(d);
                     });
                     ui.checkbox(&mut n.thousands, tr("Use thousands separator"));
                     ui.checkbox(&mut n.system_separators, tr("Use system separators"));
                     ui.horizontal(|ui| {
                         ui.label(tr("Decimal"));
-                        char_edit(ui, &mut n.decimal_sep);
+                        char_edit(ui, tr("Decimal"), &mut n.decimal_sep);
                         ui.label(tr("Thousands"));
-                        char_edit(ui, &mut n.thousands_sep);
+                        char_edit(ui, tr("Thousands"), &mut n.thousands_sep);
                     });
                     if n.style == NumberStyle::Currency {
                         ui.horizontal(|ui| {
                             ui.label(tr("Currency symbol"));
-                            ui.add(egui::TextEdit::singleline(&mut n.symbol).desired_width(40.0));
+                            crate::chrome::named(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut n.symbol).desired_width(40.0),
+                                ),
+                                tr("Currency symbol"),
+                            );
                             let mut lead = n.notation == Notation::SignSymbol;
                             if ui.checkbox(&mut lead, tr("Leading")).changed() {
                                 n.notation = if lead {
@@ -3736,9 +3776,13 @@ fn format_editor(ui: &mut egui::Ui, doc: &Doc, f: &mut Format) {
                     }
                     ui.horizontal(|ui| {
                         ui.label(tr("Negative"));
-                        pick(ui, "num_neg", &NEGATIVES, &mut n.negative, |i| {
-                            NEGATIVE_NAMES[i].into()
-                        });
+                        pick(
+                            ui,
+                            ("num_neg", tr("Negative")),
+                            &NEGATIVES,
+                            &mut n.negative,
+                            |i| NEGATIVE_NAMES[i].into(),
+                        );
                     });
                     ui.checkbox(&mut n.negative_color, tr("Negative in red"));
                     ui.checkbox(&mut n.hide_zero, tr("Hide zero"));
@@ -3746,9 +3790,19 @@ fn format_editor(ui: &mut egui::Ui, doc: &Doc, f: &mut Format) {
                 NumberStyle::Boolean => {
                     ui.horizontal(|ui| {
                         ui.label(tr("Non-zero"));
-                        ui.add(egui::TextEdit::singleline(&mut n.true_label).desired_width(60.0));
+                        crate::chrome::named(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut n.true_label).desired_width(60.0),
+                            ),
+                            tr("Non-zero"),
+                        );
                         ui.label(tr("Zero"));
-                        ui.add(egui::TextEdit::singleline(&mut n.false_label).desired_width(60.0));
+                        crate::chrome::named(
+                            ui.add(
+                                egui::TextEdit::singleline(&mut n.false_label).desired_width(60.0),
+                            ),
+                            tr("Zero"),
+                        );
                     });
                 }
                 _ => {}
@@ -3772,9 +3826,13 @@ fn format_editor(ui: &mut egui::Ui, doc: &Doc, f: &mut Format) {
                 }
             })
             .collect();
-        pick(ui, "date_fmt", &DATE_FORMATS, &mut f.fmt.date, |i| {
-            names[i].clone()
-        });
+        pick(
+            ui,
+            ("date_fmt", tr("Date")),
+            &DATE_FORMATS,
+            &mut f.fmt.date,
+            |i| names[i].clone(),
+        );
         let fmt = f.fmt.date;
         let d = &mut f.fmt.date_opts;
         use DateFormat::{Custom, Short2, Short4};
@@ -3785,22 +3843,24 @@ fn format_editor(ui: &mut egui::Ui, doc: &Doc, f: &mut Format) {
             ] {
                 ui.horizontal(|ui| {
                     ui.label(tr(label));
-                    pick(ui, salt, &LEADS, v, leads);
+                    pick(ui, (salt, tr(label)), &LEADS, v, leads);
                 });
             }
         }
         if matches!(fmt, Short2 | Short4) {
             ui.horizontal(|ui| {
                 ui.label(tr("Separator"));
-                char_edit(ui, &mut d.separator);
+                char_edit(ui, tr("Separator"), &mut d.separator);
             });
         }
         if fmt == Custom {
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut d.separators[0]).desired_width(24.0));
+                let r =
+                    ui.add(egui::TextEdit::singleline(&mut d.separators[0]).desired_width(24.0));
+                crate::chrome::named(r, super::panes::t("Date separator"));
                 for k in 0..4 {
                     let mut e = d.elements[k].min(10) as usize;
-                    egui::ComboBox::from_id_salt(("date_el", k))
+                    let r = egui::ComboBox::from_id_salt(("date_el", k))
                         .width(90.0)
                         .selected_text(tr(DATE_ELEMENTS[e]))
                         .show_ui(ui, |ui| {
@@ -3808,12 +3868,14 @@ fn format_editor(ui: &mut egui::Ui, doc: &Doc, f: &mut Format) {
                                 ui.selectable_value(&mut e, i, tr(n));
                             }
                         });
+                    crate::chrome::named(r.response, super::panes::t("Date element"));
                     if e != d.elements[k].min(10) as usize {
                         d.elements[k] = e as u8;
                     }
-                    ui.add(
+                    let r = ui.add(
                         egui::TextEdit::singleline(&mut d.separators[k + 1]).desired_width(24.0),
                     );
+                    crate::chrome::named(r, super::panes::t("Date separator"));
                 }
             });
             ui.weak(show(f));
@@ -3864,11 +3926,17 @@ fn format_editor(ui: &mut egui::Ui, doc: &Doc, f: &mut Format) {
         }
         ui.horizontal(|ui| {
             ui.label(tr("Separator"));
-            char_edit(ui, &mut t.separator);
+            char_edit(ui, tr("Separator"), &mut t.separator);
             ui.label("AM");
-            ui.add(egui::TextEdit::singleline(&mut t.am).desired_width(40.0));
+            crate::chrome::named(
+                ui.add(egui::TextEdit::singleline(&mut t.am).desired_width(40.0)),
+                "AM",
+            );
             ui.label("PM");
-            ui.add(egui::TextEdit::singleline(&mut t.pm).desired_width(40.0));
+            crate::chrome::named(
+                ui.add(egui::TextEdit::singleline(&mut t.pm).desired_width(40.0)),
+                "PM",
+            );
         });
         for (label, v, salt) in [
             ("Hours", &mut t.hour_lead, "hs"),
@@ -3876,7 +3944,7 @@ fn format_editor(ui: &mut egui::Ui, doc: &Doc, f: &mut Format) {
         ] {
             ui.horizontal(|ui| {
                 ui.label(tr(label));
-                pick(ui, salt, &LEADS, v, leads);
+                pick(ui, (salt, tr(label)), &LEADS, v, leads);
             });
         }
     });
@@ -3885,7 +3953,10 @@ fn format_editor(ui: &mut egui::Ui, doc: &Doc, f: &mut Format) {
             // ponytail: the graphic format values are kept and edited as
             // FileMaker's numbers; their scaling meaning is not decoded.
             ui.label(tr("Graphic format"));
-            ui.add(egui::DragValue::new(g).range(0..=7));
+            crate::chrome::named(
+                ui.add(egui::DragValue::new(g).range(0..=7)),
+                tr("Graphic format"),
+            );
         });
     }
 }

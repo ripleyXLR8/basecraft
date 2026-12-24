@@ -177,14 +177,31 @@ impl ColorDialog {
     }
 }
 
+/// A colour as its swatch is named: `#FF8080`.
+pub fn hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
 /// The font the « Couleurs » dialog declares (VIS-93).
 const SHELL: &str = "MS Shell Dlg";
 
 /// A colour box in cell `r` (`None`: an empty custom box), framed when
-/// `on`; clicked?
-fn swatch(ui: &egui::Ui, r: egui::Rect, c: Option<[u8; 3]>, on: bool, salt: (&str, usize)) -> bool {
+/// `on`, the `salt.1`-th of the boxes `name`; clicked?
+fn swatch(
+    ui: &egui::Ui,
+    r: egui::Rect,
+    c: Option<[u8; 3]>,
+    on: bool,
+    salt: (&str, usize),
+    name: &str,
+) -> bool {
     let b = egui::Rect::from_min_size(r.min + egui::vec2(3.0, 3.0), egui::vec2(20.0, 16.0));
     let resp = ui.interact(b, ui.scope_id().with(salt), egui::Sense::click());
+    resp.widget_info(|| {
+        let shown = c.map_or(l("vide", "empty").to_string(), hex);
+        let name = format!("{name} {} ({shown})", salt.1 + 1);
+        egui::WidgetInfo::selected(egui::Role::Button, true, on, name)
+    });
     let fill = c.map_or(egui::Color32::WHITE, |[r, g, b]| {
         egui::Color32::from_rgb(r, g, b)
     });
@@ -207,12 +224,13 @@ fn swatch(ui: &egui::Ui, r: egui::Rect, c: Option<[u8; 3]>, on: bool, salt: (&st
     resp.clicked()
 }
 
-/// A field `r` painted by `rgb(x, y)` (0..1 across and down); where it
-/// was clicked or dragged.
+/// A field `r` named `name`, painted by `rgb(x, y)` (0..1 across and
+/// down); where it was clicked or dragged.
 fn gradient(
     ui: &egui::Ui,
     r: egui::Rect,
     salt: (&str, usize),
+    name: &str,
     rgb: impl Fn(f32, f32) -> [u8; 3],
 ) -> Option<(f32, f32)> {
     let (n, m) = (24, 12);
@@ -235,6 +253,7 @@ fn gradient(
     }
     ui.painter().add(mesh);
     let resp = ui.interact(r, ui.scope_id().with(salt), egui::Sense::click_and_drag());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
     let pos = resp
         .interact_pointer_pos()
         .filter(|_| resp.clicked() || resp.dragged())?;
@@ -242,8 +261,15 @@ fn gradient(
     Some((v.x, v.y))
 }
 
-/// A number box `r` in Tahoma 11 px, named by its value; changed?
-fn number(ui: &mut egui::Ui, r: egui::Rect, v: &mut i32, max: i32, salt: (&str, usize)) -> bool {
+/// A number box `r` in Tahoma 11 px named `name`; changed?
+fn number(
+    ui: &mut egui::Ui,
+    r: egui::Rect,
+    v: &mut i32,
+    max: i32,
+    salt: (&str, usize),
+    name: &str,
+) -> bool {
     let mut s = v.to_string();
     let edit = egui::TextEdit::singleline(&mut s)
         .id(ui.scope_id().with(salt))
@@ -257,7 +283,7 @@ fn number(ui: &mut egui::Ui, r: egui::Rect, v: &mut i32, max: i32, salt: (&str, 
         )
         .desired_width(r.width())
         .min_size(r.size());
-    let resp = ui.put(r, edit);
+    let resp = crate::chrome::named(ui.put(r, edit), name);
     let shown = s.clone();
     ui.ctx()
         .accesskit_node_builder(resp.id, |n| n.set_value(shown));
@@ -691,7 +717,8 @@ impl App {
             for (i, c) in basic_colors().into_iter().enumerate() {
                 let (col, row) = ((i % 8) as f32, (i / 8) as f32);
                 let r = at(o, [7.0 + 26.25 * col, 54.0 + 23.3 * row, 26.0, 23.0]);
-                if swatch(ui, r, Some(c), c == d.rgb, ("basic", i)) {
+                let name = l("Couleur de base", "Basic color");
+                if swatch(ui, r, Some(c), c == d.rgb, ("basic", i), name) {
                     d.rgb = c;
                     d.hls = rgb_to_hls(c);
                 }
@@ -704,7 +731,8 @@ impl App {
             for (i, c) in custom.iter().enumerate() {
                 let (col, row) = ((i % 8) as f32, (i / 8) as f32);
                 let r = at(o, [7.0 + 26.25 * col, 220.0 + 23.0 * row, 26.0, 23.0]);
-                if swatch(ui, r, *c, *c == Some(d.rgb), ("custom", i))
+                let name = l("Couleur personnalisée", "Custom color");
+                if swatch(ui, r, *c, *c == Some(d.rgb), ("custom", i), name)
                     && let Some(c) = *c
                 {
                     d.rgb = c;
@@ -721,9 +749,13 @@ impl App {
             // of the colour down the bar beside it.
             let spec = at(o, [229.0, 38.0, 177.0, 189.0]);
             let [h, sat, lum] = d.hls;
-            let picked = gradient(ui, spec, ("spectrum", 0), |x, y| {
-                hls_to_rgb([(x * 239.0) as u16, ((1.0 - y) * 240.0) as u16, 120])
-            });
+            let picked = gradient(
+                ui,
+                spec,
+                ("spectrum", 0),
+                l("Teinte et saturation", "Hue and saturation"),
+                |x, y| hls_to_rgb([(x * 239.0) as u16, ((1.0 - y) * 240.0) as u16, 120]),
+            );
             if let Some((x, y)) = picked {
                 d.hls = [(x * 239.0) as u16, ((1.0 - y) * 240.0) as u16, lum];
                 d.rgb = hls_to_rgb(d.hls);
@@ -753,9 +785,11 @@ impl App {
                 egui::Color32::BLACK,
                 egui::Stroke::NONE,
             ));
-            if let Some((_, y)) = gradient(ui, bar, ("lum", 0), |_, y| {
-                hls_to_rgb([h, sat, ((1.0 - y) * 240.0) as u16])
-            }) {
+            if let Some((_, y)) =
+                gradient(ui, bar, ("lum", 0), l("Luminance", "Luminance"), |_, y| {
+                    hls_to_rgb([h, sat, ((1.0 - y) * 240.0) as u16])
+                })
+            {
                 d.hls = [h, sat, ((1.0 - y) * 240.0) as u16];
                 d.rgb = hls_to_rgb(d.hls);
             }
@@ -805,6 +839,7 @@ impl App {
                     &mut hls[i],
                     max,
                     ("hls", i),
+                    an,
                 );
                 rgb_moved |= number(
                     ui,
@@ -812,6 +847,7 @@ impl App {
                     &mut rgb[i],
                     255,
                     ("rgb", i),
+                    bn,
                 );
             }
             if hls_moved {

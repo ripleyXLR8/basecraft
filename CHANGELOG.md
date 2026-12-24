@@ -195,6 +195,9 @@ issue #1, among others:
   save on a 36 MB file from 13 s to 0.6 s); in-place commits no longer
   corrupt index pages written in a non-shortest form; rewrites are refused
   when a table's leaf chain misses sectors.
+- Screen readers: the controls of the Inspector and of Layout mode's toolbars,
+  and the colours and boxes of the « Color » dialog, have names.
+- Print's blank record printed nothing on a layout of another file's table.
 
 ### Known limitations
 

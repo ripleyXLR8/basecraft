@@ -2524,7 +2524,9 @@ définitivement le contenu de la rubrique \"{name}\"?"
         };
         let fields = self.target_fields(&imp);
         let full = self.doc.as_ref().is_some_and(|d| d.db.full_access());
+        let hosted = self.hosted();
         let mut refused = false;
+        let mut no_new_table = false;
         let target_name = self
             .table()
             .and_then(|tb| self.doc.as_ref()?.db.table(tb))
@@ -2706,6 +2708,7 @@ définitivement le contenu de la rubrique \"{name}\"?"
             match picked {
                 // As Manage Database: full access only.
                 Some(true) if !full => refused = true,
+                Some(true) if hosted => no_new_table = true,
                 Some(v) if v != imp.new_table => {
                     imp.new_table = v;
                     imp.action = Action::Add;
@@ -2944,6 +2947,9 @@ définitivement le contenu de la rubrique \"{name}\"?"
         });
         if shut {
             done = Some(false);
+        }
+        if no_new_table {
+            self.remote_refuses(t("New Table"));
         }
         if refused {
             let msg = crate::security_ui::denied().to_string();

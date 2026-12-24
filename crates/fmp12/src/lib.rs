@@ -79,6 +79,12 @@ pub enum Error {
         path: Vec<Vec<u8>>,
         len: usize,
     },
+    /// A value past repetition 255 of a field, which the record keys known
+    /// cannot store (STO-04 v1.2 §2.1): nothing is written.
+    Repetition {
+        field: u32,
+        rep: u32,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -109,6 +115,10 @@ impl std::fmt::Display for Error {
             Error::TooLarge { path, len } => write!(
                 f,
                 "an item of {len} bytes at {path:02X?} does not fit a page: the file is not written"
+            ),
+            Error::Repetition { field, rep } => write!(
+                f,
+                "repetition {rep} of field {field} holds a value: only the first 255 can be saved, the file is not written"
             ),
             Error::Unreached(n) => write!(
                 f,

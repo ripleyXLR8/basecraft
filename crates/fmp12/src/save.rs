@@ -487,6 +487,14 @@ fn save_edits(
     if edits.is_empty() {
         return Ok(file.bytes().to_vec());
     }
+    // A key that cannot be spelled would corrupt the records after it.
+    let values = edits.iter().flat_map(|e| e.records.values().flatten());
+    for (key, _) in values.flatten().filter(|(_, v)| !v.is_empty()) {
+        let (field, rep) = schema::split_rep_key(*key);
+        if rep > 255 {
+            return Err(Error::Repetition { field, rep });
+        }
+    }
     if in_place && let Some(out) = save_in_place(file, edits, counts) {
         return Ok(out);
     }
@@ -2022,5 +2030,26 @@ mod tests {
             [6, 0, 12, 0, 0, 3, 0xE9, 0, 0, 3, 0xE9, 0, 0, 0, 4]
         );
         assert_eq!(e.len(), 4);
+    }
+    #[test]
+    fn a_value_past_repetition_255_is_refused() {
+        let new = crate::schema_edit::new_file("T").unwrap();
+        let mut ed = crate::schema_edit::Editor::open(&File::from_bytes(new).unwrap()).unwrap();
+        let id = ed.table_id("T").unwrap();
+        let mut spec = crate::schema_edit::FieldSpec::new("F", schema::DataType::Text);
+        spec.storage.repetitions = 300;
+        let f = ed.add_field(id, &spec).unwrap();
+        let file = File::from_bytes(ed.finish().unwrap()).unwrap();
+        let t = schema::tables(&file).unwrap()[0].clone();
+        let save = |rep, v: &str| {
+            let rec = BTreeMap::from([(schema::rep_key(f, rep), v.to_string())]);
+            save_records(&file, &BTreeMap::from([(t.id, BTreeMap::from([(1, rec)]))]))
+        };
+        assert!(save(255, "x").is_ok() && save(256, "").is_ok());
+        let e = save(256, "x");
+        assert!(
+            matches!(e, Err(Error::Repetition { rep: 256, .. })),
+            "{e:?}"
+        );
     }
 }

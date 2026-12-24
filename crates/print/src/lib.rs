@@ -92,6 +92,21 @@ pub struct PageSetup {
 }
 
 impl PageSetup {
+    /// The setup of a paper `width` × `height` points, wider than tall
+    /// being landscape; `None` when no [`PAPER_SIZES`] is within 2 points.
+    pub fn of_size(width: f64, height: f64) -> Option<Self> {
+        let landscape = width > height;
+        let (w, h) = if landscape {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        let size = PAPER_SIZES
+            .iter()
+            .position(|p| (p.2 - w).abs() <= 2.0 && (p.3 - h).abs() <= 2.0)?;
+        Some(Self { size, landscape })
+    }
+
     /// The page, with `margins` (top, right, bottom, left) for its
     /// printable area.
     pub fn paper(self, margins: [f64; 4]) -> Paper {

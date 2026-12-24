@@ -2334,6 +2334,75 @@ fn print_setup_dialog() {
     assert!(setup(&h).landscape);
 }
 
+/// PRN-02 v1.5 §2.1b: Print's stored page setup (value `87`, cut in
+/// 1000-byte pieces) is its job's only; Print Setup's becomes the file's,
+/// or fills the dialog, where Annuler leaves the file's alone.
+#[test]
+fn stored_page_setup_steps() {
+    use fmstore::scripts::{PAGE_SETUP, PrintJob, encode_print_blocks};
+    let mut h = harness_for(shop_app());
+    h.run_steps(3);
+    clients(&mut h);
+    // `Comm`: a byte, then 1.0, the paper, its printable size.
+    let step = |code: u16, options: u32, w: f32, he: f32| {
+        let mut c = vec![0];
+        for f in [1.0, -12.0, -12.0, w - 12.0, he - 12.0, w - 24.0, he - 24.0] {
+            c.extend(f32::to_be_bytes(f));
+        }
+        let v = encode_print_blocks(&[(PrintJob::TAG, c), (*b"W_PM", vec![0; 3448])]);
+        let mut s = Step::new(code);
+        s.options = options;
+        for (i, piece) in v.chunks(1000).enumerate() {
+            let at = (vec![u32::from(PAGE_SETUP)], i as u32 + 1);
+            s.raw_params.kv.insert(at, piece.to_vec());
+        }
+        s
+    };
+    let run = |h: &mut Harness<'_, App>, s: Step| {
+        let scripts = &mut h.state_mut().engine.as_mut().unwrap().scripts;
+        scripts.retain(|s| s.id != 902);
+        scripts.push(fmp12::scripts::Script {
+            id: 902,
+            name: "Setup".into(),
+            options: 0,
+            steps: vec![s],
+        });
+        h.state_mut().pending_script = Some(902);
+        h.run_steps(4);
+    };
+    let setup = |h: &Harness<'_, App>| h.state().doc.as_ref().unwrap().page_setup;
+    // Print, no dialog: Letter landscape for this job, the file's stays A4.
+    run(&mut h, step(43, 0x8080, 792.0, 612.0));
+    let (path, _) = h.state().steps_ui.printed.clone().expect("printed");
+    let b = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let media = b"/MediaBox [ 0 0 792 612 ]";
+    assert!(b.windows(media.len()).any(|w| w == media));
+    assert_eq!(setup(&h), print::PageSetup::default());
+    // Print Setup, no dialog: A5 for the file. An unknown paper: no change.
+    let a5 = print::PageSetup {
+        size: 4,
+        landscape: false,
+    };
+    run(&mut h, step(42, 0x80, 420.0, 595.0));
+    assert_eq!(setup(&h), a5);
+    run(&mut h, step(42, 0x80, 300.0, 300.0));
+    assert_eq!(setup(&h), a5);
+    // With dialog: it opens on the stored setup.
+    let a3 = print::PageSetup {
+        size: 3,
+        landscape: true,
+    };
+    for (button, after) in [(crate::script_ui::t("Cancel"), a5), ("OK", a3)] {
+        run(&mut h, step(42, 0, 1191.0, 842.0));
+        assert_eq!(h.state().steps_ui.page_setup, Some(a3));
+        h.get_by_label(button).click();
+        h.run_steps(3);
+        assert_eq!(setup(&h), after);
+        assert!(h.state().active.is_none());
+    }
+}
+
 /// Tools › Script Debugger: the script stops at its first step; Step,
 /// the Data Viewer's Current tab, Run; a breakpoint, Run to it, Halt.
 #[test]

@@ -541,11 +541,15 @@ pub enum UiRequest {
         first_page: usize,
         /// The stored *From* / *To* pages; `None`: all.
         pages: Option<(usize, usize)>,
+        /// The stored paper and orientation (value `87`), for this job.
+        setup: Option<print::PageSetup>,
     },
     /// Print Setup (42): with dialog, BaseCraft's own Print Setup dialog
     /// (PRN-01 v1.9 §2.8).
     PrintSetup {
         dialog: bool,
+        /// The stored paper and orientation (value `87`), if any.
+        setup: Option<print::PageSetup>,
     },
     SavePdf {
         path: Option<String>,

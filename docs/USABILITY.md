@@ -159,8 +159,8 @@ Bugs the journey found, fixed with it:
 | Capability | Status | Where in the UI | Gap |
 |------------|:------:|-----------------|-----|
 | Preview mode | ✅ | View › Preview Mode | |
-| Print | 🟡 | File › Print… (Browse, Preview) | BaseCraft's PDF handed to the OS viewer; its Print dialog picks records being browsed / current / blank and the first page number; printer and copies are the OS viewer's; not from Find or Layout mode |
-| Page setup (paper size, orientation) | 🟡 | File › Print Setup…, Preview toolbar | paper (A4, Letter, Legal, A3, A5) and orientation for Preview, Print and PDF; kept while the file is open, not saved in it; no printer choice or scale |
+| Print | 🟡 | File › Print… (Browse, Preview) | BaseCraft's PDF handed to the OS viewer; its Print dialog picks records being browsed / current / blank and the first page number; printer and copies are the OS viewer's; a Print step's stored paper and orientation are used; greyed in Find and Layout mode (what FileMaker prints there is not specified) |
+| Page setup (paper size, orientation) | 🟡 | File › Print Setup…, Preview toolbar | paper (A4, Letter, Legal, A3, A5) and orientation for Preview, Print and PDF; also set by the Print Setup step's stored setup; kept while the file is open, not saved in it; no printer choice or scale |
 | Save records as PDF or Excel | ✅ | File › Save/Send Records As | |
 | Save a copy as XML | ✅ | Tools › Save a Copy as XML… | |
 | Snapshot links, send mail or link | 🟡 | File › Save/Send Records As › Snapshot Link…, File › Send › Mail…, File › Open… | a `.fmpsl` of the found set (Browse, Layout, Preview mode) and opening one in a new window with that found set, layout, view, sort and toolbar; Mail… builds `mailto:` URLs for the mail client (typed text or a field's values, one mail or one per record); no SMTP, no attachments, no current-record-only snapshot; Send › Link… greyed (not observed) |

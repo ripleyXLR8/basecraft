@@ -230,7 +230,7 @@ pub const PDF_FLAGS: u16 = 0x00A0;
 
 /// PRN-02 v1.5 §2.1b: Print's values under the step node, each a
 /// sequence of tagged blocks ([`print_blocks`]): `87` the page setup
-/// (kept opaque), `88` the print job.
+/// ([`page_setup_size`]), `88` the print job.
 pub const PAGE_SETUP: u8 = 0x87;
 pub const PRINT_JOB: u8 = 0x88;
 /// Print with stored options: parameter `0001`, flags `8080`; without,
@@ -310,6 +310,19 @@ impl PrintJob {
         let (_, b) = blocks.iter().find(|(t, _)| *t == Self::TAG)?;
         Self::parse(b)
     }
+}
+
+/// The paper of a value [`PAGE_SETUP`] (PRN-02 v1.5 §2.1b), width and
+/// height in points: its `Comm` block is one byte, then seven big-endian
+/// floats, `1.0`, −12, −12, 583, 830, 571, 818 for A4 portrait. 🔸 Only
+/// that one was observed: 2–5 are taken as the paper's left, top, right
+/// and bottom, and a first float other than `1.0` (a scale?) gives `None`.
+pub fn page_setup_size(v: &[u8]) -> Option<(f32, f32)> {
+    let blocks = print_blocks(v)?;
+    let (_, b) = blocks.iter().find(|(t, _)| *t == PrintJob::TAG)?;
+    let b: &[u8; 29] = b.as_slice().try_into().ok()?;
+    let f = |i: usize| f32::from_be_bytes(std::array::from_fn(|k| b[1 + 4 * i + k]));
+    (f(0) == 1.0).then(|| (f(3) - f(1), f(4) - f(2)))
 }
 
 /// Window steps (SCR-16 §2.1); [`NEW_WINDOW`] and [`CLOSE_WINDOW`] above.

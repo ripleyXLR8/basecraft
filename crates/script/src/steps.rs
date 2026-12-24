@@ -160,6 +160,14 @@ mod err {
     pub const TABLE_MISSING: u32 = 106;
 }
 
+/// PRN-02 v1.5 §2.1b: the paper and orientation of a step's value `87`.
+/// 🔸 The spec shows it on Print; Print Setup is read the same way.
+fn stored_page_setup(p: &fmp12::scripts::RawParams) -> Option<print::PageSetup> {
+    let v = p.get(&[], u32::from(fmstore::scripts::PAGE_SETUP))?;
+    let (w, h) = fmstore::scripts::page_setup_size(&v)?;
+    print::PageSetup::of_size(w.into(), h.into())
+}
+
 /// The output path stored in parameter `[128]` key 130 (the first of
 /// its path list, [`crate::files::decode_path_list`]): `file:out.txt` as
 /// FileMaker shows it.
@@ -733,7 +741,10 @@ impl Engine {
                 },
                 None => Err(error::UNAVAILABLE),
             },
-            PRINT_SETUP => ui(UiRequest::PrintSetup { dialog }),
+            PRINT_SETUP => ui(UiRequest::PrintSetup {
+                dialog,
+                setup: stored_page_setup(p),
+            }),
             // PRN-02 v1.5 §2.1b: the `Comm` block of value `88`: the
             // offset + 1 numbers the first page; a range unless all pages.
             PRINT => {
@@ -746,6 +757,7 @@ impl Engine {
                     pages: job
                         .filter(|j| !j.all_pages)
                         .map(|j| (usize::from(j.from), usize::from(j.to))),
+                    setup: stored_page_setup(p),
                 })
             }
             SAVE_AS_PDF => (|| {

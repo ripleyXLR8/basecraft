@@ -2432,6 +2432,10 @@ impl Database {
     }
 
     fn validate_with(&self, table: u32, record: usize, entry: bool) -> Vec<Invalid> {
+        // Its own file checks it ([`Database::validate_foreign`]).
+        if self.foreign(table).is_some() {
+            return Vec::new();
+        }
         let Some(t) = self.table(table) else {
             return Vec::new();
         };

@@ -55,6 +55,9 @@ struct Open {
     auto: bool,
 }
 
+/// Values about to be set: table, record, values by key.
+type Setting<'a> = (u32, usize, &'a [(u32, String)]);
+
 /// What was typed into a record of the view.
 struct Typed {
     table: u32,
@@ -384,7 +387,7 @@ impl Database {
 
     /// What was typed into the view goes to the origin, as data entry
     /// does, except the `values` about to be set in record `(table, record)`.
-    fn absorb(&mut self, source: u32, but: Option<(u32, usize, &[(u32, String)])>) {
+    fn absorb(&mut self, source: u32, but: Option<Setting>) {
         if self.view(source).is_none_or(|(_, o)| o.drafts.is_empty()) {
             return;
         }

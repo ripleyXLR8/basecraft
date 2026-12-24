@@ -146,8 +146,8 @@ fn start(name: &str, other: Option<Vec<u8>>) -> (J, std::path::PathBuf, std::pat
 }
 
 /// The issue's journey: External Data Sources, Specify Table, a
-/// relationship, a portal; the other file's records show, are not
-/// editable, and its bytes never change.
+/// relationship, a portal; the other file's records show, one is edited,
+/// one is made in the empty row, and only the other file gains them.
 #[test]
 fn journey_portal_on_another_files_table() {
     let mut j = J::new();
@@ -221,7 +221,6 @@ fn journey_portal_on_another_files_table() {
     j.click("Save");
 
     assert!(j.menu(&["Records", "New Record"]));
-    let boxes = j.content_inputs().len();
     let id = j.table("Main").unwrap().field_by_name("Id").unwrap().id;
     let t = j.table("Main").unwrap().id;
     // Id's box is the one whose typing sets it.
@@ -236,31 +235,73 @@ fn journey_portal_on_another_files_table() {
     j.run(3);
     assert!(shows(&j, "301") && shows(&j, "103"), "{:?}", painted(&j));
     assert!(!shows(&j, "502"), "a record of customer 2");
-    // No box to type in, and no empty row to create a record in.
-    assert_eq!(j.content_inputs().len(), boxes, "an editable portal field");
+    assert!(j.h.state_mut().commit());
+    j.run(3);
+    assert_eq!(std::fs::read(&other).unwrap(), before, "orders changed");
+    let main = std::fs::read(&path).unwrap();
+
+    j.type_at(box_of(&j, "301"), "350");
+    j.h.key_press(egui::Key::Tab);
+    j.run(2);
+    assert_eq!(std::fs::read(&other).unwrap(), before, "before the commit");
+    // The portal's empty row is its last box.
+    let last = *j.content_inputs().last().unwrap();
+    j.type_at(last, "77");
+    j.h.key_press(egui::Key::Tab);
+    j.run(2);
+    assert!(j.h.state_mut().commit(), "{:?}", j.app().alert);
+    j.run(3);
+    let want = [("1", "350"), ("2", "502"), ("1", "103"), ("1", "77")];
+    assert_eq!(
+        rows(&other),
+        want.map(|(c, a)| (c.to_string(), a.to_string()))
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), main, "Main was written");
 
     j.reopen(&path);
     j.run(4);
-    assert!(shows(&j, "301") && shows(&j, "103"), "{:?}", painted(&j));
-    assert_eq!(std::fs::read(&other).unwrap(), before, "orders changed");
+    assert!(shows(&j, "350") && shows(&j, "77"), "{:?}", painted(&j));
     // This file holds its own record alone.
     let f = fmp12::File::open(&path).unwrap();
     let db = Database::load(&f).unwrap();
     assert_eq!(db.tables.len(), 1);
     assert_eq!(db.tables[0].records.len(), 1);
     let bytes = format!("{:?}", db.tables[0].records);
-    assert!(!bytes.contains("301") && !bytes.contains("103"));
+    assert!(!bytes.contains("350") && !bytes.contains("103"));
     j.finish();
 }
 
-/// A layout on the other file's table: found set, records, and the menu
-/// commands that would write are refused with the privileges' alert.
-#[test]
-fn menu_commands_do_not_write_another_files_table() {
-    let before = orders(None);
-    let (mut j, main, other) = start("ext_menu", Some(before.clone()));
-    open(&mut j, &main);
-    let to = orders_to(&j);
+/// The records of the file at `path` as (Cust, Amount), read from disk.
+fn rows(path: &Path) -> Vec<(String, String)> {
+    let db = Database::load(&fmp12::File::open(path).unwrap()).unwrap();
+    let t = &db.tables[0];
+    let id = |n: &str| t.field_by_name(n).unwrap().id;
+    let (c, a) = (id("Cust"), id("Amount"));
+    let v = |r: &engine::Record, f: u32| r.values.get(&f).cloned().unwrap_or_default();
+    t.records.iter().map(|r| (v(r, c), v(r, a))).collect()
+}
+
+fn amounts(path: &Path) -> Vec<String> {
+    rows(path).into_iter().map(|r| r.1).collect()
+}
+
+/// The middle of the text box holding `text`.
+fn box_of(j: &J, text: &str) -> egui::Pos2 {
+    let n =
+        j.h.query_all_by_role(Role::TextInput)
+            .chain(j.h.query_all_by_role(Role::MultilineTextInput));
+    let mut n = n.filter(|n| n.accesskit_node().value().as_deref() == Some(text));
+    let n = n
+        .next()
+        .unwrap_or_else(|| panic!("no box with {text}: {:?}", painted(j)));
+    n.rect().center()
+}
+
+/// Main opened, its layout moved to the other file's table with its field
+/// Amount on it. The table's id.
+fn on_orders(j: &mut J, main: &Path) -> u32 {
+    open(j, main);
+    let to = orders_to(j);
     let table = j.db().table_of(to).unwrap().id;
     assert!(j.menu(&["View", "Layout Mode"]));
     assert!(j.menu(&["Layouts", "Layout Setup…"]));
@@ -273,29 +314,239 @@ fn menu_commands_do_not_write_another_files_table() {
     assert!(j.click("OK"), "Specify Field's OK");
     assert!(j.menu(&["View", "Browse Mode"]));
     j.click("Save");
-    assert!(shows(&j, "301"), "{:?}", painted(&j));
+    j.run(3);
+    assert!(shows(j, "301"), "{:?}", painted(j));
     assert_eq!(j.app().table(), Some(table));
-    let own = format!("{:?}", j.db().tables);
-    for path in [
-        &["Records", "New Record"][..],
-        &["Records", "Duplicate Record"],
-        &["Records", "Delete Record…"],
-        &["Records", "Delete All Records…"],
-    ] {
-        j.h.state_mut().messages.clear();
-        assert!(j.menu(path), "{path:?}");
-        if path[1].starts_with("Delete") {
-            let ok = ["Delete All", "Delete"].iter().any(|b| j.click(b));
-            assert!(ok, "the confirmation of {path:?}");
-        }
-        j.run(2);
-        assert_eq!(j.app().messages.len(), 1, "no alert for {path:?}");
-        j.h.state_mut().messages.clear();
-        assert_eq!(j.db().table(table).unwrap().records.len(), 3, "{path:?}");
-        assert_eq!(j.h.state_mut().found(table).len(), 3, "{path:?}");
+    table
+}
+
+/// Types `text` over the amount shown, and leaves the field.
+fn edit(j: &mut J, was: &str, text: &str) {
+    let at = box_of(j, was);
+    j.type_at(at, text);
+    j.h.key_press(egui::Key::Tab);
+    j.run(2);
+}
+
+/// The alert's button Revert Record.
+fn revert(j: &mut J) {
+    assert!(j.app().alert.is_some(), "no alert");
+    assert!(j.click("Revert Record"), "Revert Record");
+    j.run(4);
+    assert!(!j.app().foreign_pending());
+}
+
+/// A layout on the other file's table: New, Duplicate, Delete and Revert
+/// Record write the other file alone; Delete All Records is refused.
+#[test]
+fn menu_commands_write_another_files_table() {
+    let (mut j, main, other) = start("ext_menu", Some(orders(None)));
+    let table = on_orders(&mut j, &main);
+    let own = std::fs::read(&main).unwrap();
+    let found = |j: &mut J| j.h.state_mut().found(table).len();
+
+    edit(&mut j, "301", "302");
+    assert_eq!(amounts(&other), ["301", "502", "103"]);
+    assert!(j.menu(&["Records", "Revert Record…"]));
+    assert!(j.click("Revert"), "the question's Revert");
+    j.run(3);
+    assert!(shows(&j, "301"), "{:?}", painted(&j));
+    assert_eq!(amounts(&other), ["301", "502", "103"]);
+    assert_eq!(total(&j), "404");
+
+    edit(&mut j, "301", "302");
+    assert!(j.menu(&["Records", "New Record"]));
+    j.run(3);
+    assert_eq!(found(&mut j), 4);
+    let at = *j.content_inputs().last().unwrap();
+    j.type_at(at, "9");
+    j.h.key_press(egui::Key::Tab);
+    j.run(2);
+    assert!(j.menu(&["Records", "Duplicate Record"]));
+    assert!(j.h.state_mut().commit());
+    assert_eq!(amounts(&other), ["302", "502", "103", "9", "9"]);
+    assert_eq!(total(&j), "405", "Main's calculation");
+    assert!(j.menu(&["Records", "Delete Record…"]));
+    assert!(j.click("Delete"), "the confirmation");
+    j.run(3);
+    assert_eq!(amounts(&other), ["302", "502", "103", "9"]);
+    assert_eq!(found(&mut j), 4);
+    assert!(j.app().messages.is_empty());
+
+    assert!(j.menu(&["Records", "Delete All Records…"]));
+    assert!(j.click("Delete All"), "the confirmation");
+    j.run(2);
+    assert_eq!(j.app().messages.len(), 1, "no alert");
+    assert_eq!((found(&mut j), amounts(&other).len()), (4, 4));
+    j.h.state_mut().messages.clear();
+    assert_eq!(std::fs::read(&main).unwrap(), own, "Main was written");
+    assert_eq!(j.db().tables.len(), 1);
+    j.finish();
+}
+
+/// A file that is read-only, held by another program, open in another
+/// window, or that cannot be replaced: the commit says so, both files stay
+/// as they were, and the record can be reverted or committed later.
+#[test]
+fn another_file_that_cannot_be_written_is_left_alone() {
+    let (mut j, main, other) = start("ext_refuse", Some(orders(None)));
+    on_orders(&mut j, &main);
+    let (own, before) = (
+        std::fs::read(&main).unwrap(),
+        std::fs::read(&other).unwrap(),
+    );
+    let refused = |j: &mut J, why: &str| {
+        assert!(!j.h.state_mut().commit(), "{why}: committed");
+        j.run(3);
+        let text = j.app().alert.clone().expect(why).0;
+        assert!(text.contains("orders") && text.contains(why), "{text}");
+        assert_eq!(std::fs::read(&other).unwrap(), before, "{why}");
+        assert_eq!(std::fs::read(&main).unwrap(), own, "{why}");
+    };
+    let read_only = |on: bool| {
+        let mut p = std::fs::metadata(&other).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(&other, p).unwrap();
+    };
+    read_only(true);
+    edit(&mut j, "301", "999");
+    refused(&mut j, "read-only");
+    read_only(false);
+    revert(&mut j);
+    assert!(shows(&j, "301"));
+
+    #[cfg(windows)]
+    {
+        let held = std::fs::File::open(&other).unwrap();
+        edit(&mut j, "301", "999");
+        refused(&mut j, "another program");
+        drop(held);
+        revert(&mut j);
     }
-    assert_eq!(format!("{:?}", j.db().tables), own);
+
+    // The temporary file cannot be written.
+    let tmp = other.with_file_name("orders.fmp12.basecraft-tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    edit(&mut j, "301", "999");
+    refused(&mut j, "were not saved");
+    std::fs::remove_dir(&tmp).unwrap();
+    revert(&mut j);
+    // A record that cannot be deleted stays.
+    std::fs::create_dir(&tmp).unwrap();
+    assert!(j.menu(&["Records", "Delete Record…"]));
+    assert!(j.click("Delete"), "the confirmation");
+    j.run(3);
+    assert_eq!(j.app().messages.len(), 1);
+    j.h.state_mut().messages.clear();
+    std::fs::remove_dir(&tmp).unwrap();
+    j.run(3);
+    assert!(shows(&j, "301"));
     assert_eq!(std::fs::read(&other).unwrap(), before);
+
+    edit(&mut j, "301", "999");
+    j.h.state_mut().open_path(&other);
+    j.run(4);
+    refused(&mut j, "another window");
+    // Closed there: the same record is now committed.
+    j.h.state_mut().others.clear();
+    j.h.state_mut().alert = None;
+    j.run(3);
+    assert!(j.h.state_mut().commit(), "{:?}", j.app().alert);
+    assert_eq!(amounts(&other), ["999", "502", "103"]);
+    j.finish();
+}
+
+/// The other file changed on disk: read again when nothing is edited, not
+/// written over when a record is.
+#[test]
+fn another_file_changed_on_disk_is_not_written_over() {
+    let (mut j, main, other) = start("ext_disk", Some(orders(None)));
+    on_orders(&mut j, &main);
+    let elsewhere = |value: &str| {
+        let f = fmp12::File::open(&other).unwrap();
+        let mut db = Database::load(&f).unwrap();
+        let t = db.tables[0].id;
+        let amount = db.tables[0].field_by_name("Amount").unwrap().id;
+        db.set_values(t, 2, &[(amount, value.into())]);
+        std::fs::write(&other, db.save(&f).unwrap()).unwrap();
+    };
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    elsewhere("104");
+    j.run(3);
+    assert_eq!(total(&j), "405", "not read again");
+
+    edit(&mut j, "301", "999");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    elsewhere("105");
+    j.run(3);
+    assert!(!j.h.state_mut().commit());
+    j.run(2);
+    assert_eq!(amounts(&other), ["301", "502", "105"]);
+    revert(&mut j);
+    assert_eq!(total(&j), "406", "not read again after the revert");
+    edit(&mut j, "301", "999");
+    assert!(j.h.state_mut().commit(), "{:?}", j.app().alert);
+    assert_eq!(amounts(&other), ["999", "502", "105"]);
+    j.finish();
+}
+
+/// A script's Set Field on the other file's record, left uncommitted, is
+/// saved when it ends; one that cannot be written gives its error.
+#[test]
+fn a_scripts_edit_reaches_the_other_file() {
+    use fmp12::scripts::{Script, Step, StepParams, id};
+    let (mut j, main, other) = start("ext_script", Some(orders(None)));
+    let table = on_orders(&mut j, &main);
+    let (to, amount) = (
+        orders_to(&j),
+        j.db()
+            .table(table)
+            .unwrap()
+            .field_by_name("Amount")
+            .unwrap()
+            .id,
+    );
+    let mut set = Step::new(id::SET_FIELD);
+    let names = script::text::Names {
+        db: j.db(),
+        scripts: &[],
+    };
+    set.params = StepParams::SetField {
+        field: Some(fmp12::scripts::FieldRef {
+            to,
+            field: amount,
+            repetition: 1,
+        }),
+        value: Some(names.compile("Orders::Amount + 1").unwrap()),
+        repetition: None,
+    };
+    let mut commit = Step::new(id::COMMIT);
+    commit.params = StepParams::Commit {
+        skip_validation: false,
+        dialog: false,
+        force: false,
+    };
+    let perform = |j: &mut J, steps: Vec<Step>| {
+        let e = j.h.state_mut().engine.as_mut().unwrap();
+        e.scripts = vec![Script {
+            id: 1,
+            name: "S".into(),
+            steps,
+            ..Default::default()
+        }];
+        j.h.state_mut().start_run(false, |e, h| e.start(h, 1, None));
+        j.run(3);
+    };
+    perform(&mut j, vec![set.clone()]);
+    assert_eq!(amounts(&other), ["302", "502", "103"]);
+    let tmp = other.with_file_name("orders.fmp12.basecraft-tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    perform(&mut j, vec![set, commit]);
+    assert_eq!(j.app().engine.as_ref().unwrap().last_error(), 800);
+    std::fs::remove_dir(&tmp).unwrap();
+    assert_eq!(amounts(&other), ["302", "502", "103"]);
+    revert(&mut j);
+    assert_eq!(total(&j), "405");
     j.finish();
 }
 

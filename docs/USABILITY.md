@@ -77,7 +77,7 @@ Bugs the journey found, fixed with it:
 | Accounts and privilege sets | ✅ | File › Manage › Security… | |
 | Change the account password | ✅ | File › Change Password… | |
 | Custom functions | ✅ | File › Manage › Custom Functions… | |
-| External data sources | 🟡 | File › Manage › External Data Sources… | FileMaker sources are added, edited and deleted; Specify Table offers their files' tables, whose fields and records show, read-only, in relationships, layouts, portals, calculations (copied and pasted ones, the XML copy and the design report included), finds and sorts (the other file's own login and privileges apply; not in the web version); ODBC: the panel and DSN chooser only, an ODBC source is not saved |
+| External data sources | 🟡 | File › Manage › External Data Sources… | FileMaker sources are added, edited and deleted; Specify Table offers their files' tables, whose fields and records show in relationships, layouts, portals, calculations (copied and pasted ones, the XML copy and the design report included), finds and sorts (the other file's own login and privileges apply; not in the web version); its records are edited, created, duplicated, reverted and deleted one at a time, and each commit writes that file (Import, Replace, Relookup, Delete All / Delete Found, Truncate, containers and globals of its tables stay refused); ODBC: the panel and DSN chooser only, an ODBC source is not saved |
 | Container storage settings | 🟡 | File › Manage › Containers… | base folder and thumbnails work; Transfer Data… stays greyed (REC-08 v1.7) |
 | File options (open layout, triggers, spelling, text) | ✅ | File › File Options… | |
 | Encryption at rest | ✅ | File › Save a Copy As… (encrypted), password at open | |
@@ -305,7 +305,7 @@ What a user now meets, from the analyst's sweep answers:
 4. ~~No Find Again / Replace & Find Again~~: done (APP-12).
 5. ~~Merge Field…, Insert › Picture… and Insert › Field/Control greyed in Layout mode~~:
    done, with Format › Set Script Triggers….
-6. **Partial Manage dialogs**: External Data Sources (ODBC sources not saved, records of another file's table read-only), Containers
+6. **Partial Manage dialogs**: External Data Sources (ODBC sources not saved, no Import, Replace, Relookup or Delete All on another file's table), Containers
    (Transfer Data greyed), Custom Menus (no item moves, an item's action step not kept); Manage Themes done (LAY-04 v1.3).
 
 The full ranked list is [GAPS.md](GAPS.md).

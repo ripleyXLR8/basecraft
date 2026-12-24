@@ -607,7 +607,7 @@ impl App {
             return;
         };
         if let Some(source) = l.source {
-            return self.external_opened(source, l.path.as_deref(), db);
+            return self.external_opened(source, l.path.as_deref(), db, l.file);
         }
         self.opened(l.name, db, l.file);
         self.external.login = l.change.is_none().then_some((l.account, l.password));

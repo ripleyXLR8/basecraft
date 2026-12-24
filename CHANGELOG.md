@@ -45,9 +45,14 @@ Measured state (counts asserted by tests, see the linked pages):
   Themes, Custom Menus, Containers, External Data Sources (in part).
 - Tables of another FileMaker file (File › Manage › External Data Sources,
   then Specify Table in the relationships graph): their fields and records show
-  on layouts, in portals, calculations, finds and sorts, read-only, under the
-  other file's own accounts and privileges. Copied formulas, the XML copy and
-  the design report name their fields.
+  on layouts, in portals, calculations, finds and sorts, under the other file's
+  own accounts and privileges. Copied formulas, the XML copy and the design
+  report name their fields.
+- Records of another file's table can be edited, created (from a portal's empty
+  row too), duplicated, reverted and deleted one at a time, by hand or by
+  script. The commit writes the other file, under its own privileges, field
+  validation and auto-enter options; a file that is read-only, in use, open in
+  another window or changed since it was read is left as it is, with an alert.
 - Save a Copy As (copy, compacted, clone, self-contained, encrypted), Save a
   Copy as XML, Recover and consistency check.
 - Encryption at rest: encrypted files open with their password and are saved
@@ -208,8 +213,8 @@ issue #1, among others:
   FileMaker's own "not available" error. No iOS-only features (Live Text).
 - Plug-ins: installation is recorded, but no native plug-in code is loaded.
 - 21 of 86 user capabilities are partial or missing, among them External Data
-  Sources (another file's occurrence shows no records; ODBC sources not
-  saved), container Transfer Data, parts of Custom Menus, themes and text
+  Sources (no import, replace or delete-all on another file's table; ODBC
+  sources not saved), container Transfer Data, parts of Custom Menus, themes and text
   formatting in Layout mode (see [GAPS.md](docs/GAPS.md)).
 - Encryption: encrypting a plain file from the app and AES-128 files are not
   supported. External-server and OAuth accounts cannot log in; "Run script

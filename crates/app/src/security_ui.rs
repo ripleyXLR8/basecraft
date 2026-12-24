@@ -18,6 +18,9 @@ use fmp12::security::{
 use crate::chrome::{self, rgb};
 use crate::{App, Database, i18n, wpf};
 
+/// 🔸 Another file's account that must change its password.
+const CHANGE_THERE: &str =
+    "This account's password must be changed: open that file first to change it.";
 /// The login dialog's check box (SEC-01 v1.7 §2.2), never ticked.
 const SAVE_PASSWORD: &str = "Save password in credential manager";
 
@@ -59,6 +62,9 @@ pub fn t(key: &'static str) -> &'static str {
         "The passwords do not match." => "Les mots de passe ne correspondent pas.",
         "Encryption passwords cannot be recovered." => {
             "Les mots de passe de chiffrement ne peuvent pas être récupérés."
+        }
+        CHANGE_THERE => {
+            "Le mot de passe de ce compte doit être modifié : ouvrez d'abord ce fichier pour le faire."
         }
         "Container file not found:" => "Fichier de conteneur introuvable :",
         "Accounts" => "Comptes",
@@ -293,6 +299,9 @@ pub struct Login {
     /// The account must change its password: « Modifier mot de passe ».
     pub change: Option<Change>,
     pub error: Option<String>,
+    /// The file is that of this data source of the open file
+    /// (`external_ui.rs`), not one to show.
+    pub source: Option<u32>,
 }
 
 /// The forced password change dialog (SEC-01 §2.4).
@@ -456,6 +465,7 @@ impl App {
             guest,
             change: None,
             error: None,
+            source: None,
         });
     }
 
@@ -596,7 +606,11 @@ impl App {
         let Some(l) = self.security.login.take() else {
             return;
         };
+        if let Some(source) = l.source {
+            return self.external_opened(source, l.path.as_deref(), db);
+        }
         self.opened(l.name, db, l.file);
+        self.external.login = l.change.is_none().then_some((l.account, l.password));
         if let Some(d) = self.doc.as_mut() {
             // SEC-01 v1.2 L20: account steps give 6 on a read-only file.
             d.db.access.read_only = l
@@ -605,6 +619,19 @@ impl App {
                 .and_then(|p| std::fs::metadata(p).ok())
                 .is_some_and(|m| m.permissions().readonly());
             d.path = l.path;
+        }
+    }
+
+    /// The login dialog is given up: another file's tables stay without
+    /// data (212, SEC-01 §2.3).
+    fn login_abandoned(&mut self) {
+        if let Some((source, name)) = self
+            .security
+            .login
+            .take()
+            .and_then(|l| Some((l.source?, l.name)))
+        {
+            self.external_failed(source, engine::NO_ACCOUNT, &name);
         }
     }
 
@@ -619,7 +646,7 @@ impl App {
         l.change = None;
         l.password.clear();
         if l.attempts >= fmstore::accounts::MAX_ATTEMPTS {
-            self.security.login = None;
+            self.login_abandoned();
         } else {
             l.error = Some(wrong_password().to_string());
         }
@@ -685,8 +712,7 @@ impl App {
             });
         });
         if cancel {
-            self.security.login = None;
-            return;
+            return self.login_abandoned();
         }
         let r = if guest {
             Database::load_as_guest(&l.file)
@@ -697,6 +723,11 @@ impl App {
         };
         match r {
             Ok(db) => self.opened_from_login(db),
+            // Another file is only read: its password is changed there.
+            Err(fmp12::Error::Login(security::LoginError::MustChange)) if l.source.is_some() => {
+                l.password.clear();
+                l.error = Some(t(CHANGE_THERE).to_string());
+            }
             // A correct login whose account must change its password.
             Err(fmp12::Error::Login(security::LoginError::MustChange)) => {
                 l.password.clear();
@@ -709,7 +740,7 @@ impl App {
             Err(fmp12::Error::Security(e)) => l.error = Some(e),
             Err(e) => {
                 self.error = Some(e.to_string());
-                self.security.login = None;
+                self.login_abandoned();
             }
         }
     }

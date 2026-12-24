@@ -11,7 +11,8 @@
 //! (`fmstore::occurrences::delete_source`, refused while an occurrence or
 //! a value list uses it). Open File / Close File on a source are the
 //! script engine's (`script::datafiles`). [`source_file`] reads a source's
-//! file, for Specify Table and value lists of another file.
+//! file, for value lists of another file (`external_ui.rs` opens it for
+//! table occurrences).
 //!
 //! SCH-05 v1.5 §2.5: *Type* FileMaker / ODBC; the ODBC panel (DSN with
 //! *Définir...*, *Authentification*, *Filtrer les tables*), the editor's
@@ -29,7 +30,7 @@ use fmstore::occurrences::{SourcePath, read_sources};
 
 use crate::{App, i18n, wpf};
 
-fn l(fr: &'static str, en: &'static str) -> &'static str {
+pub(crate) fn l(fr: &'static str, en: &'static str) -> &'static str {
     if i18n::french() { fr } else { en }
 }
 
@@ -93,16 +94,21 @@ fn dsns() -> Vec<(String, String)> {
 
 /// The file of FileMaker data source `id` of the file `bytes` whose folder
 /// is `dir` (SCH-05 §2.4: its lines in order, the first file found). No
-/// script runs here: a `$$variable` line reads as empty.
-pub(crate) fn source_path(bytes: &[u8], dir: Option<&Path>, id: u32) -> Option<PathBuf> {
-    let s = read_sources(bytes).ok()?.remove(&id)?;
+/// script runs here: a `$$variable` line reads as empty. None found: 100,
+/// or 802 for an empty variable.
+pub(crate) fn source_path(bytes: &[u8], dir: Option<&Path>, id: u32) -> Result<PathBuf, u32> {
+    let s = read_sources(bytes).ok().and_then(|mut s| s.remove(&id));
+    let (Some(s), Some(dir)) = (s, dir) else {
+        return Err(100);
+    };
     let none = |_: &str| String::new();
-    fmstore::runtime::resolve_paths(dir?, &s.paths, &none, &fmstore::runtime::RealFs).ok()
+    fmstore::runtime::resolve_paths(dir, &s.paths, &none, &fmstore::runtime::RealFs)
+        .map_err(u32::from)
 }
 
 /// [`source_path`]'s file, read; `None` when missing or not readable.
 pub(crate) fn source_file(bytes: &[u8], dir: Option<&Path>, id: u32) -> Option<fmp12::File> {
-    let b = std::fs::read(source_path(bytes, dir, id)?).ok()?;
+    let b = std::fs::read(source_path(bytes, dir, id).ok()?).ok()?;
     fmp12::File::from_bytes(b).ok()
 }
 
@@ -181,6 +187,7 @@ impl App {
             e.more.sources.insert(id, lines);
         }
         self.refresh_external_lists();
+        self.forget_external(id);
         Ok(())
     }
 
@@ -190,6 +197,7 @@ impl App {
         if let Some(e) = self.engine.as_mut() {
             e.more.sources.remove(&id);
         }
+        self.forget_external(id);
         Ok(())
     }
 

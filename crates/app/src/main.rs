@@ -38,6 +38,9 @@ mod design;
 mod design_kittests;
 mod display;
 mod editing;
+#[cfg(test)]
+mod external_tests;
+mod external_ui;
 mod fmclip;
 mod fonts;
 mod fr_names;
@@ -284,6 +287,8 @@ struct App {
     security: security_ui::State,
     /// File › Open Remote… and the hosted file's session (`remote_ui.rs`).
     remote: remote_ui::State,
+    /// The other files whose tables this one shows (`external_ui.rs`).
+    external: external_ui::State,
     /// Background windows of this file (`windows.rs`).
     wins: windows::State,
     /// Other files open at once, each in its own OS window.
@@ -4953,6 +4958,7 @@ impl App {
         if let Some((name, bytes)) = picked {
             self.open_more(name, bytes);
         }
+        self.external_tables();
         // Get ( CacheFileName ) and Get ( EncryptionState ) of this file,
         // for every calculation.
         calc::functions::set_cache_number(self.cache_number.max(1));

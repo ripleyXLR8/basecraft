@@ -1389,7 +1389,10 @@ fn report_xml(stem: &str, m: &Model<'_>, o: &Options, version: &str) -> String {
             "Table",
             &[
                 ("id", (0x104000 | u64::from(t.id)).to_string()),
-                ("baseTableId", t.base_table.to_string()),
+                (
+                    "baseTableId",
+                    fmp12::graph::native_id(t.base_table).to_string(),
+                ),
                 ("baseTable", base.into()),
                 ("name", t.name.clone()),
             ],

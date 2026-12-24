@@ -94,11 +94,7 @@ struct ChartEdit {
     x_title: String,
     y_title: String,
     x: String,
-    /// (value, name) per Y series.
-    series: Vec<(String, String)>,
-    /// The number of Y series of the block as read.
-    blocks: usize,
-    size: String,
+    series: Vec<SeriesEdit>,
     error: Option<String>,
     /// The inspector's open section (VIS-48): 0 Graphique, 1 Styles, 2
     /// Source de données.
@@ -107,6 +103,19 @@ struct ChartEdit {
     sel: usize,
     /// *Indiquer le calcul* open for a box ([`ChartEdit::text`]'s index).
     calc: Option<(u8, super::controls_ui::CalcEdit)>,
+}
+
+/// One Y series of Chart Setup; the last three are *Bulles*' (CHT-01 v1.1
+/// §2.4).
+#[derive(Default)]
+struct SeriesEdit {
+    /// As read (`None`: added in the dialog).
+    orig: Option<ch::SeriesCalcs>,
+    data: String,
+    name: String,
+    x: String,
+    radius: String,
+    labels: String,
 }
 
 /// Objects that get a tab-order arrow (LAY-06 v1.10 §2.2.1: fields, the
@@ -443,8 +452,11 @@ impl ChartEdit {
                 .map(|k| calc_text(doc, &k.source))
                 .unwrap_or_default()
         };
-        let has = |k: u16| c.calc(ch::y_data(k)).is_some() || c.calc(ch::series_name(k)).is_some();
-        let n = (1u16..).take_while(|&k| has(k)).last().unwrap_or(1);
+        let shown = |k: &Option<Calc>| {
+            k.as_ref()
+                .map(|k| calc_text(doc, &k.source))
+                .unwrap_or_default()
+        };
         ChartEdit {
             id,
             rect: None,
@@ -453,11 +465,18 @@ impl ChartEdit {
             x_title: t(ch::X_TITLE),
             y_title: t(ch::Y_TITLE),
             x: t(ch::X_DATA),
-            series: (1..=n)
-                .map(|k| (t(ch::y_data(k)), t(ch::series_name(k))))
+            series: c
+                .series_list()
+                .into_iter()
+                .map(|s| SeriesEdit {
+                    data: shown(&s.data),
+                    name: shown(&s.name),
+                    x: shown(&s.x),
+                    radius: shown(&s.radius),
+                    labels: shown(&s.labels),
+                    orig: Some(s),
+                })
                 .collect(),
-            blocks: usize::from(n),
-            size: t(ch::SUB_0004),
             error: None,
             section: 0,
             sel: 0,
@@ -483,9 +502,7 @@ impl ChartEdit {
             x_title: String::new(),
             y_title: String::new(),
             x: String::new(),
-            series: vec![(String::new(), String::new())],
-            blocks: 1,
-            size: String::new(),
+            series: vec![SeriesEdit::default()],
             error: None,
             section: 0,
             sel: 0,
@@ -501,20 +518,21 @@ impl ChartEdit {
         print::chart::kind(&self.chart)
     }
 
-    /// The chart with the calculations compiled (an empty one is removed;
-    /// series values and a bubble's size are required) and the block's
-    /// series as many as the dialog's.
+    /// The chart with the changed calculations compiled (an emptied one is
+    /// removed; a series' values are required), its series sub-nodes
+    /// numbered from the whole list and the block's series as many as the
+    /// dialog's. What was not changed keeps its bytes.
     fn build(&self, doc: &Doc) -> Result<Chart, String> {
-        let opt = |s: &str| -> Result<Option<Calc>, String> {
+        let calc = |orig: Option<&Calc>, s: &str| -> Result<Option<Calc>, String> {
+            if let Some(o) = orig.filter(|o| calc_text(doc, &o.source) == s) {
+                return Ok(Some(o.clone()));
+            }
             if s.trim().is_empty() {
                 return Ok(None);
             }
             let source = compile(doc, s)?;
             let exec = fmp12::calc::compiled(&source).unwrap_or_else(|_| source.clone());
             Ok(Some(Calc { source, exec }))
-        };
-        let req = |s: &str| -> Result<Calc, String> {
-            opt(s)?.ok_or_else(|| tr("Specify a calculation for each series.").to_string())
         };
         let mut c = self.chart.clone();
         for (sub, text) in [
@@ -523,28 +541,38 @@ impl ChartEdit {
             (ch::Y_TITLE, &self.y_title),
             (ch::X_DATA, &self.x),
         ] {
-            c.set_calc(sub, opt(text)?);
+            c.set_calc(sub, calc(self.chart.calc(sub), text)?);
         }
-        let last = self.series.len().max(self.blocks);
-        for k in 1..=last as u16 {
-            let (v, n) = match self.series.get(usize::from(k) - 1) {
-                Some((v, n)) => (Some(req(v)?), opt(n)?),
-                None => (None, None),
-            };
-            c.set_calc(ch::y_data(k), v);
-            c.set_calc(ch::series_name(k), n);
+        let mut list = vec![];
+        for e in &self.series {
+            let o = e.orig.clone().unwrap_or_default();
+            let data = calc(o.data.as_ref(), &e.data)?;
+            // A series FileMaker saved without values may stay so.
+            if data.is_none() && (e.orig.is_none() || o.data.is_some()) {
+                return Err(tr("Specify a calculation for each series.").to_string());
+            }
+            list.push(ch::SeriesCalcs {
+                data,
+                name: calc(o.name.as_ref(), &e.name)?,
+                x: calc(o.x.as_ref(), &e.x)?,
+                radius: calc(o.radius.as_ref(), &e.radius)?,
+                labels: calc(o.labels.as_ref(), &e.labels)?,
+                unseen: o.unseen,
+            });
         }
-        let size = match self.kind() {
-            Kind::Bubble => Some(req(&self.size)?),
-            _ => None,
-        };
-        c.set_calc(ch::SUB_0004, size);
+        let blocks = usize::from(c.series_count());
+        for (sub, _) in ch::series_calcs(&c.series_list()) {
+            c.set_calc(sub, None);
+        }
+        for (sub, k) in ch::series_calcs(&list) {
+            c.set_calc(sub, Some(k));
+        }
         let err = |e: ch::ChartError| e.to_string();
         let s = c.settings.as_mut().ok_or("no chart settings")?;
-        for _ in self.blocks..self.series.len() {
+        for _ in blocks..list.len() {
             s.add_y_series().map_err(err)?;
         }
-        for _ in self.series.len()..self.blocks {
+        for _ in list.len()..blocks {
             s.remove_y_series().map_err(err)?;
         }
         Ok(c)
@@ -553,7 +581,8 @@ impl ChartEdit {
 
 impl ChartEdit {
     /// Chart Setup's calculation box `i`: 0 the title, 1 the X title, 2
-    /// the X data, 3 the Y title, then the shown series' data (4) and name.
+    /// the X data, 3 the Y title, then the shown series' data (4), name (5)
+    /// and *Bulles* X data, radius and labels.
     fn text(&mut self, i: u8) -> &mut String {
         let s = self.sel.min(self.series.len().saturating_sub(1));
         match i {
@@ -561,8 +590,11 @@ impl ChartEdit {
             1 => &mut self.x_title,
             2 => &mut self.x,
             3 => &mut self.y_title,
-            4 => &mut self.series[s].0,
-            _ => &mut self.series[s].1,
+            4 => &mut self.series[s].data,
+            5 => &mut self.series[s].name,
+            6 => &mut self.series[s].x,
+            7 => &mut self.series[s].radius,
+            _ => &mut self.series[s].labels,
         }
     }
 }
@@ -679,35 +711,157 @@ fn chart_source_rows(ui: &mut egui::Ui, doc: &Doc, e: &mut ChartEdit, related: &
     }
 }
 
-/// Chart Setup's options in the block: legend, data points, and the
-/// pie's labels or the other types' major grid. A setter refuses only an
-/// unreadable block: then nothing changes.
+/// A labelled list of Chart Setup's Styles; the choice made. A value that
+/// is not listed shows as « — » and stays as stored.
+fn chart_pick<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &'static str,
+    cur: Option<T>,
+    items: &[(T, &'static str)],
+) -> Option<T> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        let name = ui.label(tr(label));
+        let shown = items.iter().find(|i| Some(i.0) == cur);
+        egui::ComboBox::from_id_salt(("chart_pick", label))
+            .selected_text(shown.map_or("—", |i| tr(i.1)))
+            .show_ui(ui, |ui| {
+                for (v, n) in items {
+                    if ui.selectable_label(Some(*v) == cur, tr(n)).clicked() {
+                        picked = Some(*v);
+                    }
+                }
+            })
+            .response
+            .labelled_by(name.id);
+    });
+    picked.filter(|v| Some(*v) != cur)
+}
+
+type Setter<T> = fn(&mut ch::Settings, T) -> Result<(), ch::ChartError>;
+
+/// Chart Setup's options in the block (CHT-02 §2.2, §2.5): style, colours,
+/// background, legend, data points, and the pie's labels or the other
+/// types' major grid. Only the values the spec gives are offered. A setter
+/// refuses only an unreadable block: then nothing changes.
 fn chart_options(ui: &mut egui::Ui, s: &mut ch::Settings, kind: Kind) {
-    let mut check =
-        |ui: &mut egui::Ui,
-         label: &'static str,
-         get: fn(&ch::Settings) -> Option<bool>,
-         set: fn(&mut ch::Settings, bool) -> Result<(), ch::ChartError>| {
-            let mut on = get(s).unwrap_or(false);
-            if ui.checkbox(&mut on, tr(label)).changed() {
-                let _ = set(s, on);
+    use ch::{Background, LegendFrame, LegendPosition, Rgba};
+    fn check(
+        ui: &mut egui::Ui,
+        s: &mut ch::Settings,
+        label: &'static str,
+        get: fn(&ch::Settings) -> Option<bool>,
+        set: Setter<bool>,
+    ) {
+        let mut on = get(s).unwrap_or(false);
+        if ui.checkbox(&mut on, tr(label)).changed() {
+            let _ = set(s, on);
+        }
+    }
+    fn colour(
+        ui: &mut egui::Ui,
+        s: &mut ch::Settings,
+        label: &'static str,
+        get: fn(&ch::Settings) -> Option<Rgba>,
+        set: Setter<Rgba>,
+    ) {
+        let Some(mut c) = get(s) else { return };
+        ui.horizontal(|ui| {
+            let name = ui.label(tr(label));
+            let b = ui.color_edit_button_srgba_unmultiplied(&mut c);
+            if b.labelled_by(name.id).changed() {
+                let _ = set(s, c);
             }
-        };
+        });
+    }
+    let style = s.shaded().zip(s.three_d());
+    let styles = [
+        ((false, false), "Solid - Flat"),
+        ((true, false), "Shaded - Flat"),
+        ((false, true), "Solid - 3D"),
+        ((true, true), "Shaded - 3D"),
+    ];
+    if let Some((shaded, three_d)) = chart_pick(ui, "Chart style", style, &styles) {
+        let _ = s.set_shaded(shaded);
+        let _ = s.set_three_d(three_d);
+    }
+    // 🔸 The other positions of FileMaker's list are not known.
+    let themes = [(0, "FileMaker Colors"), (3, "Earth"), (5, "Pastel")];
+    if let Some(t) = chart_pick(ui, "Color scheme", s.colour_theme(), &themes) {
+        let _ = s.set_colour_theme(t);
+    }
+    let backs = [
+        (Background::Transparent, "Transparent"),
+        (Background::Solid, "Solid fill"),
+    ];
+    // Charts pasted in FileMaker hold 2, 1: transparent too, kept as stored.
+    let back = s.background().map(|b| match b {
+        Background::Other(2, _) => Background::Transparent,
+        b => b,
+    });
+    if let Some(b) = chart_pick(ui, "Chart background", back, &backs) {
+        let _ = s.set_background(b);
+    }
+    colour(
+        ui,
+        s,
+        "Background color",
+        ch::Settings::background_colour,
+        ch::Settings::set_background_colour,
+    );
+    ui.separator();
     check(
         ui,
+        s,
         "Show legend",
         ch::Settings::legend,
         ch::Settings::set_legend,
     );
+    let places = [
+        (LegendPosition::Top, "Top"),
+        (LegendPosition::Bottom, "Bottom"),
+    ];
+    if let Some(p) = chart_pick(ui, "Legend position", s.legend_position(), &places) {
+        let _ = s.set_legend_position(p);
+    }
+    let frames = [
+        (LegendFrame::None, "No frame"),
+        (LegendFrame::Rectangle, "Rectangular frame"),
+    ];
+    if let Some(f) = chart_pick(ui, "Legend frame", s.legend_frame(), &frames) {
+        let _ = s.set_legend_frame(f);
+    }
+    colour(
+        ui,
+        s,
+        "Frame color",
+        ch::Settings::legend_frame_colour,
+        ch::Settings::set_legend_frame_colour,
+    );
+    colour(
+        ui,
+        s,
+        "Legend background",
+        ch::Settings::legend_background,
+        ch::Settings::set_legend_background,
+    );
+    ui.separator();
+    let points = if kind == Kind::Pie {
+        "Show values on chart"
+    } else {
+        "Show data points on chart"
+    };
     check(
         ui,
-        "Show data points on chart",
+        s,
+        points,
         ch::Settings::data_labels,
         ch::Settings::set_data_labels,
     );
     if kind != Kind::Pie {
         check(
             ui,
+            s,
             "Major grid",
             ch::Settings::major_grid,
             ch::Settings::set_major_grid,
@@ -716,26 +870,30 @@ fn chart_options(ui: &mut egui::Ui, s: &mut ch::Settings, kind: Kind) {
     }
     check(
         ui,
-        "Values",
-        ch::Settings::real_values,
-        ch::Settings::set_real_values,
-    );
-    check(
-        ui,
+        s,
         "Percentages",
         ch::Settings::percentages,
         ch::Settings::set_percentages,
     );
+    // Greyed until *Pourcentages* is on (§2.5).
     let mut dec = s.decimals().unwrap_or(0);
-    ui.horizontal(|ui| {
-        ui.label(tr("Decimal places"));
-        if ui
-            .add(egui::DragValue::new(&mut dec).range(0..=10))
-            .changed()
-        {
-            let _ = s.set_decimals(dec);
-        }
+    ui.add_enabled_ui(s.percentages() == Some(true), |ui| {
+        ui.horizontal(|ui| {
+            let name = ui.label(tr("Decimal places"));
+            let max = dec.max(10);
+            let b = ui.add(egui::DragValue::new(&mut dec).range(0..=max));
+            if b.labelled_by(name.id).changed() {
+                let _ = s.set_decimals(dec);
+            }
+        });
     });
+    check(
+        ui,
+        s,
+        "Values",
+        ch::Settings::real_values,
+        ch::Settings::set_real_values,
+    );
 }
 
 /// A condition as the dialog edits it.
@@ -1594,7 +1752,7 @@ impl Designer {
                 {
                     std::mem::swap(&mut e.x_title, &mut e.y_title);
                     if let Some(s) = e.series.first_mut() {
-                        std::mem::swap(&mut e.x, &mut s.0);
+                        std::mem::swap(&mut e.x, &mut s.data);
                     }
                 }
                 // ponytail: the preview is not generated, so nothing to pause.
@@ -1830,7 +1988,7 @@ impl Designer {
                         )
                         .clicked()
                         {
-                            e.series.push((String::new(), String::new()));
+                            e.series.push(SeriesEdit::default());
                             e.sel = e.series.len() - 1;
                         }
                         let mut on = legend;
@@ -1858,8 +2016,7 @@ impl Designer {
                         {
                             ok(s.set_data_labels(points));
                         }
-                        // The axis tabs: X in front. ponytail: the label angle is
-                        // not stored, shown greyed at 0.
+                        // The axis tabs: X in front (🔸 the Y tab's options).
                         let tabs = at(o, [739.0, 532.0, 264.0, 102.0]);
                         wpf::w32_region(
                             ui,
@@ -1893,9 +2050,18 @@ impl Designer {
                         }
                         let angle = l("Angle d'étiquette :", "Label angle:");
                         text(ui, [751.0, 567.0, 105.0, 13.0], angle, true);
-                        let mut zero = "0".to_string();
+                        // Byte 161 (CHT-02 §2.2).
+                        let turn = e.settings().and_then(|s| s.x_label_angle()).unwrap_or(0);
+                        let mut typed = turn.to_string();
                         let r = at(o, [884.0, 562.0, 33.0, 23.0]);
-                        wpf::w32_box(ui, r, &mut zero, angle.trim_end_matches([' ', ':']), false);
+                        let name = angle.trim_end_matches([' ', ':']);
+                        let mut new = turn;
+                        if wpf::w32_box(ui, r, &mut typed, name, true).changed() {
+                            new = match typed.trim() {
+                                "" => 0,
+                                t => t.parse::<u8>().map_or(turn, |a| a.min(90)),
+                            };
+                        }
                         let arrows = at(o, [925.0, 562.0, 17.0, 23.0]);
                         p.rect_filled(arrows, 0.0, rgb(0xFAFAFA));
                         triangle(
@@ -1910,6 +2076,22 @@ impl Designer {
                             'v',
                             rgb(0x1A1A1A),
                         );
+                        let step = ui.interact(
+                            arrows,
+                            ui.scope_id().with("chart_angle"),
+                            egui::Sense::click(),
+                        );
+                        if let Some(p) = step.interact_pointer_pos().filter(|_| step.clicked()) {
+                            new = match p.y < arrows.center().y {
+                                true => turn.saturating_add(1).min(90),
+                                false => turn.saturating_sub(1),
+                            };
+                        }
+                        if new != turn
+                            && let Some(s) = e.settings()
+                        {
+                            ok(s.set_x_label_angle(new));
+                        }
                     }
                     // Styles and Source de données: BaseCraft's own options.
                     section => {
@@ -1932,12 +2114,28 @@ impl Designer {
                                 egui::Grid::new("chart_source")
                                     .num_columns(2)
                                     .show(ui, |ui| {
-                                        if kind == Kind::Bubble {
-                                            ui.label(tr("Bubble size"));
+                                        // The shown series' own data
+                                        // (CHT-01 v1.1 §2.4).
+                                        let own = [
+                                            (6, "X-axis data"),
+                                            (7, "Radius data"),
+                                            (8, "Label data"),
+                                        ];
+                                        for (i, n) in own {
+                                            if kind != Kind::Bubble {
+                                                break;
+                                            }
+                                            let name = ui.label(format!(
+                                                "{} ({} {})",
+                                                tr(n),
+                                                l("Série", "Series"),
+                                                e.sel + 1
+                                            ));
                                             ui.add(
-                                                egui::TextEdit::singleline(&mut e.size)
-                                                    .desired_width(150.0),
-                                            );
+                                                egui::TextEdit::singleline(e.text(i))
+                                                    .desired_width(110.0),
+                                            )
+                                            .labelled_by(name.id);
                                             ui.end_row();
                                         }
                                         chart_source_rows(ui, doc, &mut e, &related);
@@ -3972,6 +4170,13 @@ pub(super) fn paint(
                 Color32::from_gray(90),
             );
         }
+        kind::EXTERNAL => {
+            let Some(c) = o.chart.as_deref() else {
+                return false;
+            };
+            lk.paint_box(painter, r);
+            crate::chart::draw_sample(painter, doc, c, to, r);
+        }
         _ => return false,
     }
     true
@@ -4404,11 +4609,11 @@ pub(crate) mod tests {
         let mut e = ds.extra.chart.take().unwrap();
         assert_eq!(e.title, "\"Two series\"");
         assert_eq!(e.series.len(), 2);
-        e.series[0].0.clear();
+        e.series[0].data.clear();
         assert!(e.build(&d).is_err());
         e = ChartEdit::read(&d, 2, ds.object(2).unwrap().chart.as_deref().unwrap());
         e.title = "\"Sales \" & Get ( FoundCount )".into();
-        e.series[1].1 = "\"Costs\"".into();
+        e.series[1].name = "\"Costs\"".into();
         e.x_title.clear();
         let s = e.settings().unwrap();
         s.set_kind(Kind::Area).unwrap();
@@ -4468,7 +4673,11 @@ pub(crate) mod tests {
         ds.open_chart_setup(2, &d);
         let mut e = ds.extra.chart.take().unwrap();
         for k in 3..=5 {
-            e.series.push((format!("{k}"), format!("\"S{k}\"")));
+            e.series.push(SeriesEdit {
+                data: format!("{k}"),
+                name: format!("\"S{k}\""),
+                ..SeriesEdit::default()
+            });
         }
         ds.set_chart(2, e.build(&d).unwrap());
         let hide = compile(&d, "Get ( FoundCount ) = 0").unwrap();
@@ -4845,7 +5054,8 @@ pub(crate) mod tests {
         assert!(e.rect.is_some() && ds.layout.objects.is_empty());
         e.title = "\"Names\"".into();
         e.x = "\"a¶b¶c\"".into();
-        e.series[0] = ("\"1¶2¶3\"".into(), "\"Count\"".into());
+        e.series[0].data = "\"1¶2¶3\"".into();
+        e.series[0].name = "\"Count\"".into();
         e.settings()
             .unwrap()
             .set_source(Source::CurrentRecord)

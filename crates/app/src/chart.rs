@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
 use fmp12::layouts::{Layout, LayoutObject};
+use fmstore::charts::Chart;
 use print::chart::Shape;
 
 use crate::Doc;
@@ -30,17 +31,35 @@ pub fn draw(
     };
     let to = (layout.table_occurrence & 0xFFF) as u32;
     let d = print::chart::data(&doc.db, c, to, found, record);
-    let rect = (
+    paint_in(painter, c, &d, r);
+    true
+}
+
+/// Layout mode's chart: sample data (CHT-01 §2.1), drawn as in Browse mode.
+pub fn draw_sample(painter: &egui::Painter, doc: &Doc, c: &Chart, to: u32, r: Rect) {
+    paint_in(painter, c, &print::chart::sample(&doc.db, c, to), r);
+    painter
+        .with_clip_rect(r.intersect(painter.clip_rect()))
+        .text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            crate::i18n::tr("SAMPLE DATA"),
+            egui::FontId::proportional(16.0),
+            Color32::from_gray(90),
+        );
+}
+
+fn paint_in(painter: &egui::Painter, c: &Chart, d: &print::chart::Data, r: Rect) {
+    let at = (
         r.left() as f64,
         r.top() as f64,
         r.width() as f64,
         r.height() as f64,
     );
     paint(
-        &painter.with_clip_rect(r),
-        &print::chart::shapes(c, &d, rect),
+        &painter.with_clip_rect(r.intersect(painter.clip_rect())),
+        &print::chart::shapes(c, d, at),
     );
-    true
 }
 
 fn color(c: [f32; 4]) -> Color32 {
@@ -104,18 +123,18 @@ pub fn paint(painter: &egui::Painter, shapes: &[Shape]) {
             Shape::Text {
                 x,
                 y,
+                angle,
                 size,
                 color: c,
                 text,
             } => {
-                // `y` is the baseline.
-                painter.text(
-                    pos((*x, *y + *size as f64 * 0.22)),
-                    egui::Align2::LEFT_BOTTOM,
-                    text,
-                    egui::FontId::proportional(*size),
-                    color(*c),
-                );
+                // (x, y) is the baseline's start, and the turn's centre.
+                let font = egui::FontId::proportional(*size);
+                let g = painter.layout_no_wrap(text.clone(), font, color(*c));
+                let turn = -angle.to_radians();
+                let top = egui::vec2(0.0, *size * 0.22 - g.size().y);
+                let at = pos((*x, *y)) + egui::emath::Rot2::from_angle(turn) * top;
+                painter.add(egui::epaint::TextShape::new(at, g, color(*c)).with_angle(turn));
             }
         }
     }

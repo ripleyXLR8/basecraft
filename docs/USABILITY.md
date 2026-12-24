@@ -94,7 +94,7 @@ Bugs the journey found, fixed with it:
 | Tab controls | ✅ | Tab control tool › Tab Control Setup | |
 | Slide controls, popovers, button bars | ✅ | their tools and setup dialogs; Insert › Popover Button / Button Bar / Slide Control make the object at once with its floating setup panel, which Format › Popover Button Setup / Button Bar Setup / Slide Control Setup reopen | inserted at APP-09 v1.2's sizes, right of the layout with no click yet; Show Popover is enabled but does nothing (its effect is 🔸); the popover's side and the bar's orientation are shown but not stored (no storage in the spec) |
 | Buttons that perform a script with a parameter | ✅ | Button tool › Button Setup › Perform Script › Specify Script | |
-| Web viewers, charts | ✅ | their tools and setup dialogs | |
+| Web viewers, charts | ✅ | their tools and setup dialogs; Chart Setup › Styles: style, colour theme, background, legend, grid; label angle in Axis Options | charts drawn in Layout mode with sample data; most colour themes draw as Earth, no gradients, fonts or number formats (GAPS B13) |
 | Field control styles (pop-up, drop-down, checkboxes, radio buttons, calendar) | ✅ | Insert › Field/Control › …; Inspector › Data › Control style; checkbox and radio sets laid out down the columns, as wide as their widest item, cut at the right edge, in every mode and in print | box size and column gap not measured |
 | Manage layouts: new, duplicate, delete, reorder, folders | ✅ | File › Manage › Layouts…; Layouts › New Layout/Report… | |
 | Go to a layout by number in Layout mode | ✅ | Layouts › Go to Layout › Go to… | |

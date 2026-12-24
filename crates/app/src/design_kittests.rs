@@ -141,6 +141,157 @@ fn chart_created_retyped_and_saved() {
     assert_eq!(kind(&back), Some(fmstore::charts::ChartKind::Line));
 }
 
+/// Layout mode on the 14 charts of `fmp12/tests/fixtures/charts.fmp12`.
+fn charts_layout() -> Harness<'static, App> {
+    let bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fmp12/tests/fixtures/charts.fmp12"
+    ))
+    .unwrap();
+    let mut app = App::default();
+    app.open("charts".into(), bytes);
+    layout_mode_in(harness_for(app))
+}
+
+/// Format › Chart Setup… on chart `id`.
+fn chart_setup(h: &mut Harness<'_, App>, id: u64) {
+    let app = h.state_mut();
+    let (ds, doc) = (app.designer.as_mut().unwrap(), app.doc.as_ref().unwrap());
+    ds.select([id]);
+    ds.open_chart_setup_selected(doc);
+    h.run_steps(2);
+}
+
+fn chart_done(h: &mut Harness<'_, App>) {
+    let fr = crate::i18n::french();
+    h.get_by_label(if fr { "Fin" } else { "Done" }).click();
+    h.run_steps(3);
+}
+
+fn chart_of(h: &Harness<'_, App>, id: u64) -> fmstore::charts::Chart {
+    let o = designer(h).layout.objects.iter().find(|o| o.id == id);
+    o.and_then(|o| o.chart.as_deref()).unwrap().clone()
+}
+
+/// Every text painted in the last frame, with its angle.
+fn painted(h: &Harness<'_, App>) -> Vec<(String, f32)> {
+    fn walk(s: &egui::Shape, out: &mut Vec<(String, f32)>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.angle)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    h.output()
+        .shapes
+        .iter()
+        .for_each(|s| walk(&s.shape, &mut out));
+    out
+}
+
+/// Chart Setup opened and closed with Done changes nothing: the block and
+/// the calculations keep their bytes, for FileMaker's 14 charts and for a
+/// *Bulles* chart with its own X, radius and labels (CHT-01 v1.1 H10), and
+/// no undo step is made.
+#[test]
+fn chart_setup_without_change_keeps_every_byte() {
+    use fmstore::charts::{bubble_labels, bubble_radius, bubble_x};
+    let mut h = charts_layout();
+    let ids: Vec<u64> = designer(&h)
+        .layout
+        .objects
+        .iter()
+        .filter(|o| o.chart.is_some())
+        .map(|o| o.id)
+        .collect();
+    assert_eq!(ids.len(), 14);
+    // Chart 11 (Bubble, two series) gets the sub-nodes of H10.
+    let ds = h.state_mut().designer.as_mut().unwrap();
+    let o = ds.layout.objects.iter_mut().find(|o| o.id == 11).unwrap();
+    let c = o.chart.as_mut().unwrap();
+    let y = c.calc(fmstore::charts::y_data(1)).cloned();
+    for p in 1..=2 {
+        for sub in [bubble_x(2, p), bubble_radius(2, p), bubble_labels(2, p)] {
+            c.set_calc(sub, y.clone());
+        }
+    }
+    // A byte no spec explains.
+    c.settings.as_mut().unwrap().bytes[300] = 0x5A;
+    for id in ids {
+        let before = chart_of(&h, id);
+        chart_setup(&mut h, id);
+        chart_done(&mut h);
+        assert_eq!(chart_of(&h, id), before, "chart {id}");
+    }
+    let steps = h.state_mut().designer.as_mut().unwrap().undo_steps();
+    assert_eq!(steps.0, None);
+}
+
+/// Chart Setup's Styles and label angle write CHT-02's bytes and no other,
+/// and Layout mode draws the chart with them over its sample data.
+#[test]
+fn chart_styles_are_set_and_drawn() {
+    let mut h = charts_layout();
+    let fr = crate::i18n::french();
+    let l = |en: &'static str, f: &'static str| if fr { f } else { en };
+    let drawn = painted(&h);
+    assert!(drawn.iter().any(|t| t.0 == tr("SAMPLE DATA")));
+    assert!(!drawn.iter().any(|t| t.1 != 0.0 && t.0 == "E"));
+    let before = chart_of(&h, 2).settings.unwrap().bytes;
+    chart_setup(&mut h, 2);
+    let name = l("Label angle", "Angle d'étiquette");
+    let at = h
+        .get_all_by_role(egui::accesskit::Role::TextInput)
+        .find(|n| n.accesskit_node().label().as_deref() == Some(name))
+        .unwrap()
+        .rect()
+        .center();
+    type_at(&mut h, at, "45");
+    // The Inspector behind has a Styles button too.
+    h.get_all_by_label("Styles").last().unwrap().click();
+    h.run_steps(2);
+    shot(&mut h, "cht_setup_styles");
+    for (list, pick) in [
+        ("Chart style", "Shaded - 3D"),
+        ("Color scheme", "Pastel"),
+        ("Chart background", "Solid fill"),
+        ("Legend position", "Bottom"),
+        ("Legend frame", "Rectangular frame"),
+    ] {
+        h.get_all_by_role(egui::accesskit::Role::ComboBox)
+            .find(|n| n.accesskit_node().label().as_deref() == Some(tr(list)))
+            .unwrap_or_else(|| panic!("{list}"))
+            .click();
+        h.run_steps(2);
+        h.get_by_label(tr(pick)).click();
+        h.run_steps(2);
+    }
+    h.get_by_label(tr("Major grid")).click();
+    h.run_steps(2);
+    chart_done(&mut h);
+    let after = chart_of(&h, 2).settings.unwrap().bytes;
+    let changed: Vec<(usize, u8)> = (0..before.len())
+        .filter(|&i| before[i] != after[i])
+        .map(|i| (i, after[i]))
+        .collect();
+    // 398 is at 473 in a block of two series (CHT-02 §2.3).
+    let want = [
+        (15, 1),
+        (19, 1),
+        (23, 5),
+        (27, 0),
+        (55, 1),
+        (80, 1),
+        (161, 45),
+        (473, 2),
+    ];
+    assert_eq!((before.len(), changed), (after.len(), want.to_vec()));
+    let turned = |t: &(String, f32)| t.0 == "E" && (t.1.to_degrees() + 45.0).abs() < 0.1;
+    assert!(painted(&h).iter().any(turned));
+    shot(&mut h, "cht_styles_layout");
+}
+
 /// Layouts › Save Layout through the menu.
 fn save_layout(h: &mut Harness<'_, App>) {
     h.get_by_label(tr("Layouts")).click();

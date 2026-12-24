@@ -133,6 +133,7 @@ fn db(rows: &[(&str, &str, &str)]) -> Database {
         recalc: Default::default(),
         windows: Default::default(),
         external_lists: Default::default(),
+        external: Default::default(),
         layouts: vec![layout],
         themes: vec![],
         value_lists: vec![],

@@ -7,7 +7,7 @@ pub struct TableOccurrence {
     /// Internal id (≥ 128). FileMaker's XML shows `0x104000 | id`.
     pub id: u32,
     pub name: String,
-    /// Base table id.
+    /// Base table id; for a table of another file, [`external_id`].
     pub base_table: u32,
     pub top: f32,
     pub left: f32,
@@ -26,7 +26,33 @@ pub struct TableOccurrence {
     pub raw: Vec<u8>,
 }
 
+/// The id in memory of table `table` of data source `source`'s file: ids
+/// of the two files must not be taken for each other. Never written.
+pub fn external_id(source: u32, table: u32) -> u32 {
+    1 << 31 | (source & 0x7FFF) << 16 | table & 0xFFFF
+}
+
+/// The data source of a table id made by [`external_id`].
+pub fn external_source(table: u32) -> Option<u32> {
+    (table >> 31 == 1).then_some(table >> 16 & 0x7FFF)
+}
+
+/// The table's id in its own file.
+pub fn native_id(table: u32) -> u32 {
+    match external_source(table) {
+        Some(_) => table & 0xFFFF,
+        None => table,
+    }
+}
+
 impl TableOccurrence {
+    fn mark_external(&mut self) {
+        let s = self.source();
+        if s != 0 {
+            self.base_table = external_id(s, self.base_table);
+        }
+    }
+
     /// SCH-04 §2.5: the external data source of the occurrence (entry of
     /// the catalog `20`), 0 for a table of this file.
     pub fn source(&self) -> u32 {
@@ -332,6 +358,7 @@ pub fn table_occurrences(file: &File) -> Result<Vec<TableOccurrence>, Error> {
                 to.state = u32::from_be_bytes([f, g, h, i]);
                 to.rgba = d.color;
                 to.raw = d.encode().unwrap_or_default();
+                to.mark_external();
             }
             to
         })
@@ -358,6 +385,7 @@ pub fn read_occurrence(to: &mut TableOccurrence, d: &[u8]) {
         to.rgba = [x[0], x[1], x[2], x[3]];
     }
     to.raw = d.to_vec();
+    to.mark_external();
 }
 
 /// Key 2 `d` with the box `frame` (left, top, width, height) and display

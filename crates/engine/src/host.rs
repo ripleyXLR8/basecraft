@@ -32,40 +32,44 @@ impl Database {
                 .and_then(|t| t.field(f))
                 .map_or(String::new(), |f| f.name.clone())
         };
+        let base_table = |t: &crate::Table| cs::BaseTable {
+            id: t.id as u64,
+            name: t.name.clone(),
+            comment: String::new(),
+            fields: t
+                .fields
+                .iter()
+                .map(|f| cs::Field {
+                    id: f.id as u64,
+                    name: f.name.clone(),
+                    storage: match f.kind {
+                        FieldKind::Summary => cs::Storage::Summary,
+                        _ if f.def.global() => cs::Storage::Global,
+                        FieldKind::Calculated if f.def.stored() => cs::Storage::StoredCalc,
+                        FieldKind::Calculated => cs::Storage::UnstoredCalc,
+                        _ => cs::Storage::Standard,
+                    },
+                    data_type: data_type(f.data_type),
+                    indexed: f.def.indexing() != fmp12::schema::Indexing::None,
+                    repetitions: f.def.max_repetitions().max(1) as u32,
+                    comment: f.def.comment.clone(),
+                    // GetNextSerialValue (REC-06 §2.3): the value
+                    // in memory, advanced by each assignment.
+                    next_serial: (f.def.auto_serial() && !f.def.global())
+                        .then(|| f.def.serial_next.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+        };
         cs::Schema {
             file: file.to_string(),
-            base_tables: self
-                .tables
-                .iter()
-                .map(|t| cs::BaseTable {
-                    id: t.id as u64,
-                    name: t.name.clone(),
-                    comment: String::new(),
-                    fields: t
-                        .fields
-                        .iter()
-                        .map(|f| cs::Field {
-                            id: f.id as u64,
-                            name: f.name.clone(),
-                            storage: match f.kind {
-                                FieldKind::Summary => cs::Storage::Summary,
-                                _ if f.def.global() => cs::Storage::Global,
-                                FieldKind::Calculated if f.def.stored() => cs::Storage::StoredCalc,
-                                FieldKind::Calculated => cs::Storage::UnstoredCalc,
-                                _ => cs::Storage::Standard,
-                            },
-                            data_type: data_type(f.data_type),
-                            indexed: f.def.indexing() != fmp12::schema::Indexing::None,
-                            repetitions: f.def.max_repetitions().max(1) as u32,
-                            comment: f.def.comment.clone(),
-                            // GetNextSerialValue (REC-06 §2.3): the value
-                            // in memory, advanced by each assignment.
-                            next_serial: (f.def.auto_serial() && !f.def.global())
-                                .then(|| f.def.serial_next.clone()),
-                            ..Default::default()
-                        })
-                        .collect(),
-                })
+            base_tables: self.tables.iter().map(base_table).collect(),
+            external_tables: self
+                .external
+                .values()
+                .flatten()
+                .flat_map(|d| &d.tables)
+                .map(base_table)
                 .collect(),
             occurrences: self
                 .occurrences
@@ -76,6 +80,7 @@ impl Database {
                     base_table: self
                         .table(o.base_table)
                         .map_or(String::new(), |t| t.name.clone()),
+                    table: o.base_table.into(),
                     ..Default::default()
                 })
                 .collect(),
@@ -144,19 +149,13 @@ impl Database {
         }
     }
 
-    /// Rows of a base table for ExecuteSQL.
+    /// Rows of an occurrence's table, or of a base table, for ExecuteSQL.
     pub fn calc_rows(&self, table: &str) -> Option<cs::Rows> {
-        let t = self
-            .tables
-            .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(table))
-            .or_else(|| {
-                let o = self
-                    .occurrences
-                    .iter()
-                    .find(|o| o.name.eq_ignore_ascii_case(table))?;
-                self.table(o.base_table)
-            })?;
+        let same = |n: &str| n.eq_ignore_ascii_case(table);
+        let t = match self.occurrences.iter().find(|o| same(&o.name)) {
+            Some(o) => self.table(o.base_table),
+            None => self.tables.iter().find(|t| same(&t.name)),
+        }?;
         Some(cs::Rows {
             columns: t.fields.iter().map(|f| f.name.clone()).collect(),
             rows: (0..t.records.len())

@@ -221,6 +221,7 @@ fn db(people: &[(&str, &str, &str)]) -> Database {
         recalc: Default::default(),
         windows: Default::default(),
         external_lists: Default::default(),
+        external: Default::default(),
         layouts: vec![layout(1, "People"), layout(2, "People List")],
         themes: vec![],
         accounts: vec![],
@@ -1938,4 +1939,47 @@ fn v14_layout_cases() {
     assert_eq!(e.run_step(&mut h, &rec).last_error, 0);
     let v16 = "\tT2\tc\u{1d}\tT2\t1\r\t\t\u{1d}\t\t\r\t\tx\u{1d}\t\t\r\t\ty\u{1d}\t\t";
     assert_eq!(e.clipboard.as_deref(), Some(v16));
+}
+
+/// A layout on another file's table (SCH-04 §2.5): every step that writes
+/// is refused with its error and the found set stays; while that file is
+/// closed (login refused), Set Field gives that error.
+#[test]
+fn another_files_records_are_read_only() {
+    let mut h = TestHost::new(PEOPLE);
+    let ext = fmp12::graph::external_id(5, T);
+    let other = std::sync::Arc::new(db(PEOPLE).into_external(5, &h.db.locale));
+    h.db.tables.clear();
+    h.db.occurrences[0].base_table = ext;
+    h.db.external = [(5, Ok(other.clone()))].into();
+    h.win = Window::new(&h.db, 1);
+    let before = format!("{:?}", other.tables);
+    let mut e = Engine::new(vec![]);
+    let records = |id, dialog| {
+        step(
+            id,
+            StepParams::Records {
+                dialog,
+                count: None,
+            },
+        )
+    };
+    let mut last = |h: &mut TestHost, s: Step| e.run_step(h, &s).last_error;
+    assert_eq!(h.win.found.len(), 4);
+    assert_eq!(last(&mut h, set_field(NAME, "\"x\"")), 201);
+    assert_eq!(last(&mut h, plain(id::NEW_RECORD)), 200);
+    assert_eq!(last(&mut h, plain(id::DUPLICATE_RECORD)), 200);
+    assert_eq!(last(&mut h, records(id::DELETE_RECORD, false)), 200);
+    assert_eq!(last(&mut h, records(id::DELETE_ALL_RECORDS, false)), 200);
+    let replace = raw_step(id::REPLACE_FIELD_CONTENTS, T, NAME, &[c("2")], 0);
+    assert_eq!(last(&mut h, replace), 201);
+    assert_eq!(last(&mut h, raw_step(id::RELOOKUP, T, NAME, &[], 0)), 201);
+    let serial = raw_step(crate::steps::sid::SET_NEXT_SERIAL, T, AGE, &[c("9")], 0);
+    assert_eq!(last(&mut h, serial), 201);
+    assert_eq!(h.win.found.len(), 4);
+    assert!(h.db.tables.is_empty());
+    assert_eq!(format!("{:?}", other.tables), before);
+
+    h.db.external = [(5, Err(212))].into();
+    assert_eq!(last(&mut h, set_field(NAME, "\"x\"")), 212);
 }

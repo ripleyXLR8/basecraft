@@ -318,6 +318,9 @@ impl Engine {
                     None => return Err(err::COMMAND_INVALID),
                 };
                 let db = host.db();
+                if let Some(code) = db.external_error(f.to) {
+                    return Err(code);
+                }
                 let tid = db.table_of(f.to).ok_or(error::FIELD_MISSING)?.id;
                 let t = db
                     .tables

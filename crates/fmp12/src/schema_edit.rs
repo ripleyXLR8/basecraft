@@ -599,8 +599,11 @@ fn occurrence_def(names: &FileNames, t: u32) -> Vec<u8> {
             }
         })
         .fold(0.0f32, f32::max);
-    let b = path_elem(t);
-    let mut def = vec![2, 1, 0, 1 + b.len() as u8, 2];
+    let source = crate::graph::external_source(t).unwrap_or(0);
+    let b = path_elem(crate::graph::native_id(t));
+    let mut def = vec![2];
+    def.extend(fmstore::tables::id_value(source).unwrap_or_else(|| vec![1, 0]));
+    def.extend([1 + b.len() as u8, b.len() as u8]);
     def.extend(b);
     for v in [right + 57.0, 20.0, 131.0, 111.0] {
         def.extend(v.to_be_bytes());
@@ -692,6 +695,8 @@ pub struct Editor {
     /// Index language of new fields (the file's language, `[2]` key 13).
     language: u32,
     seed: u64,
+    /// [`File::external_tables`].
+    external: std::sync::Arc<Vec<schema::Table>>,
     /// The last [`Editor::tables`] and the entries it was read from.
     read: std::cell::RefCell<Option<SchemaRead>>,
 }
@@ -758,6 +763,7 @@ impl Editor {
             data: std::sync::Arc::new(data),
             language,
             seed: file.bytes().len() as u64,
+            external: file.external.clone(),
             read: Default::default(),
         };
         // The file's own reading, when it has one, is the entries' reading.
@@ -1167,7 +1173,7 @@ impl Editor {
                 .name = crate::text(&parts.into_values().flatten().collect::<Vec<u8>>());
         }
         FileNames {
-            tables: self.tables().unwrap_or_default(),
+            tables: [&self.tables().unwrap_or_default()[..], &self.external].concat(),
             occurrences: tos.into_values().collect(),
             custom_functions: self
                 .custom_functions()
@@ -1180,11 +1186,27 @@ impl Editor {
 
     /// Table id by name (case-insensitive).
     pub fn table_id(&self, name: &str) -> Option<u32> {
-        self.names()
-            .tables
+        self.own_tables()
             .iter()
             .find(|t| t.name.eq_ignore_ascii_case(name))
             .map(|t| t.id)
+    }
+
+    /// The tables of this file, which alone can be edited:
+    /// [`Self::names`] also has those of the data sources.
+    fn own_tables(&self) -> Vec<schema::Table> {
+        self.tables().unwrap_or_default()
+    }
+
+    /// Refuses an edit of a table of another file.
+    fn check_own(t: u32) -> Res<()> {
+        match crate::graph::external_source(t) {
+            Some(_) => Err(EditError::NotFound(format!(
+                "table {} in this file",
+                crate::graph::native_id(t)
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Field id by name in table `t` (case-insensitive).
@@ -1231,8 +1253,8 @@ impl Editor {
     pub fn add_table(&mut self, name: &str) -> Res<(u32, u32, Option<u32>)> {
         Self::check_name(name)?;
         let names = self.names();
-        if names
-            .tables
+        if self
+            .own_tables()
             .iter()
             .any(|t| t.name.eq_ignore_ascii_case(name))
         {
@@ -1259,7 +1281,9 @@ impl Editor {
         Ok((t, to, layout))
     }
 
-    /// Adds a table occurrence of base table `t`.
+    /// Adds a table occurrence of base table `t`, or of another file's
+    /// table ([`crate::graph::external_id`]; not checked: the file may not
+    /// be at hand).
     pub fn add_occurrence(&mut self, t: u32, name: &str) -> Res<u32> {
         Self::check_name(name)?;
         let names = self.names();
@@ -1276,7 +1300,7 @@ impl Editor {
             .max(names.occurrences.iter().map(|x| x.id).max().unwrap_or(0))
             .max(128)
             + 1;
-        if !names.tables.iter().any(|x| x.id == t) {
+        if crate::graph::external_source(t).is_none() && !names.tables.iter().any(|x| x.id == t) {
             return Err(EditError::NotFound(format!("table {t}")));
         }
         self.cat_add(&oc, to, name);
@@ -1567,6 +1591,7 @@ impl Editor {
 
     /// Renames table `t`, and its occurrences and layouts that had its name.
     pub fn rename_table(&mut self, t: u32, name: &str) -> Res<()> {
+        Self::check_own(t)?;
         Self::check_name(name)?;
         let names = self.names();
         let old = names
@@ -1576,8 +1601,8 @@ impl Editor {
             .ok_or_else(|| EditError::NotFound(format!("table {t}")))?
             .name
             .clone();
-        if names
-            .tables
+        if self
+            .own_tables()
             .iter()
             .any(|x| x.id != t && x.name.eq_ignore_ascii_case(name))
         {
@@ -1654,6 +1679,7 @@ impl Editor {
     /// occurrences and their relationships. Layouts are kept (FileMaker
     /// shows them as based on a missing table).
     pub fn delete_table(&mut self, t: u32) -> Res<()> {
+        Self::check_own(t)?;
         let names = self.names();
         if !names.tables.iter().any(|x| x.id == t) {
             return Err(EditError::NotFound(format!("table {t}")));
@@ -1723,7 +1749,8 @@ impl Editor {
     /// [`Self::set_occurrence_table`] with the data source too (SCH-04
     /// §2.5, SCH-05): `source` 0 for a table of this file, else entry
     /// `source` of the catalog `20`, and `t` the table's id in that
-    /// source's file (not checked: the file may not be at hand).
+    /// source's file or its [`crate::graph::external_id`] (not checked:
+    /// the file may not be at hand).
     pub fn set_occurrence_source(&mut self, to: u32, source: u32, t: u32, name: &str) -> Res<()> {
         let node = [sp(&[3, 17, 5]), vec![to_elem(to)]].concat();
         let missing = || EditError::NotFound(format!("table occurrence {to}"));
@@ -1738,7 +1765,7 @@ impl Editor {
         }
         let at = 2 + usize::from(*def.get(1).ok_or_else(bad)?);
         let old = at + 1 + usize::from(*def.get(at).ok_or_else(bad)?);
-        let b = path_elem(t);
+        let b = path_elem(crate::graph::native_id(t));
         let mut new = vec![2];
         new.extend(fmstore::tables::id_value(source).ok_or_else(bad)?);
         new.extend([1 + b.len() as u8, b.len() as u8]);
@@ -1751,7 +1778,8 @@ impl Editor {
                 .iter()
                 .find(|o| o.id == to)
                 .map(|o| o.base_table);
-            self.drop_uses(was.into_iter().chain([t]), &[to]);
+            let now = (source == 0).then_some(t);
+            self.drop_uses(was.into_iter().chain(now), &[to]);
             self.set(node.clone(), 2, new);
             self.bump(node);
         }
@@ -1769,7 +1797,7 @@ impl Editor {
     }
 
     /// Deletes table occurrence `to` and its relationships. The last
-    /// occurrence of a table cannot be deleted: its calculations are
+    /// occurrence of a table of this file cannot be deleted: its calculations are
     /// evaluated from it.
     pub fn delete_occurrence(&mut self, to: u32) -> Res<()> {
         let names = self.names();
@@ -1778,10 +1806,11 @@ impl Editor {
             .iter()
             .find(|o| o.id == to)
             .ok_or_else(|| EditError::NotFound(format!("table occurrence {to}")))?;
-        if !names
-            .occurrences
-            .iter()
-            .any(|x| x.id != to && x.base_table == o.base_table)
+        if crate::graph::external_source(o.base_table).is_none()
+            && !names
+                .occurrences
+                .iter()
+                .any(|x| x.id != to && x.base_table == o.base_table)
         {
             return Err(EditError::Invalid(format!(
                 "{} is the only occurrence of its table",
@@ -2085,7 +2114,11 @@ impl Editor {
         let base = sp(&[3, 17, 1, 14]);
         let zero = path_elem(0);
         let via: Vec<Vec<u8>> = occs.iter().map(|o| to_elem(*o)).collect();
-        let mut drop: BTreeSet<Vec<u8>> = tables.into_iter().map(path_elem).collect();
+        let mut drop: BTreeSet<Vec<u8>> = tables
+            .into_iter()
+            .filter(|t| crate::graph::external_source(*t).is_none())
+            .map(path_elem)
+            .collect();
         for e in &self.entries {
             let p = &e.path;
             if p.len() > 6 && p[..4] == base[..] && p[5] == zero && via.contains(&p[6]) {
@@ -2432,6 +2465,7 @@ impl Editor {
 
     /// Adds a field to table `t`; returns its id.
     pub fn add_field(&mut self, t: u32, spec: &FieldSpec) -> Res<u32> {
+        Self::check_own(t)?;
         Self::check_name(&spec.name)?;
         let names = self.names();
         let tb = names
@@ -2465,6 +2499,7 @@ impl Editor {
 
     /// Replaces the definition of field `f` (name, type and options).
     pub fn set_field(&mut self, t: u32, f: u32, spec: &FieldSpec) -> Res<()> {
+        Self::check_own(t)?;
         Self::check_name(&spec.name)?;
         let names = self.names();
         let tb = names
@@ -2559,6 +2594,7 @@ impl Editor {
 
     /// Deletes field `f` of table `t` with its values and indexes.
     pub fn delete_field(&mut self, t: u32, f: u32) -> Res<()> {
+        Self::check_own(t)?;
         let names = self.names();
         if !names
             .tables

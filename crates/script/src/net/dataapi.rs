@@ -290,6 +290,9 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
     let l = &l;
     let home = (l.table_occurrence & 0xFFF) as u32;
     let table = db.table_of(home).ok_or(TABLE_MISSING)?.id;
+    if !matches!(*action, "read" | "metaData") && db.foreign(table).is_some() {
+        return Err(engine::RECORD_DENIED.into());
+    }
     let by_id = |db: &Database| -> Result<usize, u32> {
         let id = text(req.get("recordId").ok_or(error::RECORD_MISSING)?);
         let id: u32 = id.trim().parse().map_err(|_| BAD_VALUE)?;

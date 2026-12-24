@@ -878,7 +878,7 @@ fn occurrence_of_a_data_source_table() {
     let new = new.iter().find(|o| o.id == c).unwrap().clone();
     assert_eq!(
         (new.source(), new.base_table, new.name.as_str()),
-        (src, 130, "dsT")
+        (src, fmp12::graph::external_id(src, 130), "dsT")
     );
     assert_eq!(&new.raw[..3], &[2, 1, src as u8]);
     assert_eq!(new.raw[3..], {
@@ -886,6 +886,22 @@ fn occurrence_of_a_data_source_table() {
         t[3] = 0x02;
         t
     });
+    // A second occurrence of the same table, then deleted: this file's
+    // tables are not touched, and that table is not editable here.
+    let mut ed = Editor::open(&f2).unwrap();
+    let d = ed.add_occurrence(new.base_table, "dsT 2").unwrap();
+    assert!(ed.rename_table(new.base_table, "x").is_err());
+    assert!(ed.delete_table(new.base_table).is_err());
+    let g = reopen(ed.finish().unwrap());
+    let tos = fmp12::graph::table_occurrences(&g).unwrap();
+    let two = tos.iter().find(|o| o.id == d).unwrap();
+    assert_eq!((two.source(), two.base_table), (src, new.base_table));
+    let mut ed = Editor::open(&g).unwrap();
+    ed.delete_occurrence(d).unwrap();
+    ed.delete_occurrence(c).unwrap();
+    let g = reopen(ed.finish().unwrap());
+    let tos = fmp12::graph::table_occurrences(&g).unwrap();
+    assert!(tos.iter().all(|o| o.source() == 0));
     let mut ed = Editor::open(&f2).unwrap();
     ed.set_occurrence_source(c, 0, fnd_t, "C").unwrap();
     let f3 = reopen(ed.finish().unwrap());

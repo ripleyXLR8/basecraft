@@ -373,6 +373,12 @@ pub struct Report {
     pub found: Vec<usize>,
 }
 
+/// The refusal of a source value the file has no key for.
+pub const TOO_MANY_REPETITIONS: &str = "A source value has more than 255 repetitions, more than a file can store: nothing is imported.";
+
+/// The last repetition a file can store (`fmstore::record::field_key`).
+const LAST_REPETITION: u32 = 255;
+
 /// Imports `rows` into `table`. `found` is the found set that Update and
 /// Replace act on.
 pub fn import(
@@ -470,6 +476,17 @@ pub fn import(
         }
         rows = split;
         lines = split_lines;
+    }
+    // Before any record changes: a field may be defined with more
+    // repetitions than its records can store.
+    let beyond = |(tg, v): (&Option<(u32, DataType, u32)>, &String)| {
+        tg.is_some_and(|(_, _, reps)| reps > LAST_REPETITION)
+            && v.split(GROUP_SEPARATOR)
+                .skip(LAST_REPETITION as usize)
+                .any(|p| !p.is_empty())
+    };
+    if rows.iter().any(|r| targets.iter().zip(r).any(beyond)) {
+        return Err(TOO_MANY_REPETITIONS.into());
     }
     let loc = db.locale.clone();
     let mut report = Report::default();
@@ -897,6 +914,18 @@ mod tests {
                 .iter()
                 .all(|&i| db.tables[0].records[i].values[&NAME] == "Zed")
         );
+        // A field of 300 repetitions: value 256 has no key in the file.
+        let mut db = crate::export::tests::repeating_sample();
+        db.tables[0].fields[4].def.options[24..26].copy_from_slice(&300u16.to_be_bytes());
+        assert_eq!(repetitions(&db.tables[0].fields[4]), 300);
+        let count = db.tables[0].records.len();
+        let mut of = |n: usize| {
+            let rows = vec![vec!["Note".into()], vec![vec!["a"; n].join("\u{1d}")]];
+            import(&mut db, T, &[], rows, &opts(Format::Csv, Mode::Add)).map(|r| r.added.len())
+        };
+        assert_eq!(of(256), Err(TOO_MANY_REPETITIONS.into()));
+        assert_eq!(of(255), Ok(1));
+        assert_eq!(db.tables[0].records.len(), count + 1);
         // A row with empty match fields updates nothing.
         let mut db = sample();
         let all: Vec<usize> = (0..5).collect();

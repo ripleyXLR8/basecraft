@@ -1557,6 +1557,39 @@ fn journey_import_new_table() {
     assert_eq!(fields(&j, "clients 2"), ["f1", "f3", "f4", "f5"]);
     assert_eq!(j.values("clients 2", "f1"), ["Nom", "Zoé", "Yves"]);
 
+    // Names clash as the file's catalog compares them: case and accents.
+    for (file, table) in [
+        ("élèves", "élèves"),
+        ("Élèves", "Élèves 2"),
+        ("eleves", "eleves 3"),
+    ] {
+        let sub = dir.join(table);
+        std::fs::create_dir_all(&sub).unwrap();
+        let src = sub.join(format!("{file}.csv"));
+        std::fs::write(&src, "Zoé\r\n").unwrap();
+        j.import_as_new(&src, file);
+        let msg = j.run_mapping();
+        assert_eq!(j.values(table, "f1"), ["Zoé"], "{table}: {msg}");
+    }
+
+    // Repetitions: as many as the source holds, up to what a file stores.
+    let reps = |n: usize| -> String {
+        let v: Vec<_> = (1..=n).map(|i| format!("v{i}")).collect();
+        format!("a,{}\r\n", v.join("\u{1d}"))
+    };
+    for n in [3, 255] {
+        let src = dir.join(format!("reps{n}.csv"));
+        std::fs::write(&src, reps(n)).unwrap();
+        j.import_as_new(&src, &format!("reps{n}"));
+        j.run_mapping();
+    }
+    let src = dir.join("reps256.csv");
+    std::fs::write(&src, reps(256)).unwrap();
+    let before = j.schema();
+    j.import_as_new(&src, "reps256");
+    assert!(j.run_mapping().contains("more than 255 repetitions"));
+    assert!(j.schema() == before, "refused, but the schema changed");
+
     // The other kinds of files, made by Export Records.
     for (ext, header) in [
         ("tab", false),
@@ -1620,6 +1653,17 @@ fn journey_import_new_table() {
     assert_eq!(j.values("clients", "Ville"), ["Brest", "Metz"]);
     assert_eq!(j.values("my.imp", "Nom du fichier"), ["a.png"]);
     assert_eq!(j.table("my.imp").unwrap().containers.len(), 1);
+    assert_eq!(j.values("eleves 3", "f1"), ["Zoé"]);
+    for n in [3, 255] {
+        let tb = j.table(&format!("reps{n}")).unwrap();
+        let f = tb.field_by_name("f2").unwrap();
+        assert_eq!(engine::repetitions(f), n);
+        assert_eq!(tb.records.len(), 1);
+        for i in 1..=n {
+            let v = tb.records[0].values.get(&engine::rep_key(f.id, i));
+            assert_eq!(v, Some(&format!("v{i}")), "reps{n}[{i}]");
+        }
+    }
     j.finish();
 }
 

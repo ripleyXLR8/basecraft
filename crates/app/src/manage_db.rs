@@ -5397,12 +5397,15 @@ impl App {
         let Some(mut dlg) = self.manage_db.take() else {
             return Ok(None);
         };
-        // Room for « 2 », « 3 »… within 100 characters.
-        let base = match crate::launch::fit_name(base, 95) {
-            b if b.is_empty() => "Table".to_string(),
-            b => b,
-        };
-        let name = unique(&base, dlg.db.tables.iter().map(|t| t.name.as_str()));
+        // Room for « 2 », « 3 »… within 100 characters; the names compared
+        // as the file's catalog does (« Élèves » and « eleves » clash).
+        use fmstore::tables::check_name;
+        let base = check_name(&crate::launch::fit_name(base, 95), [])
+            .map_or_else(|_| "Table".to_string(), |b| b.name);
+        let name = std::iter::once(base.clone())
+            .chain((2..=9999).map(|n| format!("{base} {n}")))
+            .find_map(|n| check_name(&n, dlg.db.tables.iter().map(|t| t.name.as_str())).ok())
+            .map_or(base, |n| n.name);
         let made = dlg.edit(move |ed| {
             let (t, _, _) = ed.add_table(&name)?;
             for f in &fields {

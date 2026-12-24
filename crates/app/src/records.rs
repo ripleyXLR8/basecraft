@@ -125,6 +125,9 @@ pub fn t(key: &'static str) -> &'static str {
         "There is no column to import: the table is not created." => {
             "Il n'y a aucune colonne à importer : la table n'est pas créée."
         }
+        engine::import::TOO_MANY_REPETITIONS => {
+            "Une valeur source compte plus de 255 répétitions, plus qu'un fichier ne peut en stocker : rien n'est importé."
+        }
         "Total records added / updated:" => "Total des enregistrements ajoutés/mis à jour :",
         "Total records skipped due to errors:" => {
             "Total des enregistrements ignorés en raison d'erreurs :"
@@ -327,7 +330,9 @@ impl Import {
     }
 
     /// Column `i` of the new table: text (🔸 the type), with the
-    /// repetitions the source holds; a folder's pictures are containers.
+    /// repetitions the source holds (empty ones at the end left out; more
+    /// than a file can store: `engine::import` refuses the import); a
+    /// folder's pictures are containers.
     fn new_field(&self, i: usize, name: &str) -> fmp12::schema_edit::FieldSpec {
         use fmp12::schema::DataType;
         let pictures = self.bytes.is_empty()
@@ -343,9 +348,11 @@ impl Import {
         if !self.split {
             let reps = |r: &Vec<String>| {
                 let v = r.get(i).map_or("", |s| s);
+                let v = v.trim_end_matches(engine::export::GROUP_SEPARATOR);
                 v.split(engine::export::GROUP_SEPARATOR).count()
             };
-            let n = self.rows.iter().map(reps).max().unwrap_or(1);
+            let rows = self.rows.iter().skip(usize::from(self.header));
+            let n = rows.map(reps).max().unwrap_or(1);
             f.storage.repetitions = u16::try_from(n).unwrap_or(u16::MAX);
         }
         f
@@ -1711,7 +1718,15 @@ impl App {
                     self.messages.push((t("Import Records").to_string(), msg));
                 }
             }
-            Err(e) => self.messages.push((t("Import Records").to_string(), e)),
+            Err(e) => {
+                let e = match e.as_str() {
+                    engine::import::TOO_MANY_REPETITIONS => {
+                        t(engine::import::TOO_MANY_REPETITIONS).to_string()
+                    }
+                    _ => e,
+                };
+                self.messages.push((t("Import Records").to_string(), e));
+            }
         }
     }
 

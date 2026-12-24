@@ -76,6 +76,8 @@ Measured state (counts asserted by tests, see the linked pages):
   Show Omitted Only.
 - Import records (tab, CSV, merge, Excel, XML, folders, FileMaker files;
   ODBC through a system DSN) and export records (text formats, Excel, XML).
+- Import records into a new table: « New Table » in the import mapping's target
+  menu makes a table named after the source, with a field per column.
 - Clipboard exchange with FileMaker Pro on Windows (its clipboard formats).
 - Web viewers in Browse mode (WebView2, WKWebView, WebKitGTK 4.1) with the
   `FileMaker.PerformScript` bridge.

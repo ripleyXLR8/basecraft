@@ -121,6 +121,10 @@ pub fn t(key: &'static str) -> &'static str {
         "From source file" => "Depuis le fichier source",
         "of" => "sur",
         "Import Summary" => "Récapitulatif de l'importation",
+        "New Table" => "Nouvelle table",
+        "There is no column to import: the table is not created." => {
+            "Il n'y a aucune colonne à importer : la table n'est pas créée."
+        }
         "Total records added / updated:" => "Total des enregistrements ajoutés/mis à jour :",
         "Total records skipped due to errors:" => {
             "Total des enregistrements ignorés en raison d'erreurs :"
@@ -280,6 +284,10 @@ struct Import {
     src_table: usize,
     rows: Vec<Vec<String>>,
     header: bool,
+    /// The target is a new table; `targets` are then column numbers.
+    new_table: bool,
+    /// The new table's fields, one per source column ([`App::arrange`]).
+    new_names: Vec<String>,
     /// Per source column: target field and arrow.
     targets: Vec<Option<u32>>,
     arrows: Vec<Arrow>,
@@ -301,6 +309,47 @@ struct Import {
     skipped_files: usize,
     /// An ODBC query's result (IO-05 §2.4).
     odbc: bool,
+}
+
+impl Import {
+    /// The new table's name: the source's (a FileMaker source's table, a
+    /// file's name without its extension, a folder, a data source).
+    fn table_name(&self) -> &str {
+        if let Some(t) = self.tables.get(self.src_table) {
+            return &t.0;
+        }
+        let n = self.name.rsplit(['/', '\\']).next().unwrap_or("");
+        match n.rsplit_once('.') {
+            // Not a folder's or a data source's dot.
+            Some((stem, ext)) if Format::from_name(ext).is_some() && !stem.is_empty() => stem,
+            _ => n,
+        }
+    }
+
+    /// Column `i` of the new table: text (🔸 the type), with the
+    /// repetitions the source holds; a folder's pictures are containers.
+    fn new_field(&self, i: usize, name: &str) -> fmp12::schema_edit::FieldSpec {
+        use fmp12::schema::DataType;
+        let pictures = self.bytes.is_empty()
+            && self.rows.first().is_some_and(|r| {
+                r.iter()
+                    .eq(fmstore::folderimport::PICTURE_SOURCES.iter().copied())
+            });
+        let ty = match i {
+            0 | 3 if pictures => DataType::Container,
+            _ => DataType::Text,
+        };
+        let mut f = fmp12::schema_edit::FieldSpec::new(name, ty);
+        if !self.split {
+            let reps = |r: &Vec<String>| {
+                let v = r.get(i).map_or("", |s| s);
+                v.split(engine::export::GROUP_SEPARATOR).count()
+            };
+            let n = self.rows.iter().map(reps).max().unwrap_or(1);
+            f.storage.repetitions = u16::try_from(n).unwrap_or(u16::MAX);
+        }
+        f
+    }
 }
 
 /// Specify XML and XSL Options: the XML source and the style sheet, each
@@ -1072,6 +1121,8 @@ impl App {
             src_table: 0,
             rows,
             header,
+            new_table: false,
+            new_names: Vec::new(),
             targets: Vec::new(),
             arrows: Vec::new(),
             action: Action::Add,
@@ -1529,10 +1580,25 @@ impl App {
         })
     }
 
+    /// The fields the mapping dialog maps to: the current table's, or the
+    /// new table's by column number.
+    fn target_fields(&self, imp: &Import) -> Vec<(u32, String)> {
+        match imp.new_table {
+            true => (0..).zip(imp.new_names.iter().cloned()).collect(),
+            false => self.importable(),
+        }
+    }
+
     /// Arrange by matching names (or by creation order).
     fn arrange(&self, imp: &mut Import, creation: bool) {
-        let fields = self.importable();
+        // A new table has a field per column, whatever the order asked.
+        let creation = creation || imp.new_table;
         let n = imp.rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        if imp.new_table {
+            let header = imp.rows.first().filter(|_| imp.header);
+            imp.new_names = crate::launch::column_names(header.map_or(&[], |r| r), n);
+        }
+        let fields = self.target_fields(imp);
         let names = imp.rows.first().cloned().unwrap_or_default();
         imp.targets = (0..n)
             .map(|i| {
@@ -1560,8 +1626,7 @@ impl App {
     }
 
     fn run_import(&mut self, imp: &Import) {
-        let Some(tb) = self.table() else { return };
-        let fields = self.importable();
+        let fields = self.target_fields(imp);
         let name = |f: Option<u32>| {
             f.and_then(|f| fields.iter().find(|x| x.0 == f))
                 .map_or(String::new(), |x| x.1.clone())
@@ -1574,6 +1639,12 @@ impl App {
                 Arrow::Skip => String::new(),
                 _ => name(*f),
             })
+            .collect();
+        // 🔸 A column not imported gets no field in a new table.
+        let made: Vec<_> = (0..)
+            .zip(&names)
+            .filter(|(_, n)| !n.is_empty())
+            .map(|(i, n)| imp.new_field(i, n))
             .collect();
         let match_fields: Vec<String> = imp
             .targets
@@ -1605,10 +1676,22 @@ impl App {
             stylesheet: None,
             odbc: imp.odbc,
         };
-        let found = self.found(tb).clone();
-        let Some(d) = self.doc.as_mut() else { return };
-        match engine::import::import(&mut d.db, tb, &found, imp.rows.clone(), &opts) {
-            Ok(rep) => {
+        let result = if !imp.new_table {
+            let Some(tb) = self.table() else { return };
+            let found = self.found(tb).clone();
+            let Some(d) = self.doc.as_mut() else { return };
+            engine::import::import(&mut d.db, tb, &found, imp.rows.clone(), &opts)
+                .map(|rep| Some((tb, rep)))
+        } else if made.is_empty() {
+            Err(t("There is no column to import: the table is not created.").to_string())
+        } else {
+            self.import_new_table(imp.table_name(), made, |db, tb| {
+                engine::import::import(db, tb, &[], imp.rows.clone(), &opts)
+            })
+        };
+        match result {
+            Ok(None) => {}
+            Ok(Some((tb, rep))) => {
                 let n = rep.added.len() + rep.updated.len();
                 self.found.insert(tb, rep.found.clone());
                 self.sorted.remove(&tb);
@@ -2424,7 +2507,9 @@ définitivement le contenu de la rubrique \"{name}\"?"
         let Some(mut imp) = self.m8.import.take() else {
             return;
         };
-        let fields = self.importable();
+        let fields = self.target_fields(&imp);
+        let full = self.doc.as_ref().is_some_and(|d| d.db.full_access());
+        let mut refused = false;
         let target_name = self
             .table()
             .and_then(|tb| self.doc.as_ref()?.db.table(tb))
@@ -2570,12 +2655,15 @@ définitivement le contenu de la rubrique \"{name}\"?"
             egui::Popup::menu(&act).show(|ui| {
                 ui.radio_value(&mut imp.action, Action::Add, t("Add"));
                 ui.label(t("Add new records"));
-                ui.radio_value(&mut imp.action, Action::Update, t("Update"));
-                ui.label(t(
-                    "Update matching records in the found set when match fields are equal",
-                ));
-                ui.radio_value(&mut imp.action, Action::Replace, t("Replace"));
-                ui.label(t("Replace the found set's data in record order"));
+                // A new table has no records to update or replace.
+                ui.add_enabled_ui(!imp.new_table, |ui| {
+                    ui.radio_value(&mut imp.action, Action::Update, t("Update"));
+                    ui.label(t(
+                        "Update matching records in the found set when match fields are equal",
+                    ));
+                    ui.radio_value(&mut imp.action, Action::Replace, t("Replace"));
+                    ui.label(t("Replace the found set's data in record order"));
+                });
                 ui.separator();
                 ui.add_enabled(
                     imp.action != Action::Add,
@@ -2586,16 +2674,30 @@ définitivement le contenu de la rubrique \"{name}\"?"
                 );
             });
             let cur = format!("{} (“{target_name}”)", t("Current Table"));
-            let items = [(0u8, cur.as_str(), true)];
-            wpf::combo_look(
+            let new = format!("{} (“{}”)", t("New Table"), imp.table_name());
+            let items = [
+                (false, cur.as_str(), !imp.new_table),
+                (true, new.as_str(), imp.new_table),
+            ];
+            let picked = wpf::combo_look(
                 ui,
                 at(o, [706.0, 102.0, 212.0, 22.0]),
                 "imp_target",
-                &cur,
+                if imp.new_table { &new } else { &cur },
                 true,
                 &items,
                 true,
             );
+            match picked {
+                // As Manage Database: full access only.
+                Some(true) if !full => refused = true,
+                Some(v) if v != imp.new_table => {
+                    imp.new_table = v;
+                    imp.action = Action::Add;
+                    arrange = Some(!imp.header);
+                }
+                _ => {}
+            }
             // The mapping: a header, then 24 px rows at a 25 px pitch.
             let lr = at(o, [11.0, 161.0, 924.0, 205.0]);
             wpf::list_box(ui, lr, rgb(0x828790));
@@ -2717,9 +2819,13 @@ définitivement le contenu de la rubrique \"{name}\"?"
                         let target = fields
                             .iter()
                             .find(|f| Some(f.0) == imp.targets[i])
+                            .filter(|_| !imp.new_table || imp.arrows[i] != Arrow::Skip)
                             .map_or("—", |f| f.1.as_str());
                         let w = wpf::styled_width(ui, target, bold);
                         let tr = wpf::styled(ui, at(o, [641.0, 191.0, w, 15.0]), target, INK, bold);
+                        if imp.new_table {
+                            continue;
+                        }
                         egui::Popup::menu(&tr).show(|ui| {
                             ui.selectable_value(&mut imp.targets[i], None, "—");
                             for (id, n) in &fields {
@@ -2823,6 +2929,10 @@ définitivement le contenu de la rubrique \"{name}\"?"
         });
         if shut {
             done = Some(false);
+        }
+        if refused {
+            let msg = crate::security_ui::denied().to_string();
+            self.messages.push((String::new(), msg));
         }
         if reread {
             match engine::import::read_rows_in(imp.format, &imp.bytes, imp.charset, imp.delimiter) {

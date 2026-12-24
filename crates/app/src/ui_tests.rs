@@ -2665,6 +2665,39 @@ fn login_dialog_and_privileges() {
     );
 }
 
+/// Import Records › « New Table » needs what Manage Database needs, full
+/// access: refused with the privilege alert, the target stays.
+#[test]
+fn import_new_table_needs_full_access() {
+    let mut app = App::default();
+    app.open("Sec".into(), protected_blank(false));
+    let l = app.security.login.take().unwrap();
+    let db = Database::load_as(&l.file, "viewer", "test123").unwrap();
+    app.opened(l.name, db, l.file);
+    app.start_import("clients.csv".into(), b"a,b\r\n".to_vec());
+    let mut h = harness_for(app);
+    h.run_steps(3);
+    let target = |h: &Harness<'_, App>| {
+        h.query_all_by_role(egui::accesskit::Role::ComboBox)
+            .filter_map(|n| n.accesskit_node().value())
+            .find(|v| v.starts_with(records::t("Current Table")))
+    };
+    let cur = target(&h).expect("the target menu");
+    h.query_all_by_role(egui::accesskit::Role::ComboBox)
+        .find(|n| n.accesskit_node().value().as_deref() == Some(&cur))
+        .unwrap()
+        .click();
+    h.run_steps(3);
+    h.get_by_label(&format!("{} (“clients”)", records::t("New Table")))
+        .click();
+    h.run_steps(3);
+    h.get_by_label(security_ui::denied());
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    assert!(h.query_by_label(security_ui::denied()).is_none());
+    assert_eq!(target(&h), Some(cur));
+}
+
 /// Layouts the account has no access to are not listed; full access sees
 /// them, and Manage Security lists the accounts and sets.
 #[test]

@@ -766,6 +766,42 @@ fn import_stored_folder() {
     assert_eq!(run(&mut e, &mut h, imp), 100);
 }
 
+/// Import Records whose stored target (key 132's occurrence, IO-01 v1.1
+/// §2.6) is another table than the window's: the records go there, the
+/// window's found set stays (🔸).
+#[test]
+fn import_stored_into_another_table() {
+    let mut h = host("othertable");
+    let db = &mut h.h.db;
+    let mut pet = db.tables[0].fields[0].clone();
+    (pet.id, pet.name) = (1, "Pet".into());
+    db.tables.push(engine::Table::new(131, "Pets", vec![pet]));
+    db.occurrences.push(fmp12::graph::TableOccurrence {
+        id: 131,
+        name: "Pets".into(),
+        base_table: 131,
+        ..Default::default()
+    });
+    let people = h.h.names();
+    let dir = h.disk.folder.clone().unwrap();
+    std::fs::write(
+        dir.join("pets.csv"),
+        "Cat
+Dog
+",
+    )
+    .unwrap();
+    let mut imp = st(35, 0x80, 1, Some("file:pets.csv"), None, &[]);
+    // Occurrence 131; add; UTF-8; column 1 on field 1.
+    let k = vec![4, 3, 0xD0, 0, 3, 0, 0, 5, 0, 1, 2, 1, 1, 0];
+    imp.raw_params.kv.insert((vec![], 132), k);
+    assert_eq!(run(&mut Engine::new(Vec::new()), &mut h, imp), 0);
+    let pets = &h.h.db.tables[1].records;
+    let pets: Vec<&str> = pets.iter().map(|r| r.values[&1].as_str()).collect();
+    assert_eq!(pets, ["Cat", "Dog"]);
+    assert_eq!(h.h.names(), people);
+}
+
 /// Import Records [No dialog; XML data source "people.xml" through the
 /// style sheet "people.xsl"] as FileMaker 26 stored it (root key 134), no
 /// mapping stored: the columns go to the fields of the same name.

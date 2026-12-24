@@ -1446,6 +1446,228 @@ fn journey_import_export() {
 }
 
 impl J {
+    /// File › Import Records › File… on `path`, then « New Table » in the
+    /// target menu (the new table's name is `table`).
+    fn import_as_new(&mut self, path: &std::path::Path, table: &str) {
+        crate::value_lists_ui::OPEN_FILE.with(|p| *p.borrow_mut() = Some(path.to_path_buf()));
+        assert!(self.menu(&["File", "Import Records", "File…"]));
+        self.pick_new_table(table);
+    }
+
+    fn pick_new_table(&mut self, table: &str) {
+        let cur = format!("Current Table (“{}”)", self.file_table());
+        let new = format!("New Table (“{table}”)");
+        assert!(self.pick(&cur, &new), "no {new}: {}", self.dump());
+        assert!(self.pick(&new, &new), "{new} is not chosen");
+    }
+
+    /// The mapping dialog's Import button, then the message's OK.
+    fn run_mapping(&mut self) -> String {
+        let b = self
+            .h
+            .query_all_by_label("Import")
+            .map(|n| n.rect())
+            .max_by(|a, b| a.top().total_cmp(&b.top()))
+            .unwrap();
+        press(&mut self.h, b.center());
+        self.run(4);
+        let msg = self.app().messages.first().cloned().unwrap_or_default().1;
+        assert!(self.click("OK"), "no message: {}", self.dump());
+        msg
+    }
+
+    /// The file's tables, occurrences and layouts, and its bytes.
+    fn schema(&self) -> (Vec<String>, Vec<u8>) {
+        let d = self.app().doc.as_ref().unwrap();
+        let names = (d.db.tables.iter().map(|t| &t.name))
+            .chain(d.db.occurrences.iter().map(|o| &o.name))
+            .chain(d.layouts.iter().map(|l| &l.name));
+        (names.cloned().collect(), d.file.bytes().to_vec())
+    }
+}
+
+/// File › Import Records into « New Table »: a table, occurrence and
+/// layout named after the source, a field per column (empty, repeated and
+/// overlong names; f1, f2… without a names row), for each kind of source;
+/// Cancel and a source without columns leave the file as it was.
+#[test]
+fn journey_import_new_table() {
+    let (mut j, path) = start("New");
+    let dir = path.parent().unwrap().to_path_buf();
+    j.people();
+    let t = j.file_table();
+    let before = j.schema();
+
+    // Cancel, then an empty file: nothing changes.
+    let csv = dir.join("clients.csv");
+    let long = "x".repeat(120);
+    let text = format!("Nom,,nom,{long},Ville\r\nZoé,a,b,c,Brest\r\nYves,d,e,f,Metz\r\n");
+    std::fs::write(&csv, text).unwrap();
+    j.import_as_new(&csv, "clients");
+    assert!(j.click("Cancel"));
+    let empty = dir.join("empty.csv");
+    std::fs::write(&empty, "").unwrap();
+    j.import_as_new(&empty, "empty");
+    assert!(j.run_mapping().contains("no column to import"));
+    // An import that fails once the table is made.
+    let f = fmp12::schema_edit::FieldSpec::new("a", fmp12::schema::DataType::Text);
+    let failed =
+        j.h.state_mut()
+            .import_new_table("failed", vec![f], |db, t| {
+                assert!(db.table(t).is_some_and(|t| t.name == "failed"));
+                Err("failed".into())
+            });
+    assert_eq!(failed, Err("failed".into()));
+    assert!(j.schema() == before, "the schema changed");
+
+    // CSV, the first record as the field names.
+    j.import_as_new(&csv, "clients");
+    assert!(j.click("Data list"));
+    assert!(j.click("Don't import first record (contains field names)"));
+    j.h.key_press(egui::Key::Escape);
+    j.run(2);
+    assert!(j.run_mapping().contains("updated: 2"));
+    let fields = |j: &J, t: &str| -> Vec<String> {
+        let t = j.table(t).unwrap_or_else(|| panic!("no table {t}"));
+        t.fields.iter().map(|f| f.name.clone()).collect()
+    };
+    assert_eq!(
+        fields(&j, "clients"),
+        ["Nom", "f2", "f3", &long[..100], "Ville"]
+    );
+    assert_eq!(j.values("clients", "f3"), ["b", "e"]);
+    assert_eq!(j.file_table(), t, "the layout shown stays");
+    assert_eq!(
+        j.values(&t, "Nom").len(),
+        5,
+        "the current table is as it was"
+    );
+
+    // The same source again, its first row as data; column 2 not imported.
+    j.import_as_new(&csv, "clients");
+    let row = j.text_rect("f2").expect("the second column's row");
+    let arrow =
+        j.h.query_all_by_label("Import")
+            .map(|n| n.rect())
+            .find(|r| (r.center().y - row.center().y).abs() < 8.0)
+            .expect("its arrow");
+    press(&mut j.h, arrow.center());
+    j.run(2);
+    j.run_mapping();
+    assert_eq!(fields(&j, "clients 2"), ["f1", "f3", "f4", "f5"]);
+    assert_eq!(j.values("clients 2", "f1"), ["Nom", "Zoé", "Yves"]);
+
+    // Names clash as the file's catalog compares them: case and accents.
+    for (file, table) in [
+        ("élèves", "élèves"),
+        ("Élèves", "Élèves 2"),
+        ("eleves", "eleves 3"),
+    ] {
+        let sub = dir.join(table);
+        std::fs::create_dir_all(&sub).unwrap();
+        let src = sub.join(format!("{file}.csv"));
+        std::fs::write(&src, "Zoé\r\n").unwrap();
+        j.import_as_new(&src, file);
+        let msg = j.run_mapping();
+        assert_eq!(j.values(table, "f1"), ["Zoé"], "{table}: {msg}");
+    }
+
+    // Repetitions: as many as the source holds, up to what a file stores.
+    let reps = |n: usize| -> String {
+        let v: Vec<_> = (1..=n).map(|i| format!("v{i}")).collect();
+        format!("a,{}\r\n", v.join("\u{1d}"))
+    };
+    for n in [3, 255] {
+        let src = dir.join(format!("reps{n}.csv"));
+        std::fs::write(&src, reps(n)).unwrap();
+        j.import_as_new(&src, &format!("reps{n}"));
+        j.run_mapping();
+    }
+    let src = dir.join("reps256.csv");
+    std::fs::write(&src, reps(256)).unwrap();
+    let before = j.schema();
+    j.import_as_new(&src, "reps256");
+    assert!(j.run_mapping().contains("more than 255 repetitions"));
+    assert!(j.schema() == before, "refused, but the schema changed");
+
+    // The other kinds of files, made by Export Records.
+    for (ext, header) in [
+        ("tab", false),
+        ("mer", true),
+        ("xlsx", false),
+        ("xml", true),
+    ] {
+        let out = dir.join(format!("src_{ext}.{ext}"));
+        j.export(&out);
+        let name = format!("src_{ext}");
+        j.import_as_new(&out, &name);
+        j.run_mapping();
+        let names = fields(&j, &name);
+        assert_eq!(names.contains(&"Nom".to_string()), header, "{names:?}");
+        assert_eq!(names.contains(&"f1".to_string()), !header, "{names:?}");
+        let col = names
+            .iter()
+            .map(|n| j.values(&name, n))
+            .find(|v| v.iter().any(|v| v == "Anne"))
+            .unwrap_or_else(|| panic!("{ext}: no names in {names:?}"));
+        // Excel exports begin with a names row, read as data here.
+        let first = usize::from(ext == "xlsx");
+        assert_eq!(col[first..], j.values(&t, "Nom"), "{ext}");
+    }
+    // A FileMaker file: its table's name (« New », taken) and fields.
+    let copy = dir.join("other.fmp12");
+    std::fs::copy(&path, &copy).unwrap();
+    j.import_as_new(&copy, &t);
+    j.run_mapping();
+    assert_eq!(j.values(&format!("{t} 2"), "Nom"), j.values(&t, "Nom"));
+
+    // A folder of pictures: a container and the names.
+    let mut fs = fmstore::runtime::MemFs::default();
+    let png = b"\x89PNG\r\n\x1a\n".to_vec();
+    fs.files.insert("/my.imp/a.png".into(), png);
+    let o = fmstore::textio::FolderOptions {
+        by_reference: false,
+        ..Default::default()
+    };
+    j.h.state_mut()
+        .start_folder_import(&fs, std::path::Path::new("/my.imp"), o);
+    j.run(4);
+    j.pick_new_table("my.imp");
+    j.run_mapping();
+    let tb = j.table("my.imp").unwrap();
+    assert_eq!(
+        tb.fields[0].data_type,
+        fmp12::schema::DataType::Container,
+        "the pictures' field"
+    );
+    assert_eq!(tb.containers.len(), 1);
+    assert_eq!(j.values("my.imp", "Nom du fichier"), ["a.png"]);
+
+    // Kept in the file: tables, occurrences, layouts and records.
+    let names = j.schema().0;
+    for n in ["clients", "clients 2", "src_xml", "my.imp"] {
+        assert_eq!(names.iter().filter(|x| *x == n).count(), 3, "{n}");
+    }
+    j.reopen(&path);
+    assert_eq!(j.schema().0, names);
+    assert_eq!(j.values("clients", "Ville"), ["Brest", "Metz"]);
+    assert_eq!(j.values("my.imp", "Nom du fichier"), ["a.png"]);
+    assert_eq!(j.table("my.imp").unwrap().containers.len(), 1);
+    assert_eq!(j.values("eleves 3", "f1"), ["Zoé"]);
+    for n in [3, 255] {
+        let tb = j.table(&format!("reps{n}")).unwrap();
+        let f = tb.field_by_name("f2").unwrap();
+        assert_eq!(engine::repetitions(f), n);
+        assert_eq!(tb.records.len(), 1);
+        for i in 1..=n {
+            let v = tb.records[0].values.get(&engine::rep_key(f.id, i));
+            assert_eq!(v, Some(&format!("v{i}")), "reps{n}[{i}]");
+        }
+    }
+    j.finish();
+}
+
+impl J {
     /// The close box of the in-page window titled `title` (on its title
     /// bar's row, right of it).
     fn close_box(&mut self, title: &str) {

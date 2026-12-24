@@ -123,7 +123,7 @@ Bugs the journey found, fixed with it:
 | Pick from a value list (pop-up, drop-down, checkboxes…) | ✅ | the field's control | |
 | Form, list and table views | ✅ | View › View as …; status toolbar | Table view's column widths are kept for the session, not in the file |
 | Replace Field Contents, Find/Replace | ✅ | Records › Replace Field Contents…; Edit › Find/Replace (Browse, Find, Layout) | texts and options kept for the session; Layout mode finds text objects, replaces nothing, « Search across / within » greyed; in Find mode the dialog opens but searches nothing (not observed) |
-| Import records (file, folder, XML, ODBC) | 🟡 | File › Import Records (Browse) | add, update matching (= arrows) and replace into the current table; the target menu offers only the current table (no « New Table… », no other table) |
+| Import records (file, folder, XML, ODBC) | 🟡 | File › Import Records (Browse) | add, update matching (= arrows) and replace into the current table, or add into « New Table » (named after the source, a field per column, its occurrence and layout; full access only); refused with a message when a value has more than 255 repetitions; the other tables are not in the target menu (🔸 not in the specs) |
 | Export records | ✅ | File › Export Records… (Browse) | |
 | Insert date, time, user name | 🟡 | Insert menu | Browse, Find and Layout mode (Layout: at the insertion point or in a new text object): all three |
 | Copy a whole record | ✅ | Edit › Copy with no field active; record context menu › Copy Record | the field objects' values, tab-separated, top to bottom (SCR-12 §2.8) |
@@ -254,7 +254,7 @@ the tests' file instead of the OS dialog; Browse mode's layout origin for the te
 Left (not bugs, or not fixed here):
 
 * « Add newly defined fields to current layout » is stored only (APP-03 §5).
-* Import has no new or other target table.
+* Import's target menu has the current table and « New Table », not the file's other tables.
 * The Portal tool's setup has no sort or filter (Format › Portal Setup… has them).
 * Manage Database's Options column shows no validation (only indexing, auto-enter).
 * Show All Records unsorts (FND-05 §2.4 says creation order); « sorting keeps after

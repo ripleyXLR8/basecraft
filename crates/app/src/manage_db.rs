@@ -5385,6 +5385,52 @@ impl App {
         }
     }
 
+    /// Import Records into a new table: a table named after `base` (`base
+    /// 2`… when taken) with `fields`, its occurrence and layout, as
+    /// Manage Database's Create and OK make it. `import` fills the working
+    /// copy's table, so that a failure leaves the open file as it was.
+    /// 🔸 The standard fields are not added. `None`: the open record could
+    /// not be committed (its own alert says why).
+    pub(crate) fn import_new_table(
+        &mut self,
+        base: &str,
+        fields: Vec<FieldSpec>,
+        import: impl FnOnce(&mut Database, u32) -> Result<engine::import::Report, String>,
+    ) -> Result<Option<(u32, engine::import::Report)>, String> {
+        if !self.doc.as_ref().is_some_and(|d| d.db.full_access()) {
+            return Err(crate::security_ui::denied().to_string());
+        }
+        self.open_manage_database();
+        let Some(mut dlg) = self.manage_db.take() else {
+            return Ok(None);
+        };
+        // Room for « 2 », « 3 »… within 100 characters; the names compared
+        // as the file's catalog does (« Élèves » and « eleves » clash).
+        use fmstore::tables::check_name;
+        let base = check_name(&crate::launch::fit_name(base, 95), [])
+            .map_or_else(|_| "Table".to_string(), |b| b.name);
+        let name = std::iter::once(base.clone())
+            .chain((2..=9999).map(|n| format!("{base} {n}")))
+            .find_map(|n| check_name(&n, dlg.db.tables.iter().map(|t| t.name.as_str())).ok())
+            .map_or(base, |n| n.name);
+        let made = dlg.edit(move |ed| {
+            let (t, _, _) = ed.add_table(&name)?;
+            for f in &fields {
+                ed.add_field(t, f)?;
+            }
+            Ok(t)
+        });
+        let t = made.ok_or_else(|| dlg.alert.take().unwrap_or_default())?;
+        let report = import(&mut dlg.db, t)?;
+        self.commit_manage_database(&dlg)?;
+        let filled = dlg.db.tables.iter_mut().find(|x| x.id == t);
+        let d = self.doc.as_mut().ok_or("no file")?;
+        if let (Some(from), Some(to)) = (filled, d.db.tables.iter_mut().find(|x| x.id == t)) {
+            std::mem::swap(from, to);
+        }
+        Ok(Some((t, report)))
+    }
+
     /// OK: the working copy's schema replaces the file's; records stay.
     /// Nothing is written without a change, nor when the working copy
     /// lost something the user did not delete ([`lost`]).

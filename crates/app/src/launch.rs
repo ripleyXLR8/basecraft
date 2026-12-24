@@ -102,6 +102,35 @@ pub fn convertible(name: &str) -> bool {
     )
 }
 
+/// `raw` as a table or field name can hold it: trimmed, its first `max`
+/// characters (UTF-16 units, as the name rules count).
+pub(crate) fn fit_name(raw: &str, max: usize) -> String {
+    let mut n = 0;
+    let fits = |c: &char| {
+        n += c.len_utf16();
+        n <= max
+    };
+    raw.trim().chars().take_while(fits).collect()
+}
+
+/// Field names for `n` source columns: `header`'s, an overlong one cut at
+/// 100 characters; an empty or repeated one becomes f1, f2… by its place.
+pub(crate) fn column_names(header: &[String], n: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for i in 0..n {
+        let name = std::iter::once(fit_name(header.get(i).map_or("", |s| s), 100))
+            .chain(std::iter::once(format!("f{}", i + 1)))
+            .chain((2..).map(|k| format!("f{} {k}", i + 1)))
+            .find_map(|c| {
+                let taken = out.iter().map(String::as_str);
+                fmstore::tables::check_name(&c, taken).ok()
+            })
+            .map_or(String::new(), |c| c.name);
+        out.push(name);
+    }
+    out
+}
+
 /// A new file from a table of rows: a text field per column, named from
 /// the first row, and a record per other row. Returns the file's name, its
 /// database and file, and the new fields.
@@ -120,22 +149,13 @@ fn converted(
     let mut file = fmp12::File::from_bytes(bytes).map_err(|e| e.to_string())?;
     let mut db = Database::load(&file).map_err(|e| e.to_string())?;
     let table = db.tables.first().map(|x| x.id).ok_or("no table")?;
-    let (mut names, mut ids) = (Vec::new(), Vec::new());
-    for (i, h) in rows.first().into_iter().flatten().enumerate() {
-        let spec = |n: &str| fmp12::schema_edit::FieldSpec::new(n, fmp12::schema::DataType::Text);
-        // Unusable names (empty, duplicate, reserved) become f1, f2…
-        let (n, id) = match db.add_field(&mut file, table, &spec(h.trim())) {
-            Ok(id) => (h.trim().to_string(), id),
-            Err(_) => {
-                let n = format!("f{}", i + 1);
-                let id = db
-                    .add_field(&mut file, table, &spec(&n))
-                    .map_err(|e| e.to_string())?;
-                (n, id)
-            }
-        };
-        names.push(n);
-        ids.push(id);
+    let header = rows.first().map_or(&[][..], |r| r);
+    let names = column_names(header, header.len());
+    let mut ids = Vec::new();
+    for n in &names {
+        let spec = fmp12::schema_edit::FieldSpec::new(n, fmp12::schema::DataType::Text);
+        let id = db.add_field(&mut file, table, &spec);
+        ids.push(id.map_err(|e| e.to_string())?);
     }
     let opts = engine::import::Options {
         format,

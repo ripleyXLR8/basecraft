@@ -1,6 +1,7 @@
 //! Charts: their values from the database ([`data`]) and their drawing as
 //! a list of shapes ([`shapes`]) that the app (egui) and the PDF writer
-//! both paint (`crate::pdf_page`), so Browse, Preview and PDF look the same.
+//! both paint (`crate::pdf_page`), so Browse, Preview and PDF look the same
+//! (but the PDF draws a partly transparent colour opaque).
 //!
 //! The base look follows FileMaker Pro 26's Browse mode (measured with
 //! "Solid - Flat", colour scheme Earth, transparent background): title on
@@ -33,14 +34,16 @@ const HELVETICA: [u16; 95] = [
 /// ponytail: Helvetica's widths whatever font draws the text; bold uses
 /// the regular widths plus 5 %; non-ASCII letters use an average width.
 pub fn text_width(s: &str, size: f32, bold: bool) -> f32 {
-    let w: u32 = s
-        .chars()
-        .map(|c| match c as u32 {
-            32..=126 => HELVETICA[c as usize - 32] as u32,
-            _ => 556,
-        })
-        .sum();
+    let w: u32 = s.chars().map(advance).sum();
     w as f32 * size / 1000.0 * if bold { 1.05 } else { 1.0 }
+}
+
+/// Width of `c` in 1/1000 em.
+fn advance(c: char) -> u32 {
+    match c as u32 {
+        32..=126 => HELVETICA[c as usize - 32] as u32,
+        _ => 556,
+    }
 }
 
 /// A chart's values.
@@ -337,18 +340,26 @@ pub fn label(v: f64) -> String {
     decimals(v, v)
 }
 
-/// `s` on one line, cut with « … » to `max` points.
+/// `s` on one line, cut with « … » to `max` points. Reads no further than
+/// the cut: the text can be a whole notes field, drawn at every frame.
 fn fit(s: &str, size: f32, max: f64) -> String {
-    let mut s = s.replace(['\r', '\n'], " ");
-    let wide = |s: &str| text_width(s, size, false) as f64;
-    if wide(&s) <= max {
-        return s;
+    let line = |s: &str| s.replace(['\r', '\n'], " ");
+    let (mut units, mut keep) = (0, 0);
+    for (i, c) in s.char_indices() {
+        units += advance(if matches!(c, '\r' | '\n') { ' ' } else { c });
+        let wide = f64::from(units as f32 * size / 1000.0);
+        if wide > max {
+            let mut cut = line(&s[..keep]);
+            if keep > 0 {
+                cut.push('…');
+            }
+            return cut;
+        }
+        if wide + f64::from(size) <= max {
+            keep = i + c.len_utf8();
+        }
     }
-    while s.pop().is_some() && wide(&s) + f64::from(size) > max {}
-    if !s.is_empty() {
-        s.push('…');
-    }
-    s
+    line(s)
 }
 
 struct Out(Vec<Shape>);
@@ -378,11 +389,14 @@ impl Out {
             w,
             h,
             fill,
-            stroke,
+            // The PDF knows no opacity: nothing where there is none.
+            stroke: stroke.filter(|c| c[3] > 0.0),
         });
     }
     fn line(&mut self, a: (f64, f64), b: (f64, f64), width: f64, color: Color) {
-        self.0.push(Shape::Line { a, b, width, color });
+        if color[3] > 0.0 {
+            self.0.push(Shape::Line { a, b, width, color });
+        }
     }
     /// The chart's marks in its style (bytes 15 and 19). 🔸 The look is
     /// BaseCraft's: *3D* a darker side 5 pt deep behind every mark, *Ombré*
@@ -1048,6 +1062,20 @@ mod tests {
                 .filter(|s| matches!(s, Shape::Line { color, .. } if *color == aa))
                 .count()
         };
+        // Fully transparent lines and frames are not drawn (the PDF would
+        // draw them opaque).
+        let c = chart(|s| {
+            s.set_major_grid(true).unwrap();
+            s.set_grid_colours([[1, 2, 3, 0]; 2]).unwrap();
+            s.set_legend(true).unwrap();
+            s.set_legend_frame(LegendFrame::Rectangle).unwrap();
+            s.set_legend_frame_colour([1, 2, 3, 0]).unwrap();
+        });
+        assert!(shapes(&c, &d, AT).iter().all(|s| match s {
+            Shape::Line { color, .. } => color[3] > 0.0,
+            Shape::Rect { stroke, .. } => stroke.is_none_or(|c| c[3] > 0.0),
+            _ => true,
+        }));
         assert_eq!(grid(false), 0);
         assert!(grid(true) >= 3);
 
@@ -1146,6 +1174,27 @@ mod tests {
                 }
             }
         }
+        // A whole notes field as category, title and series name: cut in one
+        // pass (measured again per character removed, this never ends).
+        let long = "Long notes,\r".repeat(200_000);
+        let mut d = values(&[5.0, 3.0]);
+        d.categories[0] = long.clone();
+        d.title = long.clone();
+        d.series[0].0 = long;
+        for code in 0..=10 {
+            let c = chart(|s| {
+                s.set_kind(Kind::from_code(code)).unwrap();
+                s.set_legend(true).unwrap();
+            });
+            for (t, ..) in texts(&shapes(&c, &d, AT)) {
+                assert!(text_width(&t, 8.0, false) <= 400.0 && !t.contains('\r'));
+            }
+        }
+        // 10 pt: « a » is 5.56 wide, a space 2.78, « … » counts for 10.
+        assert_eq!(fit("a\ra", 10.0, 13.91), "a a");
+        assert_eq!(fit("aaaaa", 10.0, 22.0), "aa…");
+        assert_eq!(fit("é\naaaa", 10.0, 19.0), "é …");
+        assert_eq!(fit("aaaaa", 10.0, 12.0), "");
         assert_eq!(number("abc"), 0.0);
         assert_eq!(number(""), 0.0);
         // Labels that would overlap are left out.

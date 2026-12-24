@@ -446,6 +446,8 @@ const WEB_OPTIONS: [(u64, &str); 6] = [
 ];
 
 impl ChartEdit {
+    /// A *Bulles* series without radius data draws the size BaseCraft wrote
+    /// in sub-node `0004` before CHT-01 v1.1: its radius box shows it.
     fn read(doc: &Doc, id: u64, c: &Chart) -> ChartEdit {
         let t = |sub: u16| {
             c.calc(sub)
@@ -472,7 +474,10 @@ impl ChartEdit {
                     data: shown(&s.data),
                     name: shown(&s.name),
                     x: shown(&s.x),
-                    radius: shown(&s.radius),
+                    radius: match s.radius {
+                        Some(_) => shown(&s.radius),
+                        None => t(ch::SUB_0004),
+                    },
                     labels: shown(&s.labels),
                     orig: Some(s),
                 })
@@ -521,7 +526,9 @@ impl ChartEdit {
     /// The chart with the changed calculations compiled (an emptied one is
     /// removed; a series' values are required), its series sub-nodes
     /// numbered from the whole list and the block's series as many as the
-    /// dialog's. What was not changed keeps its bytes.
+    /// dialog's. What was not changed keeps its bytes. A radius changed
+    /// moves the old size (`0004`, see [`ChartEdit::read`]) to the radius of
+    /// each series that still shows it.
     fn build(&self, doc: &Doc) -> Result<Chart, String> {
         let calc = |orig: Option<&Calc>, s: &str| -> Result<Option<Calc>, String> {
             if let Some(o) = orig.filter(|o| calc_text(doc, &o.source) == s) {
@@ -543,6 +550,21 @@ impl ChartEdit {
         ] {
             c.set_calc(sub, calc(self.chart.calc(sub), text)?);
         }
+        let old = self.chart.calc(ch::SUB_0004);
+        let size = |e: &SeriesEdit| {
+            let own = e.orig.as_ref().and_then(|o| o.radius.clone());
+            own.or_else(|| old.cloned())
+        };
+        let bubble = self.kind() == Kind::Bubble;
+        let resized = self.series.iter().any(|e| {
+            // A new series has no radius to change unless it is drawn.
+            let seen = e.orig.is_some() || bubble || !e.radius.is_empty();
+            let was = size(e).map_or(String::new(), |k| calc_text(doc, &k.source));
+            seen && was != e.radius
+        });
+        if resized {
+            c.set_calc(ch::SUB_0004, None);
+        }
         let mut list = vec![];
         for e in &self.series {
             let o = e.orig.clone().unwrap_or_default();
@@ -555,7 +577,10 @@ impl ChartEdit {
                 data,
                 name: calc(o.name.as_ref(), &e.name)?,
                 x: calc(o.x.as_ref(), &e.x)?,
-                radius: calc(o.radius.as_ref(), &e.radius)?,
+                radius: match resized {
+                    true => calc(size(e).as_ref(), &e.radius)?,
+                    false => o.radius,
+                },
                 labels: calc(o.labels.as_ref(), &e.labels)?,
                 unseen: o.unseen,
             });
@@ -768,8 +793,15 @@ fn chart_options(ui: &mut egui::Ui, s: &mut ch::Settings, kind: Kind) {
         let Some(mut c) = get(s) else { return };
         ui.horizontal(|ui| {
             let name = ui.label(tr(label));
-            let b = ui.color_edit_button_srgba_unmultiplied(&mut c);
+            // No opacity to pick: the PDF has none (GAPS B13). The stored
+            // one is kept, but a colour picked is never invisible.
+            let mut rgb = [c[0], c[1], c[2]];
+            let b = ui.color_edit_button_srgb(&mut rgb);
             if b.labelled_by(name.id).changed() {
+                c[..3].copy_from_slice(&rgb);
+                if c[3] == 0 {
+                    c[3] = 255;
+                }
                 let _ = set(s, c);
             }
         });

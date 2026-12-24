@@ -66,7 +66,9 @@ Measured state (counts asserted by tests, see the linked pages):
   Layout mode (there with sample data): background, legend position, frame
   and colours, major grid, X label angle, shaded and 3D styles, pie values and
   percentages, bubbles' own X, radius and label data. Chart Setup › Styles
-  edits them and leaves every other byte as stored.
+  edits them and leaves every other byte as stored. A half-transparent
+  colour stored in a file prints opaque. The size of bubbles saved by earlier
+  BaseCraft versions shows as their radius data and moves there when edited.
 - Parts and Part Setup, Layout Setup, New Layout/Report with the report
   assistant, label and envelope layouts, Set Tab Order on the layout.
 - Conditional formatting, hide-object-when, merge fields, symbols and layout

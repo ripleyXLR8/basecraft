@@ -228,6 +228,232 @@ fn chart_setup_without_change_keeps_every_byte() {
     assert_eq!(steps.0, None);
 }
 
+/// Chart Setup's text box named `name`.
+fn chart_box(h: &Harness<'_, App>, name: &str) -> egui::Rect {
+    h.get_all_by_role(egui::accesskit::Role::TextInput)
+        .find(|n| n.accesskit_node().label().as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("{name}"))
+        .rect()
+}
+
+/// Replaces the text of Chart Setup's box `name`.
+fn retype(h: &mut Harness<'_, App>, name: &str, text: &str) {
+    let at = chart_box(h, name).center();
+    type_at(h, at, "");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    match text {
+        "" => h.key_press(egui::Key::Delete),
+        t => h.event(egui::Event::Text(t.into())),
+    }
+    h.run_steps(2);
+}
+
+/// Opens Chart Setup's section `en` / `fr`.
+fn chart_section(h: &mut Harness<'_, App>, en: &'static str, fr: &'static str) {
+    let name = if crate::i18n::french() { fr } else { en };
+    h.get_all_by_label(name).last().unwrap().click();
+    h.run_steps(2);
+}
+
+/// The *Bulles* boxes' name for series `k`.
+fn bubble_box(en: &'static str, k: u8) -> String {
+    let fr = crate::i18n::french();
+    format!("{} ({} {k})", tr(en), if fr { "Série" } else { "Series" })
+}
+
+/// A calculation from its text.
+fn calc_from(h: &Harness<'_, App>, s: &str) -> fmstore::scripts::Calc {
+    let source = design::objects::compile(h.state().doc.as_ref().unwrap(), s).unwrap();
+    let exec = fmp12::calc::compiled(&source).unwrap();
+    fmstore::scripts::Calc { source, exec }
+}
+
+/// The chart's calculations from the X data on, as text.
+fn chart_calcs(h: &Harness<'_, App>, c: &fmstore::charts::Chart) -> Vec<(u16, String)> {
+    let doc = h.state().doc.as_ref().unwrap();
+    let text = |k: &fmstore::scripts::Calc| design::objects::calc_text(doc, &k.source);
+    c.calcs
+        .iter()
+        .filter(|k| k.0 > fmstore::charts::X_DATA)
+        .map(|k| (k.0, text(&k.1)))
+        .collect()
+}
+
+/// Gives chart 11 (*Bulles*, two series) `calcs` in place of every series
+/// calculation.
+fn set_bubbles(h: &mut Harness<'_, App>, calcs: &[(u16, &str)]) {
+    let calcs: Vec<_> = calcs.iter().map(|(k, s)| (*k, calc_from(h, s))).collect();
+    let ds = h.state_mut().designer.as_mut().unwrap();
+    let o = ds.layout.objects.iter_mut().find(|o| o.id == 11).unwrap();
+    let c = o.chart.as_mut().unwrap();
+    c.calcs.retain(|k| k.0 <= fmstore::charts::X_DATA);
+    for (sub, k) in calcs {
+        c.set_calc(sub, Some(k));
+    }
+}
+
+/// Chart 11 as File › Save writes it.
+fn saved_bubbles(h: &mut Harness<'_, App>) -> fmstore::charts::Chart {
+    save_layout(h);
+    let lid = designer(h).layout.id;
+    let out = crate::saved_bytes(h.state().doc.as_ref().unwrap(), None).unwrap();
+    fmstore::charts::read_chart(&out, lid, 11).unwrap()
+}
+
+/// A *Bulles* chart of two series: two added, the first removed, one radius
+/// edited. Every calculation is renumbered for three series (CHT-01 v1.1
+/// §2.4), nothing is left at the old numbers.
+#[test]
+fn bubble_series_edited_and_saved() {
+    use fmstore::charts::{bubble_labels, bubble_radius, bubble_unseen, bubble_x};
+    use fmstore::charts::{series_name, y_data};
+    let mut h = charts_layout();
+    let texts: Vec<[String; 6]> = (1..=2)
+        .map(|p| [1, 2, 3, 4, 5, 6].map(|i| format!("{}", 10 * p + i)))
+        .collect();
+    let slots = |n: u16, p: u16| {
+        [
+            y_data(p),
+            series_name(p),
+            bubble_x(n, p),
+            bubble_unseen(n, p),
+            bubble_radius(n, p),
+            bubble_labels(n, p),
+        ]
+    };
+    let calcs: Vec<(u16, &str)> = (1..=2)
+        .flat_map(|p| {
+            let t = texts[usize::from(p) - 1].iter().map(String::as_str);
+            slots(2, p).into_iter().zip(t)
+        })
+        .collect();
+    set_bubbles(&mut h, &calcs);
+    let fr = crate::i18n::french();
+    let l = |en: &'static str, f: &'static str| if fr { f } else { en };
+    let y = l("Y-axis data", "Données de l’axe Y");
+    chart_setup(&mut h, 11);
+    for (k, v) in [(3, "31"), (4, "41")] {
+        h.get_by_label(l("Add Y Series", "Ajouter une série de Y"))
+            .click();
+        h.run_steps(2);
+        retype(&mut h, y, v);
+        if k == 3 {
+            chart_section(&mut h, "Data Source", "Source de données");
+            retype(&mut h, &bubble_box("X-axis data", 3), "33");
+            retype(&mut h, &bubble_box("Radius data", 3), "35");
+            retype(&mut h, &bubble_box("Label data", 3), "36");
+            chart_section(&mut h, "Chart", "Graphique");
+        }
+    }
+    // The first series, by the list, then « − ».
+    let name = |k: u8| format!("{} {k}", l("Series", "Série"));
+    h.get_all_by_role(egui::accesskit::Role::ComboBox)
+        .find(|n| n.accesskit_node().value().as_deref() == Some(name(4).as_str()))
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    h.get_by_label(&name(1)).click();
+    h.run_steps(2);
+    h.get_by_label("−").click();
+    h.run_steps(2);
+    chart_section(&mut h, "Data Source", "Source de données");
+    retype(&mut h, &bubble_box("Radius data", 1), "99");
+    chart_done(&mut h);
+    let c = saved_bubbles(&mut h);
+    let mut want: Vec<(u16, String)> = [
+        (1, ["21", "22", "23", "24", "99", "26"]),
+        (2, ["31", "", "33", "", "35", "36"]),
+        (3, ["41", "", "", "", "", ""]),
+    ]
+    .into_iter()
+    .flat_map(|(p, t)| slots(3, p).into_iter().zip(t.map(String::from)))
+    .filter(|k| !k.1.is_empty())
+    .collect();
+    want.sort();
+    assert_eq!(chart_calcs(&h, &c), want);
+    let s = c.settings.unwrap();
+    assert_eq!((s.bytes.len(), s.y_series()), (1110 + 2 * 75, Some(3)));
+}
+
+/// The size earlier BaseCraft versions wrote in sub-node 0004: shown as each
+/// series' radius, kept as stored without a change; clearing one series'
+/// radius moves it to the other's and removes 0004.
+#[test]
+fn old_bubble_size_is_shown_and_moved() {
+    use fmstore::charts::{SUB_0004, bubble_radius, y_data};
+    let mut h = charts_layout();
+    set_bubbles(
+        &mut h,
+        &[(y_data(1), "1"), (y_data(2), "2"), (SUB_0004, "7")],
+    );
+    let before = chart_of(&h, 11);
+    chart_setup(&mut h, 11);
+    chart_section(&mut h, "Data Source", "Source de données");
+    let radius = bubble_box("Radius data", 1);
+    let shown = |h: &Harness<'_, App>| {
+        h.get_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|n| n.accesskit_node().label().as_deref() == Some(radius.as_str()))
+            .unwrap()
+            .accesskit_node()
+            .value()
+    };
+    assert_eq!(shown(&h).as_deref(), Some("7"));
+    chart_done(&mut h);
+    assert_eq!(chart_of(&h, 11), before);
+    chart_setup(&mut h, 11);
+    chart_section(&mut h, "Data Source", "Source de données");
+    retype(&mut h, &radius, "");
+    chart_done(&mut h);
+    let c = saved_bubbles(&mut h);
+    let want = [
+        (y_data(1), "1"),
+        (y_data(2), "2"),
+        (bubble_radius(2, 2), "7"),
+    ];
+    assert_eq!(chart_calcs(&h, &c), want.map(|(k, s)| (k, s.to_string())));
+}
+
+/// Chart Setup's colours have no opacity to pick (the PDF draws none): a
+/// colour typed keeps the stored one.
+#[test]
+fn chart_colours_keep_their_opacity() {
+    let mut h = charts_layout();
+    let ds = h.state_mut().designer.as_mut().unwrap();
+    let o = ds.layout.objects.iter_mut().find(|o| o.id == 2).unwrap();
+    let s = o.chart.as_mut().unwrap().settings.as_mut().unwrap();
+    s.set_background_colour([10, 20, 30, 128]).unwrap();
+    chart_setup(&mut h, 2);
+    chart_section(&mut h, "Styles", "Styles");
+    let spins = |h: &Harness<'_, App>| -> Vec<egui::Rect> {
+        h.get_all_by_role(egui::accesskit::Role::SpinButton)
+            .map(|n| n.rect())
+            .collect()
+    };
+    let behind = h
+        .query_all_by_role(egui::accesskit::Role::SpinButton)
+        .count();
+    h.get_all_by_label(tr("Background color"))
+        .find(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
+        .unwrap()
+        .click();
+    h.run_steps(3);
+    let all = spins(&h);
+    assert_eq!(all.len() - behind, 3, "red, green, blue");
+    let red = all[behind].center();
+    type_at(&mut h, red, "");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("200".into()));
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    chart_done(&mut h);
+    let c = chart_of(&h, 2).settings.unwrap().background_colour();
+    assert_eq!(c, Some([200, 20, 30, 128]));
+}
+
 /// Chart Setup's Styles and label angle write CHT-02's bytes and no other,
 /// and Layout mode draws the chart with them over its sample data.
 #[test]

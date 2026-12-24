@@ -275,6 +275,21 @@ fn menu_commands_do_not_write_another_files_table() {
     j.click("Save");
     assert!(shows(&j, "301"), "{:?}", painted(&j));
     assert_eq!(j.app().table(), Some(table));
+    // Print…'s blank record: one page more than none, its fields empty.
+    let c = script_ui::PrintChoice {
+        records: script_ui::PrintRecords::Blank,
+        blank_style: 1,
+        ..Default::default()
+    };
+    j.h.state_mut().steps_ui.print_dialog = Some(c);
+    j.run(2);
+    assert!(j.click("OK"), "Print's OK");
+    let (path, _) = j.app().steps_ui.printed.clone().expect("a blank page");
+    let pdf = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let n = |k: &[u8]| pdf.windows(k.len()).filter(|w| *w == k).count();
+    assert_eq!(n(b"/Type /Page") - n(b"/Type /Pages"), 1);
+    assert_eq!(j.db().table(table).unwrap().records.len(), 3);
     let own = format!("{:?}", j.db().tables);
     for path in [
         &["Records", "New Record"][..],

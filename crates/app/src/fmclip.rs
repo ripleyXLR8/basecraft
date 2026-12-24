@@ -149,19 +149,19 @@ pub fn has_content() -> Option<bool> {
     sys().has_content()
 }
 
-/// Copies `sel` of the file `bytes` (formulas as `fmp12`'s decompiler
+/// Copies `sel` of `file` (formulas as `fmp12`'s decompiler
 /// writes them) to the internal clipboard, and its XML to the system
 /// clipboard as text when `ctx` is given. `Ok(None)`: nothing to copy
 /// (IO-08 §2.3).
 pub fn copy(
     ctx: Option<&egui::Context>,
-    bytes: &[u8],
+    file: &fmp12::File,
     sel: Selection<'_>,
 ) -> Result<Option<Kind>, String> {
-    let file = fmp12::File::from_bytes(bytes.to_vec()).map_err(|e| e.to_string())?;
-    let names = fmp12::calc::FileNames::load(&file).map_err(|e| e.to_string())?;
+    let names = fmp12::calc::FileNames::load(file).map_err(|e| e.to_string())?;
     let text = |src: &[u8]| script::xmlcopy::calc_text(src, &names);
-    let Some((kind, content)) = fc::copy(bytes, sel, Some(&text)).map_err(|e| format!("{e:?}"))?
+    let Some((kind, content)) =
+        fc::copy(file.bytes(), sel, Some(&text)).map_err(|e| format!("{e:?}"))?
     else {
         return Ok(None);
     };
@@ -293,12 +293,12 @@ pub fn copy_layout(ds: &crate::design::Designer, d: &crate::Doc, ctx: Option<&eg
     let Some(ids) = ds.clip_ids().filter(|i| !i.is_empty()) else {
         return;
     };
-    if let Some(bytes) = layout_bytes(ds, d) {
+    if let Some(file) = layout_bytes(ds, d).and_then(|b| d.file.replaced(b).ok()) {
         let sel = Selection::LayoutObjects {
             layout: ds.layout.id,
             ids: &ids,
         };
-        let _ = copy(ctx, &bytes, sel);
+        let _ = copy(ctx, &file, sel);
     }
 }
 
@@ -433,7 +433,7 @@ pub(crate) mod tests {
         let (tid, size) = (t.id, t.field_by_name("Size").unwrap().id);
         let kind = copy(
             None,
-            d.file.bytes(),
+            &d.file,
             Selection::Fields {
                 table: tid,
                 ids: &[size],
@@ -477,7 +477,8 @@ pub(crate) mod tests {
         };
         sc.steps.push(step);
         let mut bytes = fmp12::scripts_save::save_scripts(&d.file, &[sc]).unwrap();
-        copy(None, &bytes, Selection::Scripts(&[1]))
+        let file = d.file.replaced(bytes.clone()).unwrap();
+        copy(None, &file, Selection::Scripts(&[1]))
             .unwrap()
             .unwrap();
         let xml = snippet(None).unwrap();

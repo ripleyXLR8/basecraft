@@ -115,14 +115,14 @@ impl Design for SchemaDesign {
             .map(|o| d::Occurrence {
                 id: o.id as u32,
                 name: o.name.clone(),
-                table: s.base_table(&o.base_table).map_or(0, |t| t.id as u32),
+                table: s.table_behind(o).map_or(0, |t| t.id as u32),
                 file: o.source.clone(),
             })
             .collect()
     }
     fn fields(&self, table: u32) -> Vec<d::Field> {
         let s = &self.schema;
-        let Some(t) = s.base_tables.iter().find(|t| t.id as u32 == table) else {
+        let Some(t) = s.table(u64::from(table)) else {
             return Vec::new();
         };
         t.fields

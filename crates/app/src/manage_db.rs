@@ -383,11 +383,6 @@ pub(crate) struct Dialog {
     specify: Option<(u32, String, u32)>,
     /// The data source chosen there (SCH-05; 0: this file).
     specify_source: u32,
-    /// The folder of the open file: data sources' `file:` paths start
-    /// there (SCH-05 §2.4).
-    folder: Option<std::path::PathBuf>,
-    /// The tables of the data sources' files, read once: (id, name).
-    source_tables: BTreeMap<u32, Vec<(u32, String)>>,
     /// Tables whose fields could not be read (none, though the file uses
     /// some: [`unread_tables`]). Edits touching them are refused.
     unread: BTreeSet<u32>,
@@ -745,6 +740,26 @@ pub(crate) fn standard_fields() -> Vec<FieldSpec> {
 }
 
 impl Dialog {
+    /// The data sources the working copy's occurrences and « Sélectionner
+    /// la table » use.
+    pub(crate) fn external_sources(&self) -> impl Iterator<Item = u32> + '_ {
+        let picked = self.specify.as_ref().map(|_| self.specify_source);
+        let used = self.db.occurrences.iter().map(|o| o.source());
+        used.chain(picked)
+    }
+
+    /// Gives the working copy the other files opened.
+    pub(crate) fn attach_external(
+        &mut self,
+        files: &engine::ExternalFiles,
+    ) -> Result<(), EditError> {
+        self.db.attach_external(&mut self.file, files.clone())?;
+        if let Some(b) = self.base.as_mut() {
+            b.set_external_tables(self.file.external_tables().to_vec());
+        }
+        Ok(())
+    }
+
     /// Applies `edit` to the working copy; an error becomes the alert.
     /// An edit that changes anything of a table whose fields could not be
     /// read (its name, fields, occurrences or their relationships) is
@@ -1484,7 +1499,7 @@ impl Dialog {
     /// Copier: the selection of the working copy (edits not yet applied
     /// included) in FileMaker's clipboard format (IO-08).
     fn copy(&mut self, ctx: &egui::Context, sel: fmstore::clipboard::Selection<'_>) {
-        if let Err(e) = crate::fmclip::copy(Some(ctx), self.file.bytes(), sel) {
+        if let Err(e) = crate::fmclip::copy(Some(ctx), &self.file, sel) {
             self.alert = Some(e);
         }
     }
@@ -1498,10 +1513,14 @@ impl Dialog {
         };
         let db = self.db.clone();
         let paste = move |ed: Editor| -> Result<(Editor, fmstore::clipboard::Pasted), EditError> {
+            // The edits after this one may name other files' fields.
+            let external = ed.external_tables().to_vec();
             let mut bytes = ed.finish()?;
             let out =
                 crate::fmclip::paste(&mut bytes, &xml, target, &db).map_err(EditError::Invalid)?;
-            Ok((Editor::open(&fmp12::File::from_bytes(bytes)?)?, out))
+            let mut file = fmp12::File::from_bytes(bytes)?;
+            file.set_external_tables(external);
+            Ok((Editor::open(&file)?, out))
         };
         let r = (|| {
             let (ed, out) = paste(Editor::open(&self.file)?)?;
@@ -2896,25 +2915,16 @@ impl Dialog {
             .into_values()
             .map(|s| (s.id, s.name))
             .collect();
-        if source != 0 && !self.source_tables.contains_key(&source) {
-            let dir = self.folder.as_deref();
-            let tables = crate::sources_ui::source_file(self.file.bytes(), dir, source)
-                .and_then(|f| fmp12::schema::tables(&f).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|t| (t.id, t.name))
-                .collect();
-            self.source_tables.insert(source, tables);
-        }
-        let tables: Vec<(u32, String)> = match source {
-            0 => self
-                .db
-                .tables
-                .iter()
-                .map(|t| (t.id, t.name.clone()))
-                .collect(),
-            s => self.source_tables.get(&s).cloned().unwrap_or_default(),
+        // Another file's, once `external_ui.rs` has opened it.
+        let of = match source {
+            0 => Some(&self.db),
+            s => self.db.external.get(&s).and_then(|x| x.as_deref().ok()),
         };
+        let tables: Vec<(u32, String)> = of
+            .iter()
+            .flat_map(|db| &db.tables)
+            .map(|t| (t.id, t.name.clone()))
+            .collect();
         let mut answer = None;
         egui::Modal::new(egui::Id::NULL.with("md_specify")).show(ctx, |ui| {
             ui.set_min_width(360.0);
@@ -5271,7 +5281,10 @@ impl App {
             table_sel: None,
             table_name: String::new(),
             table_order: Order::Creation,
-            table: table.unwrap_or(first),
+            // A layout on another file's table has none to edit here.
+            table: table
+                .filter(|t| db.tables.iter().any(|x| x.id == *t))
+                .unwrap_or(first),
             field_sel: None,
             order: Order::Creation,
             column: 0,
@@ -5286,12 +5299,6 @@ impl App {
             graph: Graph::default(),
             specify: None,
             specify_source: 0,
-            folder: d
-                .path
-                .as_deref()
-                .and_then(std::path::Path::parent)
-                .map(std::path::Path::to_path_buf),
-            source_tables: BTreeMap::new(),
             unread: unread_tables(&db),
             deleted: Vec::new(),
             db,

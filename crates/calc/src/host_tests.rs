@@ -107,18 +107,19 @@ fn schema() -> Schema {
     Schema {
         file: "Contacts".into(),
         base_tables: vec![customers, invoices],
+        external_tables: vec![],
         occurrences: vec![
             Occurrence {
                 id: 1065089,
                 name: "Customers".into(),
                 base_table: "Customers".into(),
-                source: String::new(),
+                ..Default::default()
             },
             Occurrence {
                 id: 1065090,
                 name: "Invoices".into(),
                 base_table: "Invoices".into(),
-                source: String::new(),
+                ..Default::default()
             },
         ],
         relationships: vec![Relationship {

@@ -2442,6 +2442,9 @@ impl Engine {
                 let auto_enter = p.byte(6).is_none_or(|b| b != 0);
                 let w = host.window().clone();
                 let db = host.db();
+                if let Some(code) = db.external_error(f.to) {
+                    return Err(code);
+                }
                 if db.table_of(f.to).map(|t| t.id) != Some(table) {
                     return Err(error::FIELD_MISSING);
                 }
@@ -2572,6 +2575,9 @@ impl Engine {
                         .unwrap_or_default();
                 }
                 let op = p.byte(0).unwrap_or(0);
+                if op != 0 && db.foreign(table).is_some() {
+                    return Err(engine::FIELD_DENIED);
+                }
                 if op == 3 {
                     engine::replace::replace_all(db, table, &records, &fields, &q);
                 } else {
@@ -2608,6 +2614,9 @@ impl Engine {
                 let (table, _, _) = Self::context(host);
                 let found = host.window().found.clone();
                 let db = host.db();
+                if let Some(code) = db.external_error(f.to) {
+                    return Err(code);
+                }
                 if db.table_of(f.to).map(|t| t.id) != Some(table) {
                     return Err(error::FIELD_MISSING);
                 }
@@ -3315,6 +3324,11 @@ impl Engine {
         // Insert Text in a block that skips validation: checked at commit.
         let out_of_range = !self.entry_skip && Self::out_of_range(host, f, &v);
         let db = host.db();
+        if mode != Mode::Find
+            && let Some(code) = db.external_error(f.to)
+        {
+            return Err(code);
+        }
         let t = db.table_of(f.to).ok_or(error::FIELD_MISSING)?;
         let fd = t.field(f.field).ok_or(error::FIELD_MISSING)?;
         let kind = fd.kind;
@@ -3541,7 +3555,13 @@ fn confirm_delete(message: &str, table: u32, records: Vec<usize>) -> Flow {
 }
 
 /// Deletes records (table indexes) and fixes the window's found set.
+/// Another file's records stay: the step gives 200.
 fn delete_records(host: &mut dyn Host, table: u32, records: &[usize]) {
+    let db = host.db();
+    if db.foreign(table).is_some() {
+        db.access.denied = Some(engine::RECORD_DENIED);
+        return;
+    }
     let mut del = records.to_vec();
     del.sort_unstable();
     del.dedup();

@@ -193,9 +193,24 @@ pub struct File {
     /// [`schema::tables`], read once: the bytes never change, and a save
     /// reads the tables several times.
     tables: std::sync::OnceLock<Vec<schema::Table>>,
+    /// The tables of the other files this file's occurrences show
+    /// ([`File::set_external_tables`]); never written.
+    external: std::sync::Arc<Vec<schema::Table>>,
 }
 
 impl File {
+    /// The tables of this file's FileMaker data sources (SCH-04 §2.5),
+    /// their ids made by [`graph::external_id`]: they name the fields of
+    /// external occurrences in formulas and relationships. Kept by the
+    /// images made from this file.
+    pub fn set_external_tables(&mut self, tables: Vec<schema::Table>) {
+        self.external = std::sync::Arc::new(tables);
+    }
+
+    pub fn external_tables(&self) -> &[schema::Table] {
+        &self.external
+    }
+
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
         Self::from_bytes(std::fs::read(path)?)
     }
@@ -241,6 +256,7 @@ impl File {
     pub fn replaced(&self, bytes: Vec<u8>) -> Result<Self, Error> {
         let mut f = Self::from_bytes(bytes)?;
         f.encryption = self.encryption.clone();
+        f.external = self.external.clone();
         Ok(f)
     }
 
@@ -285,6 +301,7 @@ impl File {
     pub fn same_schema(&self, bytes: Vec<u8>) -> Result<Self, Error> {
         let mut f = self.with_records(bytes)?;
         f.encryption = self.encryption.clone();
+        f.external = self.external.clone();
         Ok(f)
     }
 
@@ -315,6 +332,7 @@ impl File {
             encryption: None,
             tops: std::sync::OnceLock::new(),
             tables: std::sync::OnceLock::new(),
+            external: Default::default(),
         })
     }
 

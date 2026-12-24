@@ -10,6 +10,8 @@ pub struct Schema {
     /// File name without extension, as `Get ( FileName )` returns it.
     pub file: String,
     pub base_tables: Vec<BaseTable>,
+    /// Tables of other files, behind occurrences ([`Occurrence::table`]).
+    pub external_tables: Vec<BaseTable>,
     pub occurrences: Vec<Occurrence>,
     pub relationships: Vec<Relationship>,
     pub layouts: Vec<Layout>,
@@ -79,6 +81,8 @@ pub struct Occurrence {
     pub id: u64,
     pub name: String,
     pub base_table: String,
+    /// Its id; 0: found by name.
+    pub table: u64,
     /// Data source name of the file the base table lives in.
     pub source: String,
 }
@@ -178,7 +182,19 @@ impl Schema {
 
     /// The base table behind a table occurrence.
     pub fn occurrence_table(&self, to: &str) -> Option<&BaseTable> {
-        self.base_table(&self.occurrence(to)?.base_table)
+        self.table_behind(self.occurrence(to)?)
+    }
+
+    pub fn table_behind(&self, o: &Occurrence) -> Option<&BaseTable> {
+        if o.table == 0 {
+            return self.base_table(&o.base_table);
+        }
+        self.table(o.table)
+    }
+
+    pub fn table(&self, id: u64) -> Option<&BaseTable> {
+        let mut all = self.base_tables.iter().chain(&self.external_tables);
+        all.find(|t| t.id == id)
     }
 
     /// `TO::Field`, or `Field` in `current`'s table occurrence.
@@ -193,7 +209,7 @@ impl Schema {
         };
         let o = self.occurrence(to)?;
         let field = self
-            .base_table(&o.base_table)?
+            .table_behind(o)?
             .fields
             .iter()
             .find(|x| eq(&x.name, f))?;

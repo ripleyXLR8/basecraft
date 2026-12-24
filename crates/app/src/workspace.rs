@@ -335,7 +335,9 @@ impl Workspace {
                 },
                 None => Selection::Scripts(&[id]),
             };
-            let _ = crate::fmclip::copy(Some(ctx), &bytes, sel);
+            if let Ok(file) = doc.file.replaced(bytes.clone()) {
+                let _ = crate::fmclip::copy(Some(ctx), &file, sel);
+            }
         }
         let Some(xml) = pasted.and_then(|t| crate::fmclip::snippet(t.as_deref())) else {
             return;

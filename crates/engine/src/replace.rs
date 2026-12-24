@@ -241,6 +241,9 @@ pub fn replace_hit(
     let Some(&r) = records.get(hit.pos) else {
         return false;
     };
+    if db.foreign(table).is_some() {
+        return false;
+    }
     let text = stored(db, table, r, hit.field).to_string();
     if !fr.matches(&text).contains(&hit.range) {
         return false;
@@ -271,6 +274,9 @@ pub fn replace_all(
     fields: &[u32],
     fr: &FindReplace,
 ) -> usize {
+    if db.foreign(table).is_some() {
+        return 0;
+    }
     let fields = searchable(db, table, fields);
     let mut n = 0;
     for &r in records {
@@ -351,6 +357,9 @@ pub fn replace_field_contents(
         .ok_or("no such field")?;
     if f.kind != FieldKind::Normal {
         return Err(format!("{:?} is not a field you can replace", f.name));
+    }
+    if db.foreign(table).is_some() {
+        return Err(crate::DENIED_MESSAGE.into());
     }
     let global = f.def.global();
     for (i, &r) in records.iter().enumerate() {

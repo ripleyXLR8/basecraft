@@ -439,6 +439,9 @@ pub fn import(
         }
         _ => Vec::new(),
     };
+    if db.foreign(table).is_some() {
+        return Err(crate::DENIED_MESSAGE.into());
+    }
     let ti = db
         .tables
         .iter()

@@ -620,6 +620,9 @@ impl Engine {
         } else {
             Vec::new()
         };
+        if host.db().foreign(tid).is_some() {
+            return Err(engine::RECORD_DENIED);
+        }
         let rep = engine::import::import(host.db(), tid, &found, rows, &opts)
             .map_err(|_| error::UNAVAILABLE)?;
         if tid == table {

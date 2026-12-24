@@ -43,6 +43,11 @@ Measured state (counts asserted by tests, see the linked pages):
 - File › Manage: Value Lists (including lists from another file), Custom
   Functions, Security (accounts, privilege sets, extended privileges), Layouts,
   Themes, Custom Menus, Containers, External Data Sources (in part).
+- Tables of another FileMaker file (File › Manage › External Data Sources,
+  then Specify Table in the relationships graph): their fields and records show
+  on layouts, in portals, calculations, finds and sorts, read-only, under the
+  other file's own accounts and privileges. Copied formulas, the XML copy and
+  the design report name their fields.
 - Save a Copy As (copy, compacted, clone, self-contained, encrypted), Save a
   Copy as XML, Recover and consistency check.
 - Encryption at rest: encrypted files open with their password and are saved

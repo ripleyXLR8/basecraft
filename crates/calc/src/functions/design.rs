@@ -270,7 +270,7 @@ fn primary_key(fields: &[Field]) -> Option<&Field> {
 
 fn ddl(s: &Schema, to: &str) -> Option<String> {
     let o = s.occurrence(to)?;
-    let t = s.base_table(&o.base_table)?;
+    let t = s.table_behind(o)?;
     let annotated = t.fields.iter().any(|f| !f.annotation.is_empty());
     let cols: Vec<(&Field, &str)> = t
         .fields

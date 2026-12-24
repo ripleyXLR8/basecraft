@@ -6,16 +6,16 @@
 use fmformula::{Form, Tok};
 use fmp12::calc::FileNames;
 
-/// The XML structure of `bytes` (the file as saved, not encrypted);
+/// The XML structure of `file` (as saved), its
+/// [`fmp12::File::external_tables`] naming the other files' fields;
 /// `file_name` is the root's `File`, with its extension.
 pub fn save_as_xml(
-    bytes: &[u8],
+    file: &fmp12::File,
     file_name: &str,
     details: bool,
     binary: bool,
 ) -> Result<String, String> {
-    let file = fmp12::File::from_bytes(bytes.to_vec()).map_err(|e| e.to_string())?;
-    let names = FileNames::load(&file).map_err(|e| e.to_string())?;
+    let names = FileNames::load(file).map_err(|e| e.to_string())?;
     let text = |src: &[u8]| calc_text(src, &names);
     let o = fmstore::xmlcopy::Options {
         file_name,
@@ -24,7 +24,7 @@ pub fn save_as_xml(
         calc_text: Some(&text),
         ..Default::default()
     };
-    fmstore::xmlcopy::save_as_xml(bytes, &o).map_err(|e| e.to_string())
+    fmstore::xmlcopy::save_as_xml(file.bytes(), &o).map_err(|e| e.to_string())
 }
 
 /// A source form as text, line breaks as LF like the document's other

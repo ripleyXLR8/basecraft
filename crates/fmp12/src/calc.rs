@@ -349,6 +349,8 @@ pub fn function_names() -> (Vec<&'static str>, Vec<&'static str>) {
 /// The names of a file's schema, for [`decompile`] and [`compile`].
 #[derive(Debug, Clone, Default)]
 pub struct FileNames {
+    /// The file's tables, then those of its data sources
+    /// ([`crate::File::external_tables`]).
     pub tables: Vec<crate::schema::Table>,
     pub occurrences: Vec<crate::graph::TableOccurrence>,
     /// Custom functions: (id, name, parameter count).
@@ -358,7 +360,7 @@ pub struct FileNames {
 impl FileNames {
     pub fn load(file: &crate::File) -> Result<Self, crate::Error> {
         Ok(FileNames {
-            tables: crate::schema::tables(file)?,
+            tables: [&crate::schema::tables(file)?, file.external_tables()].concat(),
             occurrences: crate::graph::table_occurrences(file)?,
             custom_functions: crate::custom_functions::read(file)?
                 .into_iter()

@@ -170,7 +170,10 @@ fn graph_matches_xml() {
                 .descendants()
                 .find(|n| n.has_tag_name("BaseTableReference"))
                 .unwrap();
-            assert_eq!(to.base_table.to_string(), bt.attribute("id").unwrap());
+            assert_eq!(
+                fmp12::graph::native_id(to.base_table).to_string(),
+                bt.attribute("id").unwrap()
+            );
             let r = x.children().find(|n| n.has_tag_name("CoordRect")).unwrap();
             let a = |k: &str| r.attribute(k).unwrap().parse::<f32>().unwrap();
             assert_eq!((to.top, to.left), (a("top"), a("left")), "{}", to.name);

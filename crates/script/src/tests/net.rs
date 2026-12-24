@@ -843,6 +843,41 @@ fn save_a_copy_as_xml() {
     assert!(x.contains("name=\"People\""), "{x}");
 }
 
+/// The step names the fields of another file's table in formulas.
+#[test]
+fn save_a_copy_as_xml_names_another_files_fields() {
+    use fmp12::schema::DataType;
+    use fmp12::schema_edit::FieldSpec;
+    let mut h = data_host("xmlext");
+    let f = fmp12::File::from_bytes(fmp12::schema_edit::new_file("People").unwrap()).unwrap();
+    let mut b = f.bytes().to_vec();
+    let who = fmstore::tables::Author {
+        user: "u",
+        account: "Admin",
+    };
+    let lines = [fmstore::occurrences::SourcePath::parse("file:other")];
+    let src =
+        fmstore::occurrences::add_source(&mut b, "other", &lines, who, Default::default()).unwrap();
+    let mut f = f.replaced(b).unwrap();
+    let mut main = Database::load(&f).unwrap();
+    let other = super::db(PEOPLE).into_external(src, &main.locale);
+    let (ext, field) = (other.tables[0].id, other.tables[0].fields[0].name.clone());
+    main.add_occurrence(&mut f, ext, "Others").unwrap();
+    let files: engine::ExternalFiles = [(src, Ok(std::sync::Arc::new(other)))].into();
+    main.attach_external(&mut f, files.clone()).unwrap();
+    let formula = format!("Count ( Others::{field} )");
+    let own = main.tables[0].id;
+    let spec = FieldSpec::calculated("N", DataType::Number, &formula);
+    main.add_field(&mut f, own, &spec).unwrap();
+    h.file = Some(f.bytes().to_vec());
+    h.h.db.external = files;
+    let s = st(SAVE_AS_XML, 0, 0, Some("file:copy.xml"), None, &[]);
+    assert_eq!(run(&mut Engine::new(Vec::new()), &mut h, s), 0);
+    let dir = h.disk.folder.clone().unwrap();
+    let x = std::fs::read_to_string(dir.join("copy.xml")).unwrap();
+    assert!(x.contains(&formula), "{x}");
+}
+
 /// A host that runs Insert from URL's request in the background.
 struct Background(FileHost);
 

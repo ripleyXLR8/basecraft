@@ -7,6 +7,7 @@ mod calc_styles;
 pub mod charset;
 mod dbf;
 pub mod export;
+mod external;
 mod find;
 pub mod format;
 mod host;
@@ -257,6 +258,14 @@ impl Table {
         self.fields.iter().find(|f| f.id == id)
     }
 
+    fn schema(&self) -> fmp12::schema::Table {
+        fmp12::schema::Table {
+            id: self.id,
+            name: self.name.clone(),
+            fields: self.fields.iter().map(|f| (f.id, f.def.clone())).collect(),
+        }
+    }
+
     pub fn field_by_name(&self, name: &str) -> Option<&Field> {
         self.fields
             .iter()
@@ -315,6 +324,9 @@ pub struct Database {
     // ponytail: a snapshot taken when the file opens and when its value
     // lists change; the other file's later edits show at the next one.
     pub external_lists: BTreeMap<(u32, u32), Vec<String>>,
+    /// The other files whose tables this file's occurrences show, set by
+    /// the application ([`Database::attach_external`]).
+    pub external: ExternalFiles,
 }
 
 /// SCH-05 v1.4 (X13): this file's name and every open file's windows as
@@ -512,6 +524,8 @@ impl CustomFunctions {
     }
 }
 
+pub use external::ExternalFiles;
+
 pub use access::{
     ADMIN_ACCOUNT, Action, DENIED_MESSAGE, FIELD_DENIED, NO_ACCOUNT, PRIVILEGES, RECORD_DENIED,
 };
@@ -533,6 +547,9 @@ pub struct Access {
     /// The file is read-only on disk: the account steps give 6 and write
     /// nothing (SEC-01 v1.2 L20).
     pub read_only: bool,
+    /// The records (table, index) the account may not view, in a file
+    /// another one shows ([`Database::into_external`]).
+    pub hidden: BTreeSet<(u32, usize)>,
 }
 
 /// Names for decompiling calculations into `calc`-parsable source.
@@ -586,7 +603,7 @@ impl Database {
 
     /// [`Database::load_with`] without the records and containers of the
     /// tables `kept` ([`Database::reload_schema`] keeps the ones in memory).
-    fn load_except(
+    pub(crate) fn load_except(
         file: &fmp12::File,
         session: Option<fmp12::security::Session>,
         kept: &BTreeSet<u32>,
@@ -616,8 +633,9 @@ impl Database {
                 }
             },
         )?;
+        let named = [&schema, file.external_tables()].concat();
         let names = EvalNames {
-            tables: &schema,
+            tables: &named,
             tos: &occurrences,
             customs: fmp12::custom_functions::read(file)?
                 .into_iter()
@@ -719,6 +737,7 @@ impl Database {
             recalc: Recalc::default(),
             windows: Windows::default(),
             external_lists: Default::default(),
+            external: Default::default(),
             tables,
             relationships: fmp12::graph::relationships(file)?,
             layouts: fmp12::layouts::layouts(file)?,
@@ -747,12 +766,17 @@ impl Database {
                 security: Some(fmp12::security::Security::load(file)?),
                 pending: Vec::new(),
                 read_only: false,
+                hidden: BTreeSet::new(),
             },
         })
     }
 
+    /// A table of this file, or of another file it shows.
     pub fn table(&self, id: u32) -> Option<&Table> {
-        self.tables.iter().find(|t| t.id == id)
+        self.tables
+            .iter()
+            .find(|t| t.id == id)
+            .or_else(|| self.foreign(id)?.table(id))
     }
 
     /// The file locale (LOC-01): the preset nearest the file's language.
@@ -874,6 +898,7 @@ impl Database {
             t.next_record_id = t.next_record_id.max(old.next_record_id);
         }
         fresh.external_lists = std::mem::take(&mut self.external_lists);
+        fresh.external = std::mem::take(&mut self.external);
         *self = fresh;
         *file = new;
         for (t, fields) in defined {
@@ -1385,12 +1410,9 @@ impl Database {
     }
 
     /// Base table of a table occurrence; none for an occurrence of
-    /// another file's table (SCH-04 §2.5: its id is that file's).
+    /// another file's table (SCH-04 §2.5) while that file is not open.
     pub fn table_of(&self, to: u32) -> Option<&Table> {
         let o = self.occurrences.iter().find(|o| o.id == to)?;
-        if o.source() != 0 {
-            return None;
-        }
         self.table(o.base_table)
     }
 
@@ -1424,6 +1446,14 @@ impl Database {
         rep: u32,
         found: Option<FoundSet>,
     ) -> Value {
+        // Another file's field is that file's to evaluate, as the account
+        // logged in there.
+        if let Some(db) = self.foreign(table) {
+            if db.field_access(table, field) == fmp12::security::NO_ACCESS {
+                return Value::empty();
+            }
+            return db.value_in(table, record, field, rep, found);
+        }
         let found = found.filter(|f| f.table == table);
         let Some(t) = self.table(table) else {
             return Value::empty();
@@ -1852,15 +1882,8 @@ impl Database {
     /// The source of a calculation stored as a token stream, in context
     /// occurrence `to`.
     pub fn calc_source(&self, tokens: &[u8], to: u32) -> Result<String, calc::EvalError> {
-        let schema: Vec<fmp12::schema::Table> = self
-            .tables
-            .iter()
-            .map(|t| fmp12::schema::Table {
-                id: t.id,
-                name: t.name.clone(),
-                fields: t.fields.iter().map(|f| (f.id, f.def.clone())).collect(),
-            })
-            .collect();
+        let mut schema: Vec<_> = self.tables.iter().map(Table::schema).collect();
+        schema.extend(self.external_schema());
         let names = EvalNames {
             tables: &schema,
             tos: &self.occurrences,
@@ -2218,7 +2241,8 @@ impl Database {
                     if !delete || self.table_of(a).map(|x| x.id) != Some(t) {
                         continue;
                     }
-                    let Some(tb) = self.table_of(b) else {
+                    // Another file's records are read-only: they stay.
+                    let Some(tb) = self.table_of(b).filter(|t| self.foreign(t.id).is_none()) else {
                         continue;
                     };
                     for j in self.hop(a, &[idx], b, rel) {
@@ -2556,8 +2580,12 @@ impl Database {
     }
 
     /// The relationship joining `from` to `to` directly when it allows
-    /// creating `to`'s records through it.
+    /// creating `to`'s records through it; none toward another file's
+    /// table, which is read-only.
     pub fn creates_related(&self, from: u32, to: u32) -> Option<&fmp12::graph::Relationship> {
+        if self.external_error(to).is_some() {
+            return None;
+        }
         self.relationships.iter().find(|r| {
             r.left == from && r.right == to && r.right_cascade_create()
                 || r.right == from && r.left == to && r.left_cascade_create()
@@ -3729,6 +3757,7 @@ pub(crate) mod tests {
             recalc: Default::default(),
             windows: Default::default(),
             external_lists: Default::default(),
+            external: Default::default(),
         }
     }
 

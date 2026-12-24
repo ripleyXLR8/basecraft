@@ -89,6 +89,8 @@ pub struct PrintChoice {
     pub first_page: String,
     /// A step's stored page range (PRN-02 v1.5 §2.1b); `None`: all.
     pub pages: Option<(usize, usize)>,
+    /// A Print step's stored paper; `None`: the file's.
+    pub setup: Option<print::PageSetup>,
 }
 
 impl PrintChoice {
@@ -116,6 +118,7 @@ impl Default for PrintChoice {
             blank_style: 0,
             first_page: "1".into(),
             pages: None,
+            setup: None,
         }
     }
 }
@@ -194,24 +197,33 @@ impl App {
                 dialog,
                 first_page,
                 pages,
+                setup,
             } => {
                 let c = PrintChoice {
                     first_page: first_page.to_string(),
                     pages: *pages,
+                    setup: *setup,
                     ..PrintChoice::default()
                 };
                 self.print_as(ctx, *dialog, &c);
                 Some(Answer::Continue)
             }
-            // PRN-01 v1.9 §2.8: BaseCraft's own Print Setup dialog.
-            UiRequest::PrintSetup { dialog } => {
+            // PRN-01 v1.9 §2.8: BaseCraft's own Print Setup dialog, on the
+            // step's stored setup if any; without dialog that one is set.
+            UiRequest::PrintSetup { dialog, setup } => {
                 if !dialog {
+                    if let (Some(s), Some(d)) = (setup, self.doc.as_mut()) {
+                        d.page_setup = *s;
+                    }
                     return Some(Answer::Continue);
                 }
                 if !self.steps_ui.setup_open {
                     self.steps_ui.setup_open = true;
                     self.steps_ui.setup_done = None;
                     self.open_page_setup();
+                    if setup.is_some() {
+                        self.steps_ui.page_setup = *setup;
+                    }
                 }
                 let ok = self.steps_ui.setup_done.take()?;
                 self.steps_ui.setup_open = false;
@@ -616,7 +628,7 @@ impl App {
             l.id,
             &found,
             &self.last_sort,
-            &crate::preview::pdf_paper(d.page_setup, l),
+            &crate::preview::pdf_paper(c.setup.unwrap_or(d.page_setup), l),
             existing,
             &opts,
         ) {

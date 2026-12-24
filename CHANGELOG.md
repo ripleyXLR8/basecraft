@@ -113,6 +113,8 @@ Measured state (counts asserted by tests, see the linked pages):
 
 - Preview mode with pagination: sub-summaries, grand summaries, footers,
   page breaks, sliding objects, page numbers.
+- The Print Setup and Print script steps restore their stored paper and
+  orientation.
 - PDF output (File › Print, Save Records as PDF, script steps, CLI) with the
   installed TrueType fonts, or egui's bundled fonts as a fallback.
 - Save Records as Excel, Snapshot Links, Send Mail, Database Design Report

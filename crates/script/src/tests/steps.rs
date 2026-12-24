@@ -1586,6 +1586,7 @@ fn print_passes_its_stored_page_numbering() {
             dialog: false,
             first_page,
             pages,
+            setup: None,
         }))
     };
     assert_eq!(run(&mut h, None), print(1, None));
@@ -1608,7 +1609,10 @@ fn print_setup_asks_for_its_dialog() {
         let mut run = e.start(&mut h, 1, None);
         assert_eq!(
             run.resume(&mut e, &mut h, Answer::Start),
-            Status::Suspended(Suspend::Ui(UiRequest::PrintSetup { dialog }))
+            Status::Suspended(Suspend::Ui(UiRequest::PrintSetup {
+                dialog,
+                setup: None
+            }))
         );
     }
 }

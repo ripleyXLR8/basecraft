@@ -1022,7 +1022,10 @@ impl Engine {
             // revert on error says; the detail names this step (§2.10, X42,
             // X46).
             COMMIT_TRANSACTION => (|| {
-                if let Err(c) = self.commit(host) {
+                // Other files are written now, before this one: the block
+                // is reverted when one cannot be.
+                let r = self.commit(host).and_then(|()| host.save_external());
+                if let Err(c) = r {
                     let Some(level) = self.revert_transaction(host) else {
                         return Err(c);
                     };
@@ -1160,13 +1163,15 @@ impl Engine {
             .ok_or(error::RECORD_MISSING)?;
         let table = host.db().table_of(pto).ok_or(err::TABLE_MISSING)?.id;
         if dialog {
-            return Ok(confirm_delete(
-                "Permanently delete this related record?",
-                table,
-                vec![r],
-            ));
+            let d = Dialog {
+                message: "Permanently delete this related record?".into(),
+                buttons: vec!["Delete".into(), "Cancel".into()],
+                ..Default::default()
+            };
+            let pending = Pending::PortalRow { table, record: r };
+            return Ok(Flow::Suspend(Suspend::Dialog(d), pending));
         }
-        delete_records(host, table, &[r]);
+        self.delete_portal_record(host, table, r)?;
         host.window().portal_row = 0;
         Ok(Flow::Next)
     }

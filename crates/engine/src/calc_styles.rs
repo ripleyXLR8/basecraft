@@ -131,6 +131,9 @@ impl Database {
     /// stored: styled text sets them, any other value clears them. Nothing
     /// changes when the value was not stored (privileges refused it).
     pub fn store_styles(&mut self, table: u32, record: usize, key: u32, v: &Value) {
+        if self.foreign(table).is_some() {
+            return self.foreign_styles(table, record, key, v);
+        }
         let s = self.styles_of(v);
         let Some(t) = self.tables.iter_mut().find(|t| t.id == table) else {
             return;

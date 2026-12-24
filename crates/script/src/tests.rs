@@ -222,6 +222,7 @@ fn db(people: &[(&str, &str, &str)]) -> Database {
         windows: Default::default(),
         external_lists: Default::default(),
         external: Default::default(),
+        origin: None,
         layouts: vec![layout(1, "People"), layout(2, "People List")],
         themes: vec![],
         accounts: vec![],
@@ -244,6 +245,9 @@ struct TestHost {
     answers: VecDeque<DialogAnswer>,
     dialogs: Vec<Dialog>,
     errors: Vec<u32>,
+    /// What writing another file gives, and the names it was written with.
+    saves: Result<(), u32>,
+    saved: Vec<Vec<String>>,
 }
 
 impl TestHost {
@@ -256,6 +260,8 @@ impl TestHost {
             answers: VecDeque::new(),
             dialogs: Vec::new(),
             errors: Vec::new(),
+            saves: Ok(()),
+            saved: Vec::new(),
         }
     }
 
@@ -286,6 +292,15 @@ impl Host for TestHost {
     fn error(&mut self, _: &Step, code: u32) -> bool {
         self.errors.push(code);
         true
+    }
+    fn save_external(&mut self) -> Result<(), u32> {
+        let (r, saved) = (self.saves, &mut self.saved);
+        self.db.save_foreign(|_, db| {
+            r?;
+            let name = |r: &engine::Record| r.values.get(&NAME).cloned().unwrap_or_default();
+            saved.push(db.tables[0].records.iter().map(name).collect());
+            Ok(())
+        })
     }
 }
 
@@ -1271,6 +1286,8 @@ fn lookup_host() -> (TestHost, [u32; 5]) {
         answers: VecDeque::new(),
         dialogs: Vec::new(),
         errors: Vec::new(),
+        saves: Ok(()),
+        saved: vec![],
     };
     (h, [i, ito, cid, cname, name])
 }
@@ -1681,6 +1698,8 @@ fn go_to_portal_row_master_detail() {
         answers: VecDeque::new(),
         dialogs: Vec::new(),
         errors: Vec::new(),
+        saves: Ok(()),
+        saved: vec![],
     };
     let mut e = Engine::new(vec![]);
     let last = Step {
@@ -1790,6 +1809,8 @@ fn v14_layout_cases() {
         answers: VecDeque::new(),
         dialogs: Vec::new(),
         errors: Vec::new(),
+        saves: Ok(()),
+        saved: vec![],
     };
     let mut e = Engine::new(vec![]);
     let gtf = |rep: u16| {
@@ -1982,4 +2003,111 @@ fn another_files_records_are_read_only() {
 
     h.db.external = [(5, Err(212))].into();
     assert_eq!(last(&mut h, set_field(NAME, "\"x\"")), 212);
+}
+
+/// A layout on another file's table that can be written.
+fn writable() -> (TestHost, Engine) {
+    let mut h = TestHost::new(PEOPLE);
+    let ext = fmp12::graph::external_id(5, T);
+    let other = db(PEOPLE).into_writable_external(5, &h.db.locale);
+    h.db.tables.clear();
+    h.db.occurrences[0].base_table = ext;
+    h.db.external = [(5, Ok(std::sync::Arc::new(other)))].into();
+    h.win = Window::new(&h.db, 1);
+    (h, Engine::new(vec![]))
+}
+
+fn delete_step() -> Step {
+    let p = StepParams::Records {
+        dialog: false,
+        count: None,
+    };
+    step(id::DELETE_RECORD, p)
+}
+
+/// The names in the view of the other file.
+fn shown(h: &TestHost) -> Vec<String> {
+    let t = h.db.table(fmp12::graph::external_id(5, T)).unwrap();
+    let name = |r: &engine::Record| r.values.get(&NAME).cloned().unwrap_or_default();
+    t.records.iter().map(name).collect()
+}
+
+/// Record steps on another file's table: each commit writes that file
+/// once, a revert writes nothing, a file that cannot be written gives its
+/// error and leaves the record open.
+#[test]
+fn record_steps_write_another_file() {
+    let (mut h, mut e) = writable();
+    let mut last = |h: &mut TestHost, s: Step| e.run_step(h, &s).last_error;
+    assert_eq!(last(&mut h, set_field(NAME, "\"x\"")), 0);
+    assert_eq!(shown(&h), ["x", "Bob", "Cid", "Dee"]);
+    assert!(h.saved.is_empty(), "written before the commit");
+    assert_eq!(last(&mut h, plain(id::COMMIT)), 0);
+    assert_eq!(h.saved, [["x", "Bob", "Cid", "Dee"]]);
+
+    assert_eq!(last(&mut h, set_field(NAME, "\"y\"")), 0);
+    assert_eq!(last(&mut h, plain(id::REVERT_RECORD)), 0);
+    assert_eq!(shown(&h), ["x", "Bob", "Cid", "Dee"]);
+    assert_eq!(last(&mut h, plain(id::NEW_RECORD)), 0);
+    assert_eq!(h.win.found.len(), 5);
+    assert_eq!(last(&mut h, plain(id::REVERT_RECORD)), 0);
+    assert_eq!(h.win.found, [0, 1, 2, 3]);
+    assert_eq!((shown(&h).len(), h.saved.len()), (4, 1));
+
+    h.win.current = 1;
+    h.saves = Err(300);
+    assert_eq!(last(&mut h, delete_step()), 300);
+    assert_eq!((shown(&h).len(), h.win.found.len()), (4, 4));
+    assert_eq!(last(&mut h, set_field(NAME, "\"z\"")), 0);
+    assert_eq!(last(&mut h, plain(id::COMMIT)), 300);
+    assert!(h.db.foreign_pending());
+    assert_eq!(last(&mut h, plain(id::REVERT_RECORD)), 0);
+    h.saves = Ok(());
+    assert_eq!(last(&mut h, delete_step()), 0);
+    assert_eq!(h.saved.last().unwrap(), &["x", "Cid", "Dee"]);
+    assert_eq!(h.win.found, [0, 1, 2]);
+    assert!(h.db.tables.is_empty());
+}
+
+/// A transaction writes the other file at its end only; reverted, or when
+/// that file cannot be written, nothing of it is.
+#[test]
+fn a_transaction_writes_another_file_at_its_end() {
+    use crate::steps::sid;
+    let block = |end: Step| {
+        vec![
+            plain(sid::OPEN_TRANSACTION),
+            set_field(NAME, "\"a\""),
+            plain(id::COMMIT),
+            set_field(NAME, "\"b\""),
+            plain(id::REVERT_RECORD),
+            plain(id::NEW_RECORD),
+            set_field(NAME, "\"new\""),
+            end,
+        ]
+    };
+    let run = |saves: Result<(), u32>, end: u16| {
+        let (mut h, _) = writable();
+        h.saves = saves;
+        let mut steps = block(plain(end));
+        if end == sid::REVERT_TRANSACTION {
+            steps.push(plain(sid::COMMIT_TRANSACTION));
+        }
+        let o = Engine::new(vec![script(1, steps)]).perform(&mut h, 1, None);
+        (h, o.last_error)
+    };
+    let all = ["a", "Bob", "Cid", "Dee", "new"];
+    let (h, err) = run(Ok(()), sid::COMMIT_TRANSACTION);
+    assert_eq!((h.saved.len(), err), (1, 0));
+    assert_eq!(h.saved[0], all);
+    let was = ["Ann", "Bob", "Cid", "Dee"];
+    let (h, _) = run(Ok(()), sid::REVERT_TRANSACTION);
+    assert!(h.saved.is_empty() && !h.db.foreign_pending());
+    assert_eq!(shown(&h), was);
+    let (h, err) = run(Err(300), sid::COMMIT_TRANSACTION);
+    assert_eq!((h.saved.len(), err), (0, 300));
+    assert_eq!(
+        (shown(&h), h.win.found.len()),
+        (was.map(String::from).to_vec(), 4)
+    );
 }

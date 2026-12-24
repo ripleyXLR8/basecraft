@@ -1,4 +1,4 @@
-//! Occurrences of another file's tables (SCH-04 §2.5), read-only.
+//! Occurrences of another file's tables (SCH-04 §2.5).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
@@ -169,7 +169,7 @@ fn records_show_in_calculations_finds_and_sorts() {
     assert_eq!(db.save(&again).unwrap(), saved.bytes());
 }
 
-/// Every write is refused: the other database keeps its records, this
+/// Opened to be read only, every write is refused: the other database keeps its records, this
 /// file gains none of them, and the saved bytes hold none.
 #[test]
 fn nothing_writes_the_other_file() {
@@ -306,4 +306,190 @@ fn formats_of_the_other_file_are_converted() {
     assert_eq!(e.value(t, 0, n).to_text(), "1.5");
     assert_eq!(e.tables[0].records[0].values[&d], "31/12/2026");
     assert_eq!(e.tables[0].records[0].values[&n], "1,5");
+}
+
+/// [`related`], the other file open to changes.
+fn writable(other: &fmp12::File, db: Database) -> Two {
+    let mut x = related(other);
+    let locale = x.db.locale.clone();
+    let view = Arc::new(db.into_writable_external(x.other, &locale));
+    x.db.attach_external(&mut x.f, [(x.other, Ok(view))].into())
+        .unwrap();
+    x
+}
+
+/// Saves the pending changes as the other file's next state.
+fn save(x: &mut Two, o: &fmp12::File) -> fmp12::File {
+    let mut out = None;
+    x.db.save_foreign(|s, db| {
+        assert_eq!(s, x.other);
+        out = Some(o.replaced(db.save(o)?)?);
+        Ok::<_, fmp12::Error>(())
+    })
+    .unwrap();
+    out.expect("nothing was pending")
+}
+
+fn column(db: &Database, field: &str) -> Vec<String> {
+    let t = &db.tables[0];
+    let f = t.field_by_name(field).unwrap().id;
+    let v = |r: &engine::Record| r.values.get(&f).cloned().unwrap_or_default();
+    t.records.iter().map(v).collect()
+}
+
+/// Changes go to the other file alone, once committed; a revert drops
+/// them; this file's bytes never change.
+#[test]
+fn changes_go_to_the_other_file() {
+    let o = orders();
+    let mut x = writable(&o, Database::load(&o).unwrap());
+    let own = x.db.save(&x.f).unwrap();
+    let (ext, amount, cust) = (x.ext, field(&x, x.ext, "Amount"), field(&x, x.ext, "Cust"));
+
+    x.db.set_values(ext, 0, &[(amount, "99".into())]);
+    assert_eq!(eval(&x, "Sum ( Orders::Amount )"), "129");
+    // Typed in place, not yet handed over.
+    *x.db.table_mut(ext, 1).unwrap().raw_mut(1, amount).unwrap() = "6".into();
+    assert!(x.db.foreign_pending());
+    x.db.revert_foreign();
+    assert!(!x.db.foreign_pending());
+    assert_eq!(eval(&x, "Sum ( Orders::Amount )"), "60");
+
+    *x.db.table_mut(ext, 1).unwrap().raw_mut(1, amount).unwrap() = "6".into();
+    let r = x.db.new_related_record(x.here, 1, x.to).unwrap();
+    x.db.set_values(ext, r, &[(amount, "7".into())]);
+    assert_eq!(x.db.delete_record(ext, 0).len(), 1);
+    let o2 = save(&mut x, &o);
+    assert!(!x.db.foreign_pending());
+    let db = Database::load(&fmp12::File::from_bytes(o2.bytes().to_vec()).unwrap()).unwrap();
+    assert_eq!(column(&db, "Amount"), ["6", "10", "20", "7"]);
+    assert_eq!(column(&db, "Cust"), ["2", "1", "1", "2"]);
+    assert_eq!(column(&db, "Secret"), ["s2", "s3", "s4", ""]);
+    // The edited record counts a modification, the others none.
+    let was = Database::load(&o).unwrap();
+    assert_eq!(
+        db.tables[0].records[0].modifications,
+        was.tables[0].records[1].modifications + 1
+    );
+    assert_eq!(
+        db.tables[0].records[1].modifications,
+        was.tables[0].records[2].modifications
+    );
+    assert_eq!(x.db.save(&x.f).unwrap(), own);
+    assert_eq!(eval(&x, "Sum ( Orders::Amount )"), "30");
+
+    // A save that fails keeps the change pending, then revert drops it.
+    x.db.set_values(ext, 0, &[(cust, "8".into())]);
+    assert_eq!(x.db.save_foreign(|_, _| Err(300)), Err(300));
+    assert!(x.db.foreign_pending());
+    x.db.revert_foreign();
+    assert_eq!(x.db.value(ext, 0, cust).to_text(), "2");
+}
+
+/// The other file's account decides, table by table, record by record and
+/// field by field, for what is typed too.
+#[test]
+fn the_other_files_privileges_refuse_changes() {
+    let o = orders();
+    let t = fmp12::schema::tables(&o).unwrap()[0].id;
+    let id = |n: &str| {
+        let db = Database::load(&o).unwrap();
+        db.tables[0].field_by_name(n).unwrap().id
+    };
+    let (secret, amount) = (id("Secret"), id("Amount"));
+    let s = Security::load(&o).unwrap();
+    let admin = s.login("Admin", "").unwrap();
+    let mut new = s.clone();
+    let mut set = new.sets[1].clone();
+    let mut access = security::RecordAccess::ALL;
+    access.create = security::Level::No;
+    access.delete = security::Level::No;
+    let mut ta = security::TableAccess {
+        access,
+        ..Default::default()
+    };
+    ta.fields.insert(secret, security::VIEW_ONLY);
+    set.name = "Clerks".into();
+    set.tables.insert(t, ta);
+    let sid = new.add_set(set);
+    new.add_account(security::Account::new("clerk", "test123", sid));
+    let a = new.accounts.iter_mut().find(|a| a.name == "Admin").unwrap();
+    a.set_password("test123");
+    let o = o
+        .replaced(security::save(&o, &admin, &new).unwrap())
+        .unwrap();
+    let mut x = two(&o, Err(212));
+    let clerk = Database::load_as(&o, "clerk", "test123").unwrap();
+    let locale = x.db.locale.clone();
+    let view = Arc::new(clerk.into_writable_external(x.other, &locale));
+    x.db.attach_external(&mut x.f, [(x.other, Ok(view))].into())
+        .unwrap();
+    let db = &mut x.db;
+    assert!(db.can_edit_field(x.ext, 0, amount));
+    assert!(!db.can_edit_field(x.ext, 0, secret));
+    db.set_values(x.ext, 0, &[(secret, "no".into())]);
+    assert_eq!(db.last_denied(), Some(engine::FIELD_DENIED));
+    assert_eq!(db.new_record(x.ext), None);
+    assert_eq!(db.last_denied(), Some(engine::RECORD_DENIED));
+    assert!(db.delete_record(x.ext, 0).is_empty());
+    assert_eq!(db.last_denied(), Some(engine::RECORD_DENIED));
+    assert!(!db.foreign_pending());
+    *db.table_mut(x.ext, 0).unwrap().raw_mut(0, secret).unwrap() = "typed".into();
+    assert!(db.validate_foreign(true).is_empty());
+    assert_eq!(db.last_denied(), Some(engine::FIELD_DENIED));
+    let mut n = 0;
+    db.save_foreign(|_, _| {
+        n += 1;
+        Ok::<_, u32>(())
+    })
+    .unwrap();
+    assert_eq!(n, 0, "a refused edit was saved");
+    db.revert_foreign();
+    db.set_values(x.ext, 0, &[(amount, "1".into())]);
+    assert_eq!(db.last_denied(), None);
+    assert!(db.foreign_pending());
+}
+
+/// The other file's auto-enter, calculations and validation apply, its
+/// values in its own formats.
+#[test]
+fn the_other_files_field_options_apply() {
+    let n = DataType::Number;
+    let o = file("o", &[("N", n), ("Qty", n)], &[&["1", "2"]]);
+    let mut o = o;
+    let mut db = Database::load(&o).unwrap();
+    let t = db.tables[0].id;
+    db.add_field(&mut o, t, &FieldSpec::calculated("Twice", n, "Qty * 2"))
+        .unwrap();
+    let mut serial = FieldSpec::new("Serial", n);
+    serial.auto_enter.serial = Some("10".into());
+    serial.validation.not_empty = true;
+    let serial = db.add_field(&mut o, t, &serial).unwrap();
+    db.locale.decimal = ',';
+    let twice = db.tables[0].field_by_name("Twice").unwrap().id;
+    let qty = db.tables[0].field_by_name("Qty").unwrap().id;
+
+    let mut x = two(&o, Err(212));
+    x.db.locale.decimal = '.';
+    let locale = x.db.locale.clone();
+    let view = Arc::new(db.into_writable_external(x.other, &locale));
+    x.db.attach_external(&mut x.f, [(x.other, Ok(view))].into())
+        .unwrap();
+    let ext = external_id(x.other, t);
+    let r = x.db.new_record(ext).unwrap();
+    assert_eq!(x.db.value(ext, r, serial).to_text(), "10");
+    x.db.set_values(ext, r, &[(qty, "1.5".into())]);
+    assert_eq!(x.db.value(ext, r, twice).to_text(), "3");
+    assert_eq!(x.db.table(ext).unwrap().records[r].values[&qty], "1.5");
+    x.db.set_values(ext, r, &[(serial, String::new())]);
+    let errs = x.db.validate_foreign(true);
+    assert_eq!(errs.len(), 1);
+    assert_eq!((errs[0].0, errs[0].1, errs[0].2.field), (ext, r, serial));
+    let mut own = String::new();
+    x.db.save_foreign(|_, db| {
+        own = db.tables[0].records[r].values[&qty].clone();
+        Ok::<_, u32>(())
+    })
+    .unwrap();
+    assert_eq!(own, "1,5");
 }

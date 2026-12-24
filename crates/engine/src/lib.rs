@@ -327,6 +327,9 @@ pub struct Database {
     /// The other files whose tables this file's occurrences show, set by
     /// the application ([`Database::attach_external`]).
     pub external: ExternalFiles,
+    /// In the view of another file whose records can be changed: that file
+    /// as it is written ([`Database::into_writable_external`]).
+    pub origin: Option<Box<Origin>>,
 }
 
 /// SCH-05 v1.4 (X13): this file's name and every open file's windows as
@@ -524,7 +527,7 @@ impl CustomFunctions {
     }
 }
 
-pub use external::ExternalFiles;
+pub use external::{ExternalFiles, Origin};
 
 pub use access::{
     ADMIN_ACCOUNT, Action, DENIED_MESSAGE, FIELD_DENIED, NO_ACCOUNT, PRIVILEGES, RECORD_DENIED,
@@ -738,6 +741,7 @@ impl Database {
             windows: Windows::default(),
             external_lists: Default::default(),
             external: Default::default(),
+            origin: None,
             tables,
             relationships: fmp12::graph::relationships(file)?,
             layouts: fmp12::layouts::layouts(file)?,
@@ -1911,6 +1915,9 @@ impl Database {
             self.access.denied = Some(RECORD_DENIED);
             return None;
         }
+        if self.foreign(table).is_some() {
+            return self.new_foreign(table, None, auto);
+        }
         let ti = self.tables.iter().position(|t| t.id == table)?;
         let r = self.tables[ti].new_record();
         if auto {
@@ -1935,6 +1942,9 @@ impl Database {
     /// replaces it (REC-06 §2.1, N07–N08). Returns its index.
     pub fn duplicate_record(&mut self, table: u32, record: usize) -> Option<usize> {
         let from = self.table(table)?.records.get(record)?;
+        if self.origin_of(table).is_some() {
+            return self.new_foreign(table, Some(record), true);
+        }
         // REC-01 v1.1: the copy keeps the modification count (`FC`).
         let (src, mods) = (from.values.clone(), from.modifications);
         let r = self.new_record(table)?;
@@ -1977,6 +1987,9 @@ impl Database {
         if let Some(code) = self.edit_denied(table, record, values) {
             self.access.denied = Some(code);
             return;
+        }
+        if self.foreign(table).is_some() {
+            return self.set_foreign(table, record, values, auto);
         }
         let Some(ti) = self.tables.iter().position(|t| t.id == table) else {
             return;
@@ -2223,6 +2236,27 @@ impl Database {
             self.access.denied = Some(RECORD_DENIED);
             return Vec::new();
         }
+        if self.foreign(table).is_some() {
+            // Refused where a relationship of this file would delete its
+            // records too: the two files could not be saved as one.
+            let cascades = self.relationships.iter().any(|rel| {
+                [
+                    (rel.left, rel.right, rel.right_cascade_delete()),
+                    (rel.right, rel.left, rel.left_cascade_delete()),
+                ]
+                .into_iter()
+                .any(|(a, b, delete)| {
+                    delete
+                        && self.table_of(a).is_some_and(|x| x.id == table)
+                        && !self.hop(a, &[record], b, rel).is_empty()
+                })
+            });
+            if cascades {
+                self.access.denied = Some(RECORD_DENIED);
+                return Vec::new();
+            }
+            return self.delete_foreign(table, record);
+        }
         let mut gone: Vec<(u32, u32)> = vec![(table, id)];
         let mut i = 0;
         while let Some(&(t, rid)) = gone.get(i) {
@@ -2241,7 +2275,7 @@ impl Database {
                     if !delete || self.table_of(a).map(|x| x.id) != Some(t) {
                         continue;
                     }
-                    // Another file's records are read-only: they stay.
+                    // Another file's records stay (docs/GAPS.md).
                     let Some(tb) = self.table_of(b).filter(|t| self.foreign(t.id).is_none()) else {
                         continue;
                     };
@@ -2522,6 +2556,9 @@ impl Database {
     /// The custom message of a field's validation ("Display custom message
     /// if validation fails"), evaluated for `record`; `None` without one.
     pub fn validation_message(&self, table: u32, record: usize, field: u32) -> Option<String> {
+        if let Some(o) = self.origin_of(table) {
+            return o.message(table, record, field);
+        }
         let f = self.table(table)?.field(field)?;
         if !f.def.validation().custom_message || f.def.message.is_empty() {
             return None;
@@ -2581,9 +2618,9 @@ impl Database {
 
     /// The relationship joining `from` to `to` directly when it allows
     /// creating `to`'s records through it; none toward another file's
-    /// table, which is read-only.
+    /// table that is only read.
     pub fn creates_related(&self, from: u32, to: u32) -> Option<&fmp12::graph::Relationship> {
-        if self.external_error(to).is_some() {
+        if self.write_error(to).is_some() {
             return None;
         }
         self.relationships.iter().find(|r| {
@@ -2641,8 +2678,17 @@ impl Database {
         if keys.is_empty() || keys.iter().any(|k| k.1.is_empty()) {
             return None;
         }
+        let foreign = self.foreign(tb).is_some();
+        if foreign {
+            self.access.denied = None;
+        }
         let r = self.new_record(tb)?;
         self.set_values(tb, r, &keys);
+        // No record in the other file without its match values.
+        if foreign && self.access.denied.is_some() {
+            self.drop_new_foreign(tb, r);
+            return None;
+        }
         Some(r)
     }
 
@@ -3758,6 +3804,7 @@ pub(crate) mod tests {
             windows: Default::default(),
             external_lists: Default::default(),
             external: Default::default(),
+            origin: None,
         }
     }
 

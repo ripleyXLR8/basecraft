@@ -789,6 +789,11 @@ impl Editor {
         Ok(ed)
     }
 
+    /// [`File::external_tables`] of the file opened.
+    pub fn external_tables(&self) -> &[schema::Table] {
+        &self.external
+    }
+
     /// The edited file.
     pub fn finish(mut self) -> Result<Vec<u8>, Error> {
         // Entries of one path are all on one side: the stable sort gives

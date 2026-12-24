@@ -1145,9 +1145,10 @@ impl App {
             (None, false) => None,
         };
         let xml = saved_bytes(d, scripts.as_deref())
+            .and_then(|b| d.file.replaced(b))
             .map_err(|e| e.to_string())
-            .and_then(|b| {
-                script::xmlcopy::save_as_xml(&b, &format!("{}.fmp12", d.name), false, false)
+            .and_then(|f| {
+                script::xmlcopy::save_as_xml(&f, &format!("{}.fmp12", d.name), false, false)
             });
         let xml = match xml {
             Ok(x) => x.into_bytes(),

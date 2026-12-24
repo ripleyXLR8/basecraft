@@ -603,7 +603,7 @@ impl Database {
 
     /// [`Database::load_with`] without the records and containers of the
     /// tables `kept` ([`Database::reload_schema`] keeps the ones in memory).
-    fn load_except(
+    pub(crate) fn load_except(
         file: &fmp12::File,
         session: Option<fmp12::security::Session>,
         kept: &BTreeSet<u32>,
@@ -833,17 +833,6 @@ impl Database {
         file: &mut fmp12::File,
         bytes: Vec<u8>,
     ) -> Result<(), EditError> {
-        self.reload(file, bytes, true)
-    }
-
-    /// [`Database::reload_schema`]; without `recalc`, the stored results
-    /// of calculations whose formula reads otherwise are kept.
-    fn reload(
-        &mut self,
-        file: &mut fmp12::File,
-        bytes: Vec<u8>,
-        recalc: bool,
-    ) -> Result<(), EditError> {
         let new = file.replaced(bytes)?;
         let kept = self.tables.iter().map(|t| t.id).collect();
         let mut fresh = Database::load_except(&new, self.access.session.clone(), &kept)?;
@@ -912,7 +901,7 @@ impl Database {
         fresh.external = std::mem::take(&mut self.external);
         *self = fresh;
         *file = new;
-        for (t, fields) in defined.into_iter().filter(|_| recalc) {
+        for (t, fields) in defined {
             self.redefine(t, &fields);
         }
         Ok(())

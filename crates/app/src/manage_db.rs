@@ -1499,7 +1499,7 @@ impl Dialog {
     /// Copier: the selection of the working copy (edits not yet applied
     /// included) in FileMaker's clipboard format (IO-08).
     fn copy(&mut self, ctx: &egui::Context, sel: fmstore::clipboard::Selection<'_>) {
-        if let Err(e) = crate::fmclip::copy(Some(ctx), self.file.bytes(), sel) {
+        if let Err(e) = crate::fmclip::copy(Some(ctx), &self.file, sel) {
             self.alert = Some(e);
         }
     }
@@ -1513,10 +1513,14 @@ impl Dialog {
         };
         let db = self.db.clone();
         let paste = move |ed: Editor| -> Result<(Editor, fmstore::clipboard::Pasted), EditError> {
+            // The edits after this one may name other files' fields.
+            let external = ed.external_tables().to_vec();
             let mut bytes = ed.finish()?;
             let out =
                 crate::fmclip::paste(&mut bytes, &xml, target, &db).map_err(EditError::Invalid)?;
-            Ok((Editor::open(&fmp12::File::from_bytes(bytes)?)?, out))
+            let mut file = fmp12::File::from_bytes(bytes)?;
+            file.set_external_tables(external);
+            Ok((Editor::open(&file)?, out))
         };
         let r = (|| {
             let (ed, out) = paste(Editor::open(&self.file)?)?;

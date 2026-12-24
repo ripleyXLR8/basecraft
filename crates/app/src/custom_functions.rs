@@ -192,7 +192,7 @@ impl App {
         let selected = dlg.selected.and_then(|i| dlg.rows.get(i)?.id);
         if copied && let Some(id) = selected {
             let sel = fmstore::clipboard::Selection::CustomFunctions(&[id]);
-            if let Err(e) = crate::fmclip::copy(Some(ctx), d.file.bytes(), sel) {
+            if let Err(e) = crate::fmclip::copy(Some(ctx), &d.file, sel) {
                 dlg.error = Some(e);
             }
         }

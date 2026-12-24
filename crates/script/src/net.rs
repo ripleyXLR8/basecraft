@@ -117,14 +117,17 @@ mod native {
                 _ => {
                     let w = host.window().host.file_name.clone();
                     let bytes = host.file_bytes().ok_or(error::UNAVAILABLE)?;
+                    let invalid = u32::from(fmstore::runtime::COMMAND_INVALID);
+                    let mut file = fmp12::File::from_bytes(bytes).map_err(|_| invalid)?;
+                    file.set_external_tables(host.db().external_schema());
                     let w = if w.is_empty() { "Untitled" } else { &w };
                     let xml = crate::xmlcopy::save_as_xml(
-                        &bytes,
+                        &file,
                         &format!("{w}.fmp12"),
                         s.options & DETAILS != 0,
                         s.options & BINARY != 0,
                     )
-                    .map_err(|_| u32::from(fmstore::runtime::COMMAND_INVALID))?;
+                    .map_err(|_| invalid)?;
                     self.save(host, s, &format!("{w}.xml"), xml.as_bytes())
                 }
             }

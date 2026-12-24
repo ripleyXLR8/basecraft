@@ -226,11 +226,12 @@ impl Doc {
     /// file is unchanged.
     fn save_xml(&mut self, out: &str) -> Res<Json> {
         let bytes = self.db.save(&self.file).map_err(|e| e.to_string())?;
+        let file = self.file.replaced(bytes).map_err(|e| e.to_string())?;
         let name = std::path::Path::new(&self.path)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let xml = script::xmlcopy::save_as_xml(&bytes, name, false, false)?;
+        let xml = script::xmlcopy::save_as_xml(&file, name, false, false)?;
         std::fs::write(out, xml).map_err(|e| format!("{out}: {e}"))?;
         Ok(json!({ "saved": out }))
     }

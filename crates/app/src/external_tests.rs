@@ -419,3 +419,143 @@ fn the_other_file_may_be_missing_encrypted_or_a_cycle() {
     assert_eq!(db.table_of(to).unwrap().records.len(), 3);
     j.finish();
 }
+
+/// Layout edits the file does not have yet (it cannot be written) stay
+/// when the data source is edited, which attaches the other file again.
+#[test]
+fn editing_a_source_keeps_unsaved_layout_edits() {
+    let (mut j, main, _) = start("ext_unsaved", Some(orders(None)));
+    let read_only = |on: bool| {
+        let mut p = std::fs::metadata(&main).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(&main, p).unwrap();
+    };
+    read_only(true);
+    open(&mut j, &main);
+    assert_eq!(total(&j), "404");
+    assert!(j.menu(&["Records", "New Record"]));
+    j.run(3);
+    let objects = |db: &Database| db.layouts.iter().map(|l| l.objects.len()).sum::<usize>();
+    let before = objects(j.db());
+    assert!(j.menu(&["View", "Layout Mode"]));
+    assert!(j.click(tr("Field/Control tool")), "the Field tool");
+    j.draw_at(300.0, 200.0);
+    assert!(j.click("Id"), "Id in Specify Field");
+    assert!(j.click("OK"), "Specify Field's OK");
+    assert!(j.menu(&["View", "Browse Mode"]));
+    j.click("Save");
+    j.run(3);
+    assert!(j.app().write_failed, "the file was written");
+    let edited = objects(j.db());
+    assert!(edited > before, "no field added");
+
+    assert!(j.menu(&["File", "Manage", "External Data Sources…"]));
+    assert!(j.click("orders"), "the source");
+    assert!(j.click("Edit..."), "Edit...");
+    assert!(j.type_into("File Path", "file:gone; file:orders"));
+    assert!(j.click("OK"), "the source editor's OK");
+    assert!(j.click("OK"), "External Data Sources' OK");
+    j.run(4);
+    assert_eq!(total(&j), "404");
+    let d = j.app().doc.as_ref().unwrap();
+    assert_eq!(objects(&d.db), edited, "the layout edit is lost");
+    let f = fmp12::File::from_bytes(saved_bytes(d, None).unwrap()).unwrap();
+    assert_eq!(objects(&Database::load(&f).unwrap()), edited);
+    read_only(false);
+    j.finish();
+}
+
+/// Manage Database: a calculation on the other file's fields copied and
+/// pasted keeps its formula, and a relationship to the other file made
+/// after that paste is saved by OK.
+#[test]
+fn copy_paste_and_relate_to_another_files_table() {
+    let _one = crate::fmclip::tests::ONE.lock();
+    let (mut j, main, _) = start("ext_paste", Some(orders(None)));
+    open(&mut j, &main);
+    assert!(j.menu(&["File", "Manage", "Database…"]));
+    assert!(j.click("Fields"), "the Fields tab");
+    assert!(j.click("Total"), "the field Total");
+    assert!(j.click("Copy"), "Copy");
+    assert!(j.click("Paste"), "Paste");
+    assert!(j.click("Relationships"), "the Relationships tab");
+    assert!(j.press_label("occurrence Orders"), "the occurrence Orders");
+    assert!(j.click("Duplicate"), "Duplicate");
+    j.run(20);
+    assert!(j.click("Add Relationship"), "Add Relationship");
+    let tos: Vec<String> =
+        j.h.query_all_by_role(Role::ComboBox)
+            .filter_map(|n| n.accesskit_node().value())
+            .collect();
+    let (l, r) = (tos[tos.len() - 2].clone(), tos[tos.len() - 1].clone());
+    assert!(j.pick(&r, "Orders 2"), "the right table");
+    assert!(j.pick(&l, "main"), "the left table");
+    assert!(j.press_label("Id"), "Id in Edit Relationship");
+    assert!(j.press_label("Cust"), "the other file's Cust");
+    assert!(j.click("Add"), "Add");
+    assert!(j.click("OK"), "Edit Relationship's OK");
+    assert!(j.click("OK"), "Manage Database's OK");
+    j.run(3);
+    assert!(j.app().manage_db.is_none(), "OK refused");
+
+    let db = Database::load(&fmp12::File::open(&main).unwrap()).unwrap();
+    assert_eq!(db.relationships.len(), 2);
+    let t = &j.db().tables[0];
+    let calcs: Vec<_> = t.fields.iter().filter(|f| f.calc.is_some()).collect();
+    assert_eq!(calcs.len(), 2);
+    assert_eq!(calcs[0].calc, calcs[1].calc, "the pasted formula");
+    assert_eq!(j.db().value(t.id, 0, calcs[1].id).to_text(), "404");
+    j.finish();
+}
+
+/// Save a Copy as XML and the design report name the other file's fields.
+#[test]
+fn xml_copy_and_design_report_name_another_files_fields() {
+    let (mut j, main, _) = start("ext_xml", Some(orders(None)));
+    open(&mut j, &main);
+    let app = j.h.state_mut();
+    let d = app.doc.as_ref().unwrap();
+    let xml = script::xmlcopy::save_as_xml(&d.file, "main.fmp12", false, false).unwrap();
+    assert!(xml.contains("Sum ( Orders::Amount )"), "{xml}");
+    let mut step = fmp12::scripts::Step::new(fmp12::scripts::id::SET_VARIABLE);
+    let names = script::text::Names {
+        db: &d.db,
+        scripts: &[],
+    };
+    step.params = fmp12::scripts::StepParams::SetVariable {
+        name: "$x".into(),
+        value: Some(names.compile("Max ( Orders::Amount )").unwrap()),
+        repetition: None,
+    };
+    app.engine
+        .as_mut()
+        .unwrap()
+        .scripts
+        .push(fmp12::scripts::Script {
+            id: 1,
+            name: "S".into(),
+            steps: vec![step],
+            ..Default::default()
+        });
+    let dlg = crate::ddr::Dialog {
+        files: vec![("main.fmp12".into(), true)],
+        include: [true; 7],
+        xml: true,
+        auto_open: false,
+    };
+    let files = app.ddr_report("R", &dlg, "24/12/2026", "10:00:00");
+    let text = |b: &[u8]| match b.starts_with(&[0xFF, 0xFE]) {
+        true => {
+            let u: Vec<u16> = b[2..]
+                .chunks(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&u)
+        }
+        false => String::from_utf8_lossy(b).into_owned(),
+    };
+    let all: String = files.iter().map(|(_, b)| text(b)).collect();
+    assert!(all.contains("Orders::Amount"));
+    assert!(!all.contains("Field Missing"), "a field shown as missing");
+    j.finish();
+}

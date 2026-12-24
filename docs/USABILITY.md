@@ -77,7 +77,7 @@ Bugs the journey found, fixed with it:
 | Accounts and privilege sets | ✅ | File › Manage › Security… | |
 | Change the account password | ✅ | File › Change Password… | |
 | Custom functions | ✅ | File › Manage › Custom Functions… | |
-| External data sources | 🟡 | File › Manage › External Data Sources… | FileMaker sources are added, edited and deleted; Specify Table offers their files' tables, whose fields and records show, read-only, in relationships, layouts, portals, calculations, finds and sorts (the other file's own login and privileges apply; not in the web version); ODBC: the panel and DSN chooser only, an ODBC source is not saved |
+| External data sources | 🟡 | File › Manage › External Data Sources… | FileMaker sources are added, edited and deleted; Specify Table offers their files' tables, whose fields and records show, read-only, in relationships, layouts, portals, calculations (copied and pasted ones, the XML copy and the design report included), finds and sorts (the other file's own login and privileges apply; not in the web version); ODBC: the panel and DSN chooser only, an ODBC source is not saved |
 | Container storage settings | 🟡 | File › Manage › Containers… | base folder and thumbnails work; Transfer Data… stays greyed (REC-08 v1.7) |
 | File options (open layout, triggers, spelling, text) | ✅ | File › File Options… | |
 | Encryption at rest | ✅ | File › Save a Copy As… (encrypted), password at open | |

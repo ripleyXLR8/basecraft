@@ -1314,7 +1314,10 @@ fn report_xml(stem: &str, m: &Model<'_>, o: &Options, version: &str) -> String {
             ("path", m.folder.clone()),
         ],
     );
-    let file = fmp12::File::from_bytes(m.bytes.clone()).ok();
+    let file = fmp12::File::from_bytes(m.bytes.clone()).ok().map(|mut f| {
+        f.set_external_tables(m.db.external_schema());
+        f
+    });
     let names = file
         .as_ref()
         .and_then(|f| fmp12::calc::FileNames::load(f).ok());

@@ -102,8 +102,9 @@ impl Database {
     }
 
     /// Gives this file the other files its occurrences show; `file` is the
-    /// one it was loaded from. Formulas naming their fields read again; no
-    /// record and no byte of either file changes.
+    /// one it was loaded from. Formulas naming their fields read again;
+    /// all else stays as it is in memory (records, layouts not saved yet),
+    /// and no byte of either file changes.
     pub fn attach_external(
         &mut self,
         file: &mut fmp12::File,
@@ -111,18 +112,27 @@ impl Database {
     ) -> Result<(), fmp12::schema_edit::EditError> {
         self.external = external;
         file.set_external_tables(self.external_schema());
-        let (access, saved, windows) = (
-            self.access.clone(),
-            self.saved.clone(),
-            self.windows.clone(),
-        );
-        self.reload(file, file.bytes().to_vec(), false)?;
-        (self.access, self.saved, self.windows) = (access, saved, windows);
+        let kept = self.tables.iter().map(|t| t.id).collect();
+        let fresh = Database::load_except(file, self.access.session.clone(), &kept)?;
+        for t in fresh.tables {
+            let Some(own) = self.tables.iter_mut().find(|o| o.id == t.id) else {
+                continue;
+            };
+            for f in t.fields {
+                if let Some(o) = own.fields.iter_mut().find(|o| o.id == f.id) {
+                    o.calc = f.calc;
+                    o.auto_calc = f.auto_calc;
+                    o.validation_calc = f.validation_calc;
+                }
+            }
+        }
+        self.custom_functions = fresh.custom_functions;
+        self.recalc = Default::default();
         Ok(())
     }
 
     /// The other files' tables, for names.
-    pub(crate) fn external_schema(&self) -> Vec<fmp12::schema::Table> {
+    pub fn external_schema(&self) -> Vec<fmp12::schema::Table> {
         self.external
             .values()
             .flatten()

@@ -1401,6 +1401,8 @@ fn focused_field_names_its_own_portal() {
         let db = &app.doc.as_ref().unwrap().db;
         db.table_of(mto).unwrap().field_by_name("Label").unwrap().id
     };
+    // The first of the list is drawn last.
+    let b = portal(&mut app, mto);
     let a = portal(&mut app, mto);
     let f = LayoutObject {
         kind: kind::FIELD,
@@ -1410,7 +1412,6 @@ fn focused_field_names_its_own_portal() {
         ..Default::default()
     };
     add(&mut app, f);
-    let b = portal(&mut app, mto);
     let li = app.layout;
     for o in &mut app.doc.as_mut().unwrap().layouts[li].objects {
         if o.id == a {

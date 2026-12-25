@@ -25,6 +25,30 @@ thread_local! {
     /// SCH-05 v1.2: every open file's `(file, windows)`, in opening order,
     /// listed by the main window each frame ([`list_files`]).
     static FILES: std::cell::RefCell<Vec<(String, Stacked)>> = Default::default();
+    /// Every open file's path, listed with [`FILES`].
+    #[cfg(not(target_arch = "wasm32"))]
+    static PATHS: std::cell::RefCell<Vec<PathBuf>> = Default::default();
+}
+
+/// Whether a window has the file at `p` open: `own` (the asking window's
+/// file), its other files, or any the main window listed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_open(own: Option<&std::path::Path>, others: &[App], p: &std::path::Path) -> bool {
+    let same = |q: &std::path::Path| fmstore::session::same_file(q, p);
+    own.is_some_and(same)
+        || others.iter().any(|a| a.is_file(p))
+        || PATHS.with_borrow(|l| l.iter().any(|q| same(q)))
+}
+
+/// 🔸 Our wording: the specs do not give FileMaker's.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_already(p: &std::path::Path) -> String {
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    if crate::i18n::french() {
+        format!("« {name} » est ouvert et ne peut pas être remplacé. Choisissez un autre nom.")
+    } else {
+        format!("“{name}” is open and cannot be replaced. Choose another name.")
+    }
 }
 
 /// Lists the main window's file and the other open files for
@@ -36,6 +60,13 @@ pub fn list_files(main: &mut App) {
         .filter_map(App::file_windows)
         .collect();
     FILES.with_borrow_mut(|f| *f = all);
+    #[cfg(not(target_arch = "wasm32"))]
+    PATHS.with_borrow_mut(|l| {
+        *l = std::iter::once(&*main)
+            .chain(&main.others)
+            .filter_map(|a| a.doc.as_ref()?.path.clone())
+            .collect();
+    });
     let lists: Vec<_> = std::iter::once(&*main)
         .chain(&main.others)
         .map(App::all_windows)

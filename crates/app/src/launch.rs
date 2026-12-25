@@ -409,9 +409,9 @@ impl App {
             .set_file_name(format!("{name}.fmp12"))
             .save_file()
         {
-            match std::fs::write(&p, &bytes) {
+            match self.write_new(&p, &bytes) {
                 Ok(()) => self.open_path(&p),
-                Err(e) => self.error = Some(e.to_string()),
+                Err(e) => self.error = Some(e),
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -458,6 +458,17 @@ impl App {
         }
     }
 
+    /// Writes a new database at `p`, over the file there (the save dialog
+    /// asked) unless a window has it open.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_new(&self, p: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+        let own = self.doc.as_ref().and_then(|d| d.path.as_deref());
+        if crate::windows::is_open(own, &self.others, p) {
+            return Err(crate::windows::open_already(p));
+        }
+        fmstore::session::write_atomic(p, bytes).map_err(|e| e.to_string())
+    }
+
     /// Writes a blank file at `p` (its table named after the file), opens
     /// it and its Manage Database dialog.
     #[cfg(not(target_arch = "wasm32"))]
@@ -466,7 +477,7 @@ impl App {
             .file_stem()
             .map_or(String::new(), |s| s.to_string_lossy().into_owned());
         let bytes = blank_file(&blank_table_name(&stem))?;
-        std::fs::write(p, &bytes).map_err(|e| e.to_string())?;
+        self.write_new(p, &bytes)?;
         self.open_path(p);
         if self.is_file(p) {
             self.open_manage_database();

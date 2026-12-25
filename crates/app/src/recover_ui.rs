@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use fmstore::recover::{self, IndexTiming, Locks, Mode, Options};
 use fmstore::runtime::RealFs;
+use fmstore::session::{same_file, write_atomic};
 
 use crate::{App, i18n};
 
@@ -53,6 +54,9 @@ pub fn t(key: &'static str) -> &'static str {
         "OK" => "OK",
         "The recovered file must not replace the damaged one." => {
             "Le fichier récupéré ne doit pas remplacer le fichier endommagé."
+        }
+        "A file with this name already exists. Choose another name." => {
+            "Un fichier porte déjà ce nom. Choisissez un autre nom."
         }
         _ => key,
     }
@@ -178,11 +182,16 @@ impl App {
     fn run_recover(&mut self, src: &Path, name: &str, opts: &Options) {
         let out = src.with_file_name(name);
         let title = t("Recover…").to_string();
-        if out == src {
-            self.messages.push((
-                title,
-                t("The recovered file must not replace the damaged one.").into(),
-            ));
+        // Another case or spelling of the source's name is the source too.
+        let refused = if same_file(&out, src) {
+            Some("The recovered file must not replace the damaged one.")
+        } else if out.exists() {
+            Some("A file with this name already exists. Choose another name.")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            self.messages.push((title, t(why).into()));
             return;
         }
         let bytes = match std::fs::read(src) {
@@ -194,7 +203,7 @@ impl App {
             }
         };
         let (lines, alert) = match self.recovery.locks.recover(&file_name(src), &bytes, opts) {
-            Ok((file, report)) => match std::fs::write(&out, &file) {
+            Ok((file, report)) => match write_atomic(&out, &file) {
                 Ok(()) => (report.lines.clone(), report.alert()),
                 Err(e) => (report.lines, format!("{}: {e}", out.display())),
             },
@@ -280,4 +289,34 @@ pub(crate) fn now() -> recover::LogTime {
         .map_or(0, |d| d.as_millis() as i64);
     let off = calc::functions::utc_offset_secs() / 60;
     recover::LogTime::from_unix_millis(ms, off as i16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The recovered file replaces neither the source, however its name is
+    /// spelled, nor a file already there.
+    #[test]
+    fn recover_replaces_no_file() {
+        let dir = std::env::temp_dir().join(format!("basecraft-recover-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("Shop.fmp12");
+        let bytes = fmp12::schema_edit::new_file("Shop").unwrap();
+        std::fs::write(&src, &bytes).unwrap();
+        std::fs::write(dir.join("Kept.fmp12"), b"kept").unwrap();
+        let mut app = App::default();
+        let mut names = vec!["Shop.fmp12", "./Shop.fmp12", "Kept.fmp12"];
+        if cfg!(windows) {
+            names.push("shop.FMP12");
+        }
+        for name in names {
+            app.run_recover(&src, name, &Options::default());
+            assert!(std::fs::read(&src).unwrap() == bytes, "{name}");
+            assert_eq!(std::fs::read(dir.join("Kept.fmp12")).unwrap(), b"kept");
+        }
+        app.run_recover(&src, "New.fmp12", &Options::default());
+        assert!(recover::check(&std::fs::read(dir.join("New.fmp12")).unwrap()).ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

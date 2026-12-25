@@ -451,3 +451,173 @@ fn crash_mid_commit() {
     }
     println!("\ntorn cases: {total}, silently wrong: {silent}");
 }
+
+/// A file whose operations fail from the `ok`-th on, `fails` times; with
+/// `growth`, only those that make it longer (a full disk).
+struct Failing {
+    io: MemIo,
+    ok: usize,
+    fails: usize,
+    growth: bool,
+}
+
+impl Failing {
+    fn op(&mut self, grows: bool) -> io::Result<()> {
+        if self.growth && !grows {
+            return Ok(());
+        }
+        if self.ok > 0 {
+            self.ok -= 1;
+        } else if self.fails > 0 {
+            self.fails -= 1;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        Ok(())
+    }
+}
+
+impl PageIo for Failing {
+    fn read_all(&mut self) -> io::Result<Vec<u8>> {
+        self.io.read_all()
+    }
+    fn write_page(&mut self, number: u32, page: &[u8]) -> io::Result<()> {
+        let end = (number as usize + 1) * PAGE;
+        self.op(end > self.io.bytes.len())?;
+        self.io.write_page(number, page)
+    }
+    fn set_page_count(&mut self, pages: usize) -> io::Result<()> {
+        self.op(pages * PAGE > self.io.bytes.len())?;
+        self.io.set_page_count(pages)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        self.op(false)?;
+        self.io.sync()
+    }
+}
+
+/// A commit that fails at any of its writes puts the file back byte for
+/// byte, and the session goes on; when it cannot, the file is left as after
+/// a crash and never marked cleanly closed.
+#[test]
+fn failed_commit_keeps_the_old_file() {
+    let (b, table, field) = base();
+    let (lay, w) = (Layout::default(), WriteWith::default());
+    let ids = ok(record_ids(&b, table));
+    let grow: Edit<'_> = Box::new(|f| {
+        create_record_with(f, table, &rec(field, &"N".repeat(9000)), w, lay).map(|_| ())
+    });
+    let shrink: Edit<'_> = Box::new(|f| {
+        ids[10..80]
+            .iter()
+            .try_for_each(|&id| delete_record(f, table, id, lay))
+    });
+    let old_items = scan_items(&b).ok();
+    for (name, edit) in [("grow", &grow), ("shrink", &shrink)] {
+        let mut full = ok(Session::open(MemIo::new(b.clone())));
+        ok(full.commit(|f| edit(f)));
+        let edited = full.image().to_vec();
+        assert_ne!(edited.len(), b.len(), "{name}");
+        let ops = full.io().log.len();
+        for growth in [false, true] {
+            for (k, fails) in (0..ops).flat_map(|k| [(k, 1), (k, usize::MAX)]) {
+                let mut s = ok(Session::open(Failing {
+                    io: MemIo::new(b.clone()),
+                    ok: k,
+                    fails,
+                    growth,
+                }));
+                let commit = |s: &mut Session<Failing>| {
+                    s.commit(|f| {
+                        f.clone_from(&edited);
+                        Ok::<_, ()>(())
+                    })
+                };
+                let r = commit(&mut s);
+                if growth && r.is_ok() {
+                    continue; // fewer pages added than k
+                }
+                assert!(r.is_err(), "{name} {k}");
+                if fails == 1 || growth {
+                    assert!(s.io().io.bytes == b, "{name} {k} {growth}: not put back");
+                    assert!(s.image() == b && s.counter() == counter(&b));
+                }
+                if fails == 1 {
+                    ok(commit(&mut s));
+                    let end = ok(s.close()).io.bytes;
+                    assert_eq!(flag(&end), 0xAC);
+                    assert!(recover::check(&end).ok());
+                } else if !growth {
+                    let now = s.io().io.bytes.clone();
+                    assert!(commit(&mut s).is_err());
+                    if let Ok(io) = s.close() {
+                        assert!(io.io.bytes == now, "{name} {k}: closed as clean");
+                    }
+                    // Nothing written yet, or flagged as not closed.
+                    assert!(now == b || flag(&now) == 0, "{name} {k}");
+                }
+            }
+        }
+        // The process ends while the new pages are written: the old content.
+        let added = page_count(&edited).saturating_sub(page_count(&b));
+        for k in 0..=added {
+            let mut s = ok(Session::open(Torn {
+                io: MemIo::new(b.clone()),
+                left: k + 1,
+                part: 0,
+            }));
+            let r = s.commit(|f| {
+                f.clone_from(&edited);
+                Ok::<_, ()>(())
+            });
+            assert!(r.is_err());
+            if name == "grow" {
+                assert!(outcome(&s.abandon().io.bytes, &old_items, &None).is_old);
+            }
+        }
+    }
+}
+
+/// While a session holds the file no other one opens it, and a whole-file
+/// write leaves no partial file and refuses a read-only target.
+#[test]
+fn files_on_disk() {
+    use fmstore::session::{content_mark, same_file, write_atomic};
+    let dir = std::env::temp_dir().join(format!("fmstore-sto05-disk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    ok(std::fs::create_dir_all(&dir));
+    let path = dir.join("One.fmp12");
+    let (b, ..) = base();
+    ok(write_atomic(&path, &b));
+    let s = ok(Session::open_path(&path));
+    assert!(Session::open_path(&path).is_err(), "opened twice");
+    assert_eq!(ok(std::fs::read(&path)), b, "readable while open");
+    drop(s);
+    assert!(Session::open_path(&path).is_ok());
+
+    assert!(same_file(&path, &dir.join(".").join("One.fmp12")));
+    #[cfg(windows)]
+    assert!(same_file(&path, &dir.join("ONE.fmp12")));
+    assert!(!same_file(&path, &dir.join("Two.fmp12")));
+
+    let mut other = b.clone();
+    other[0x801] ^= 1; // page 0 only
+    assert_eq!(content_mark(&other), content_mark(&b));
+    other[3 * PAGE + 16] ^= 1;
+    assert_ne!(content_mark(&other), content_mark(&b));
+
+    // The temporary file cannot be made: the target keeps its bytes.
+    let tmp = dir.join("One.fmp12.basecraft-tmp");
+    ok(std::fs::create_dir(&tmp));
+    assert!(write_atomic(&path, b"new").is_err());
+    assert_eq!(ok(std::fs::read(&path)), b);
+    ok(std::fs::remove_dir(&tmp));
+    let mut perm = ok(std::fs::metadata(&path)).permissions();
+    perm.set_readonly(true);
+    ok(std::fs::set_permissions(&path, perm.clone()));
+    assert!(write_atomic(&path, b"new").is_err());
+    assert_eq!(ok(std::fs::read(&path)), b);
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(false);
+    ok(std::fs::set_permissions(&path, perm));
+    let _ = std::fs::remove_dir_all(&dir);
+}

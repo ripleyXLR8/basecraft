@@ -192,7 +192,8 @@ impl Disk {
         if p.parent().is_some_and(|d| !d.is_dir()) {
             return Err(FILE_MISSING);
         }
-        std::fs::write(p, data).map_err(|_| FILE_WRITE)
+        // A full disk leaves the file that was there.
+        fmstore::session::write_atomic(&p, data).map_err(|_| FILE_WRITE)
     }
 
     pub fn delete(&self, fm: &str) -> Result<(), u32> {

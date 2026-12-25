@@ -9,6 +9,7 @@ use std::path::Path;
 
 use fmstore::recover::{self, IndexTiming, LogTime, Mode, Options};
 use fmstore::runtime::RealFs;
+use fmstore::session::{same_file, write_atomic};
 use serde_json::{Value as Json, json};
 
 use crate::Res;
@@ -71,12 +72,18 @@ pub fn recover(path: &str, args: &[String]) -> Res<Json> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let out = out.unwrap_or_else(|| {
-        src.with_file_name(recover::output_name(&name))
-            .to_string_lossy()
-            .into_owned()
-    });
-    if Path::new(&out) == src {
+    let out = match out {
+        Some(o) => o,
+        None => {
+            // Not asked for by name: an earlier recovery there may be in use.
+            let o = src.with_file_name(recover::output_name(&name));
+            if o.exists() {
+                return Err(format!("{}: already there, give -o", o.display()));
+            }
+            o.to_string_lossy().into_owned()
+        }
+    };
+    if same_file(Path::new(&out), src) {
         return Err("recover: the output must not be the source file".into());
     }
     let bytes = read(path)?;
@@ -87,7 +94,7 @@ pub fn recover(path: &str, args: &[String]) -> Res<Json> {
     thread_local!(static LOCKS: std::cell::RefCell<recover::Locks> = Default::default());
     match LOCKS.with(|l| l.borrow_mut().recover(&name, &bytes, &o)) {
         Ok((file, report)) => {
-            std::fs::write(&out, &file).map_err(|e| format!("{out}: {e}"))?;
+            write_atomic(Path::new(&out), &file).map_err(|e| format!("{out}: {e}"))?;
             recover::append_log(&mut RealFs, src, now(), &report.lines);
             Ok(json!({
                 "saved": out, "pages": report.pages, "skipped": report.skipped.total(),

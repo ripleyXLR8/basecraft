@@ -195,7 +195,8 @@ impl Disk for DirDisk {
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(p, bytes)
+        // Never a partial file under the final name: it would count as saved.
+        crate::session::write_atomic(&p, bytes)
     }
     fn remove(&mut self, path: &str) -> std::io::Result<()> {
         std::fs::remove_file(self.0.join(path))

@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::header::{
     FLAG_DIRTY, FLAG_OFFSET, Header, HeaderError, PAGE_SIZE, PAGE_STAMP_OFFSET, max_page_stamp,
@@ -56,13 +56,75 @@ pub trait PageIo {
 pub struct FileIo(File);
 
 impl FileIo {
+    /// While it is open no other program can write, replace or rename the
+    /// file (Windows: shared for reading only; Unix: an advisory lock),
+    /// and a file another program holds that way is refused: two sessions
+    /// writing their own pages would mix two trees.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map(Self)
+        let mut o = OpenOptions::new();
+        o.read(true).write(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 1); // FILE_SHARE_READ
+        let f = o.open(path)?;
+        #[cfg(unix)]
+        if let Err(std::fs::TryLockError::WouldBlock) = f.try_lock() {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        Ok(Self(f))
     }
+
+    /// Whether `path` still names this open file: on Unix another file may
+    /// have been renamed over it (Windows refuses that).
+    pub fn is_at(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+            matches!((self.0.metadata(), std::fs::metadata(path)),
+                (Ok(a), Ok(b)) if id(a) == id(b))
+        }
+        #[cfg(not(unix))]
+        path.exists()
+    }
+}
+
+/// Writes `bytes` to `path` so that a failure (full disk, crash) leaves
+/// either the old file or the new one, never half of it: a temporary file
+/// next to it, flushed, then renamed over it (an atomic replace on Windows
+/// and Unix).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // A rename would replace a read-only file on Unix.
+    if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".basecraft-tmp");
+    let tmp = PathBuf::from(tmp);
+    let r = File::create(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// Whether two paths name the same file (another case on Windows, a
+/// relative path, a link).
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b)
+}
+
+/// A mark of a file's content, to see later whether another program changed
+/// it: every page but page 0, which a clean close alone rewrites.
+pub fn content_mark(file: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    file.get(PAGE_SIZE..page_count(file) * PAGE_SIZE)
+        .hash(&mut h);
+    h.finish()
 }
 
 impl PageIo for FileIo {
@@ -315,6 +377,9 @@ pub struct Session<I: PageIo> {
     /// The largest stamp used so far.
     counter: u128,
     recovery: Option<Recovery>,
+    /// A failed commit could not be undone: the file is as after a crash,
+    /// and nothing more is written to it.
+    broken: bool,
 }
 
 impl Session<FileIo> {
@@ -350,6 +415,7 @@ impl<I: PageIo> Session<I> {
             header,
             counter,
             recovery,
+            broken: false,
         })
     }
 
@@ -386,12 +452,19 @@ impl<I: PageIo> Session<I> {
     /// `edit`'s value.
     ///
     /// Spec silent (🔸 §5) on a commit that grows or shrinks the file:
-    /// new pages are written like the others, and the file is cut after
-    /// all page writes.
+    /// new pages are written and synced before the old ones that link to
+    /// them (a full disk or a crash there leaves the old content), and the
+    /// file is cut after all page writes.
+    ///
+    /// When a write fails, the pages are put back as they were, page 0
+    /// last, and the session goes on from the state before the commit. If
+    /// that fails too, the file stays as after a crash (flag `00`) and the
+    /// session writes nothing more, not even at close.
     pub fn commit<T, E>(
         &mut self,
         edit: impl FnOnce(&mut Vec<u8>) -> Result<T, E>,
     ) -> Result<T, SessionError<E>> {
+        self.usable()?;
         let mut work = self.image.clone();
         let value = edit(&mut work).map_err(SessionError::Edit)?;
         work.truncate(page_count(&work) * PAGE_SIZE);
@@ -400,17 +473,76 @@ impl<I: PageIo> Session<I> {
         if pages.is_empty() && !resized {
             return Ok(value);
         }
-        self.begin_write()?;
-        self.image.resize(work.len(), 0);
-        for p in pages {
-            self.counter += 1;
-            self.write(p, &work, self.counter as u32)?;
+        // `work` becomes the new image: the pages not written as they were,
+        // page 0 with the flag only.
+        let written: BTreeSet<u32> = pages.iter().copied().collect();
+        for p in (0..page_count(&work) as u32).filter(|p| !written.contains(p)) {
+            let o = p as usize * PAGE_SIZE;
+            work[o..o + PAGE_SIZE].copy_from_slice(&self.image[o..o + PAGE_SIZE]);
         }
-        if resized {
-            self.io.set_page_count(page_count(&work))?;
+        work[FLAG_OFFSET] = FLAG_DIRTY;
+        let mut counter = self.counter;
+        for &p in &pages {
+            counter += 1;
+            let o = p as usize * PAGE_SIZE + PAGE_STAMP_OFFSET;
+            work[o..o + 4].copy_from_slice(&(counter as u32).to_be_bytes());
+        }
+        if let Err(e) = self.write_commit(&work, &pages) {
+            self.broken = self.undo_commit(&written, page_count(&work)).is_err();
+            return Err(e.into());
+        }
+        self.image = work;
+        self.counter = counter;
+        Ok(value)
+    }
+
+    /// The writes of a commit: the flag, the pages added at the end, then
+    /// the pages already in the file, then the new size.
+    fn write_commit(&mut self, new: &[u8], pages: &[u32]) -> io::Result<()> {
+        if self.image[FLAG_OFFSET] != FLAG_DIRTY {
+            self.io.write_page(0, &new[..PAGE_SIZE])?;
+            self.io.sync()?;
+        }
+        let n = page_count(&self.image);
+        let (old, added): (Vec<u32>, Vec<u32>) = pages.iter().partition(|&&p| (p as usize) < n);
+        for &p in &added {
+            self.io.write_page(p, page_of(new, p))?;
+        }
+        if !added.is_empty() {
+            self.io.sync()?;
+        }
+        for &p in &old {
+            self.io.write_page(p, page_of(new, p))?;
+        }
+        if page_count(new) != n {
+            self.io.set_page_count(page_count(new))?;
+        }
+        self.io.sync()
+    }
+
+    /// Puts the file back as it was before a failed commit that wrote
+    /// `pages` and gave the file `size` pages.
+    fn undo_commit(&mut self, pages: &BTreeSet<u32>, size: usize) -> io::Result<()> {
+        let n = page_count(&self.image) as u32;
+        // First: it frees the space a growing commit took.
+        self.io.set_page_count(n as usize)?;
+        // The pages a shrinking commit cut come back too.
+        for p in (1..n).filter(|p| pages.contains(p) || *p as usize >= size) {
+            self.io.write_page(p, page_of(&self.image, p))?;
         }
         self.io.sync()?;
-        Ok(value)
+        self.io.write_page(0, &self.image[..PAGE_SIZE])?;
+        self.io.sync()
+    }
+
+    /// Refuses a session whose failed commit could not be undone.
+    fn usable(&self) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other(
+                "a write to this file failed and could not be undone",
+            ));
+        }
+        Ok(())
     }
 
     /// [`Session::close_with`] with no session data.
@@ -440,6 +572,7 @@ impl<I: PageIo> Session<I> {
         if self.image[FLAG_OFFSET] != FLAG_DIRTY {
             return Ok(self.io);
         }
+        self.usable()?;
         let mut work = self.image.clone();
         let extra = session_data(&mut work).map_err(SessionError::Edit)?;
         work.truncate(self.image.len());
@@ -466,16 +599,6 @@ impl<I: PageIo> Session<I> {
         Ok(self.io)
     }
 
-    /// Flag ← `00` on disk before the first write of the session.
-    fn begin_write(&mut self) -> io::Result<()> {
-        if self.image[FLAG_OFFSET] != FLAG_DIRTY {
-            self.image[FLAG_OFFSET] = FLAG_DIRTY;
-            self.io.write_page(0, &self.image[..PAGE_SIZE])?;
-            self.io.sync()?;
-        }
-        Ok(())
-    }
-
     /// Copies page `p` of `work` into the image with `stamp`, and writes it.
     fn write(&mut self, p: u32, work: &[u8], stamp: u32) -> io::Result<()> {
         let o = p as usize * PAGE_SIZE;
@@ -484,6 +607,11 @@ impl<I: PageIo> Session<I> {
         page[PAGE_STAMP_OFFSET..PAGE_STAMP_OFFSET + 4].copy_from_slice(&stamp.to_be_bytes());
         self.io.write_page(p, &self.image[o..o + PAGE_SIZE])
     }
+}
+
+fn page_of(file: &[u8], p: u32) -> &[u8] {
+    let o = p as usize * PAGE_SIZE;
+    &file[o..o + PAGE_SIZE]
 }
 
 fn stamp_of(file: &[u8], p: u32) -> u32 {

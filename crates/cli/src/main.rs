@@ -72,6 +72,7 @@ mod scripting;
 mod security;
 
 use engine::{Database, Order, Request};
+use fmstore::session::{Session, SessionError, content_mark, same_file, write_atomic};
 use serde_json::{Value as Json, json};
 
 type Res<T> = Result<T, String>;
@@ -80,6 +81,8 @@ struct Doc {
     path: String,
     file: fmp12::File,
     db: Database,
+    /// The file on disk as last read or written ([`content_mark`]).
+    seen: u64,
     /// Script engine, created on first use; keeps `$$globals` across runs.
     engine: Option<script::Engine>,
 }
@@ -87,6 +90,7 @@ struct Doc {
 impl Doc {
     fn open(path: &str, login: Option<&Login>) -> Res<Doc> {
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let seen = content_mark(&bytes);
         // STO-05 §2.4.2: a file left open by a crash (flag `00`) is checked
         // and the check logged in `Recuperer.log`; a damaged one is not
         // opened.
@@ -131,6 +135,7 @@ impl Doc {
             path: path.to_string(),
             file,
             db,
+            seen,
             engine: None,
         })
     }
@@ -210,7 +215,12 @@ impl Doc {
         let bytes = self.db.save(&self.file).map_err(|e| e.to_string())?;
         let copy = fmstore::copies::save_copy(&bytes, k).map_err(|e| e.to_string())?;
         let disk = self.file.to_disk(copy).map_err(|e| e.to_string())?;
-        std::fs::write(out, &disk).map_err(|e| format!("{out}: {e}"))?;
+        let to = std::path::Path::new(out);
+        // A clone there would lose every record.
+        if same_file(to, std::path::Path::new(&self.path)) {
+            return Err(format!("{out}: a copy must not replace the open file"));
+        }
+        write_atomic(to, &disk).map_err(|e| format!("{out}: {e}"))?;
         // A clone has no records, so no container data.
         if k != CopyKind::Clone
             && let Some(dir) = std::path::Path::new(out).parent()
@@ -239,7 +249,9 @@ impl Doc {
     /// Writes the file to `out`. With `in_place` (the file it opened, no
     /// `-o`, no `--whole-file`), only the changed pages, in place, as
     /// FileMaker does (STO-05, `fmstore::session`), then closed; otherwise
-    /// a whole file (also when no session opens on it).
+    /// a whole file (also when no session opens on it). A write that fails
+    /// leaves the file as it was; the file it opened is refused when
+    /// another program changed it since.
     fn save(&mut self, out: &str, in_place: bool) -> Res<Json> {
         let bytes = self.db.save(&self.file).map_err(|e| e.to_string())?;
         // An encrypted file is written encrypted again (FORMAT.md §17).
@@ -247,20 +259,38 @@ impl Doc {
             .file
             .to_disk(bytes.clone())
             .map_err(|e| e.to_string())?;
-        let in_place = in_place
-            && out == self.path
-            && !self.file.is_encrypted()
-            && fmstore::session::Session::open_path(out).is_ok_and(|mut s| {
-                s.commit(|img| {
-                    img.clear();
-                    img.extend_from_slice(&bytes);
-                    Ok::<_, std::convert::Infallible>(())
-                })
-                .is_ok()
-                    && s.close().is_ok()
-            });
-        if !in_place {
-            std::fs::write(out, &disk).map_err(|e| format!("{out}: {e}"))?;
+        let path = std::path::Path::new(out);
+        let own = same_file(path, std::path::Path::new(&self.path));
+        let check = |now: &[u8]| match own && content_mark(now) != self.seen {
+            true => Err(format!("{out}: another program changed the file")),
+            false => Ok(()),
+        };
+        let session = match in_place && own && !self.file.is_encrypted() {
+            true => match Session::open_path(path) {
+                Ok(s) => Some(s),
+                Err(SessionError::Io(e)) => return Err(format!("{out}: {e}")),
+                Err(_) => None,
+            },
+            false => None,
+        };
+        if let Some(mut s) = session {
+            check(s.image())?;
+            s.commit(|img| {
+                img.clear();
+                img.extend_from_slice(&bytes);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .map_err(|e| format!("{out}: {e}"))?;
+            self.seen = content_mark(s.image());
+            s.close().map_err(|e| format!("{out}: {e}"))?;
+        } else {
+            if own {
+                check(&std::fs::read(path).map_err(|e| format!("{out}: {e}"))?)?;
+            }
+            write_atomic(path, &disk).map_err(|e| format!("{out}: {e}"))?;
+            if own {
+                self.seen = content_mark(&disk);
+            }
         }
         if let Some(dir) = std::path::Path::new(out).parent() {
             self.db
@@ -959,5 +989,63 @@ mod tests {
     #[test]
     fn rejects_bad_pairs() {
         assert!(pairs(&["novalue".to_string()]).is_err());
+    }
+
+    fn temp(name: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("basecraft-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("Shop.fmp12").to_string_lossy().into_owned();
+        schema::new_file(&p, "Shop").unwrap();
+        (dir, p)
+    }
+
+    /// Two sessions on one file: the second to save is refused, and the
+    /// first can save again.
+    #[test]
+    fn a_file_changed_since_is_not_overwritten() {
+        let (dir, p) = temp("changed");
+        for in_place in [true, false] {
+            let (mut a, mut b) = (Doc::open(&p, None).unwrap(), Doc::open(&p, None).unwrap());
+            for d in [&mut a, &mut b] {
+                let t = d.db.tables[0].id;
+                d.db.new_record(t).unwrap();
+            }
+            a.save(&p, in_place).unwrap();
+            let theirs = std::fs::read(&p).unwrap();
+            assert!(b.save(&p, in_place).is_err());
+            assert!(std::fs::read(&p).unwrap() == theirs);
+            a.save(&p, in_place).unwrap();
+            b.save(&format!("{p}.other.fmp12"), false).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A write that fails (no temporary file can be made) and a clone onto
+    /// the open file leave the files there as they were.
+    #[test]
+    fn failed_saves_keep_the_original() {
+        let (dir, p) = temp("failed");
+        let before = std::fs::read(&p).unwrap();
+        let mut d = Doc::open(&p, None).unwrap();
+        for kind in ["clone", "copy"] {
+            assert!(d.save_copy(&p, kind).is_err());
+        }
+        let blocked = dir.join("Shop.fmp12.basecraft-tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let t = d.db.tables[0].id;
+        d.db.new_record(t).unwrap();
+        assert!(d.save(&p, false).is_err());
+        assert!(schema::new_file(&p, "Other").is_err());
+        assert!(std::fs::read(&p).unwrap() == before);
+        // Another program holds the file: no fall back to a whole write.
+        #[cfg(windows)]
+        {
+            let held = Session::open_path(&p).unwrap();
+            assert!(d.save(&p, true).is_err());
+            drop(held);
+        }
+        assert!(std::fs::read(&p).unwrap() == before);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

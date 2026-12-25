@@ -312,6 +312,8 @@ struct Import {
     skipped_files: usize,
     /// An ODBC query's result (IO-05 §2.4).
     odbc: bool,
+    /// Opened by a full-access script's step ([`App::elevated`]).
+    elevated: bool,
 }
 
 impl Import {
@@ -369,6 +371,8 @@ struct XmlDialog {
     use_xsl: bool,
     xsl: String,
     xsl_http: bool,
+    /// As [`Import::elevated`].
+    elevated: bool,
 }
 
 /// Import Records › ODBC Data Source (IO-05 §2.1–2.3): the data source,
@@ -394,6 +398,8 @@ struct OdbcDialog {
     loading: Option<Running<Catalog>>,
     /// *Exécuter*: the query running on a worker thread.
     running: Option<Running<Vec<Vec<String>>>>,
+    /// As [`Import::elevated`].
+    elevated: bool,
 }
 
 type Catalog = Vec<(String, Vec<String>)>;
@@ -490,6 +496,8 @@ struct Export {
     charset: Charset,
     /// The current layout (its id), whose field formats apply.
     layout: u32,
+    /// As [`Import::elevated`].
+    elevated: bool,
 }
 
 struct FindDialog {
@@ -1017,6 +1025,7 @@ impl App {
             group,
             charset: Charset::Utf8,
             layout,
+            elevated: self.is_elevated(),
         });
     }
 
@@ -1129,6 +1138,7 @@ impl App {
             pictures,
             skipped_files: 0,
             odbc: false,
+            elevated: self.is_elevated(),
         };
         self.arrange(&mut imp, !header);
         self.m8.import = Some(imp);
@@ -1281,6 +1291,7 @@ impl App {
             use_xsl: xsl.is_some(),
             xsl_http: xsl.as_deref().is_some_and(http),
             xsl: xsl.map(|x| self.local_source(&x)).unwrap_or_default(),
+            elevated: self.is_elevated(),
         });
     }
 
@@ -1299,6 +1310,7 @@ impl App {
                     user,
                     password,
                     sql,
+                    elevated: self.is_elevated(),
                     ..Default::default()
                 })
             }
@@ -1362,6 +1374,7 @@ impl App {
                     );
                     if let Some(imp) = self.m8.import.as_mut() {
                         imp.odbc = true;
+                        imp.elevated = od.elevated;
                     }
                     return;
                 }
@@ -1552,6 +1565,9 @@ impl App {
                             bytes,
                             BTreeMap::new(),
                         );
+                        if let Some(imp) = self.m8.import.as_mut() {
+                            imp.elevated = xd.elevated;
+                        }
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -1673,8 +1689,11 @@ impl App {
             let Some(tb) = self.table() else { return };
             let found = self.found(tb).clone();
             let Some(d) = self.doc.as_mut() else { return };
-            engine::import::import(&mut d.db, tb, &found, imp.rows.clone(), &opts)
-                .map(|rep| Some((tb, rep)))
+            // Not for a new table, which needs the account's own full access.
+            d.db.access.elevated = imp.elevated;
+            let rep = engine::import::import(&mut d.db, tb, &found, imp.rows.clone(), &opts);
+            d.db.access.elevated = false;
+            rep.map(|rep| Some((tb, rep)))
         } else if made.is_empty() {
             Err(t("There is no column to import: the table is not created.").to_string())
         } else {
@@ -1752,6 +1771,10 @@ impl App {
 
     /// The exported file: its default name and contents.
     fn export_bytes(&mut self, ex: &Export) -> Option<(String, Vec<u8>)> {
+        self.elevated(ex.elevated, |app| app.export_file(ex))
+    }
+
+    fn export_file(&mut self, ex: &Export) -> Option<(String, Vec<u8>)> {
         let t = self.table()?;
         let found = self.found(t).clone();
         let d = self.doc.as_ref()?;
@@ -3926,6 +3949,45 @@ mod tests {
         assert_eq!(app.designer.as_ref().unwrap().selection(), [302]);
         app.find_again(&ctx, false);
         assert_eq!(app.designer.as_ref().unwrap().selection(), [300]);
+    }
+
+    /// CAL-30 §2.3: the Export and Import dialogs a full-access script
+    /// opens work with [Full Access], those of the menu with the account's
+    /// set.
+    #[test]
+    fn dialogs_of_a_full_access_script() {
+        use fmp12::security::{RecordAccess, Security, flag};
+        for full in [false, true] {
+            let mut app = crate::ui_tests::shop_app();
+            let blank = include_bytes!("../../fmp12/assets/blank.fmp12").to_vec();
+            let mut sec = Security::load(&fmp12::File::from_bytes(blank).unwrap()).unwrap();
+            let mut set = sec.sets[2].clone();
+            set.set_flag(flag::EXPORT, true);
+            set.records = Some(RecordAccess::NONE);
+            let id = sec.add_set(set);
+            sec.add_account(fmp12::security::Account::new("v", "test123", id));
+            app.doc.as_mut().unwrap().db.access = engine::Access {
+                session: Some(sec.login("v", "test123").unwrap()),
+                ..Default::default()
+            };
+            app.elevated(full, |a| a.open_export());
+            let ex = app.m8.export.as_mut().unwrap();
+            let db = &app.doc.as_ref().unwrap().db;
+            let f = db.table_of(ex.to).unwrap().field_by_name("ClientName");
+            ex.fields = vec![(ex.to, f.unwrap().id)];
+            let out = String::from_utf8(app.export_now().unwrap()).unwrap();
+            assert_eq!(out.contains("Ada"), full, "{out}");
+            let had = invoices(&app, "Size").len();
+            app.elevated(full, |a| {
+                a.start_import("i.csv".into(), b"Size\nXL\n".to_vec())
+            });
+            let mut imp = app.m8.import.take().unwrap();
+            imp.header = true;
+            app.arrange(&mut imp, false);
+            app.run_import(&imp);
+            assert_eq!(invoices(&app, "Size").len(), had + usize::from(full));
+            assert!(!app.is_elevated());
+        }
     }
 
     /// IO-03 v1.2 through the app: Export Records as FMPXMLRESULT, then

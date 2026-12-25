@@ -411,7 +411,7 @@ impl Engine {
             // Records.
             OPEN_RECORD => {
                 let r =
-                    fmstore::runtime::recordsteps::open_record(&mut crate::Recs { e: self, host });
+                    fmstore::runtime::recordsteps::open_record(&mut crate::Recs::new(self, host));
                 crate::recordsteps::code(r).map(|()| Flow::Next)
             }
             COPY_RECORD | COPY_ALL_RECORDS => self.copy_records(host, s.id == COPY_ALL_RECORDS),
@@ -431,16 +431,17 @@ impl Engine {
                     .ok_or(err::TABLE_MISSING)?
                     .records
                     .len();
-                self.close_open();
                 let all: Vec<usize> = (0..n).collect();
                 if dialog {
                     return Ok(confirm_delete(
                         "Permanently delete ALL records in this table?",
                         table,
                         all,
+                        false,
                     ));
                 }
-                delete_records(host, table, &all);
+                // 🔸 Whether FileMaker deletes the related records here.
+                self.delete_records(host, table, &all, false)?;
                 Ok(Flow::Next)
             })(),
             // With a stored file and no dialog they run as stored.
@@ -1083,7 +1084,9 @@ impl Engine {
             // Pro halts execution of the current script").
             // ponytail: full access asked as for the other design dialogs;
             // FileMaker's own rule for this step is not documented.
-            OPEN_SCRIPT_WORKSPACE if !host.db().full_access() => Err(engine::PRIVILEGES),
+            // In a full-access script too: the dialog then works with the
+            // account's own set.
+            OPEN_SCRIPT_WORKSPACE if !host.db().own_full_access() => Err(engine::PRIVILEGES),
             OPEN_SCRIPT_WORKSPACE => Ok(Flow::Suspend(
                 Suspend::Ui(UiRequest::Dialog(crate::AppDialog::ScriptWorkspace)),
                 Pending::Ui(UiPending::Halt),
@@ -1091,7 +1094,7 @@ impl Engine {
             OPEN_SETTINGS => ui(UiRequest::Dialog(crate::AppDialog::Preferences)),
             OPEN_FIND_REPLACE => ui(UiRequest::Dialog(crate::AppDialog::FindReplace)),
             OPEN_EDIT_SAVED_FINDS => ui(UiRequest::Dialog(crate::AppDialog::EditSavedFinds)),
-            id if DESIGN_DIALOGS.contains(&id) && !host.db().full_access() => {
+            id if DESIGN_DIALOGS.contains(&id) && !host.db().own_full_access() => {
                 Err(engine::PRIVILEGES)
             }
             id if UNSUPPORTED.contains(&id) => Err(error::UNAVAILABLE),
@@ -1170,9 +1173,10 @@ impl Engine {
                 "Permanently delete this related record?",
                 table,
                 vec![r],
+                true,
             ));
         }
-        delete_records(host, table, &[r]);
+        self.delete_records(host, table, &[r], true)?;
         host.window().portal_row = 0;
         Ok(Flow::Next)
     }

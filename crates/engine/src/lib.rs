@@ -927,6 +927,8 @@ impl Database {
         }
         fresh.external_lists = std::mem::take(&mut self.external_lists);
         fresh.external = std::mem::take(&mut self.external);
+        // A full-access script's step or a layout command may reload twice.
+        fresh.access.elevated = self.access.elevated;
         *self = fresh;
         *file = new;
         for (t, fields) in defined {
@@ -2276,49 +2278,82 @@ impl Database {
     /// the account may not delete stay.
     pub fn delete_records(&mut self, table: u32, records: &[usize]) -> Vec<(u32, u32)> {
         let n = self.table(table).map_or(0, |t| t.records.len());
-        // (table, index): nothing goes before the end, so indexes hold.
-        let mut gone: Vec<(u32, usize)> = Vec::new();
-        let mut seen: BTreeSet<(u32, usize)> = BTreeSet::new();
-        for &r in records.iter().filter(|&&r| r < n) {
-            if !self.can(Action::Delete, table, Some(r)) {
-                self.access.denied = Some(RECORD_DENIED);
-            } else if seen.insert((table, r)) {
-                gone.push((table, r));
+        let (may, not): (Vec<usize>, Vec<usize>) = records
+            .iter()
+            .filter(|&&r| r < n)
+            .partition(|&&r| self.can(Action::Delete, table, Some(r)));
+        if !not.is_empty() {
+            self.access.denied = Some(RECORD_DENIED);
+        }
+        self.remove_records(table, &may, true)
+            .into_iter()
+            .map(|(t, _, id)| (t, id))
+            .collect()
+    }
+
+    /// Removes `records` (indexes) of `table`, with `cascade` also the
+    /// records their relationships delete, and so on; the account's
+    /// privileges are the caller's to check. Returns each record removed
+    /// as (table, index it had, record id).
+    pub fn remove_records(
+        &mut self,
+        table: u32,
+        records: &[usize],
+        cascade: bool,
+    ) -> Vec<(u32, usize, u32)> {
+        let mut gone: Vec<(u32, usize, u32)> = Vec::new();
+        let mut at: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        let mut add = |gone: &mut Vec<(u32, usize, u32)>, t: &Table, r: usize| {
+            if let Some(rec) = t.records.get(r)
+                && at.entry(t.id).or_default().insert(r)
+            {
+                gone.push((t.id, r, rec.id));
+            }
+        };
+        if let Some(t) = self.tables.iter().find(|t| t.id == table) {
+            for &r in records {
+                add(&mut gone, t, r);
             }
         }
-        let mut i = 0;
-        while let Some(&(t, idx)) = gone.get(i) {
-            i += 1;
+        // Nothing moves until the end: indexes stay good while following.
+        // The records found last are followed together, one pass over a
+        // related table for all of them.
+        let mut done = 0;
+        while cascade && done < gone.len() {
+            let mut last: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+            for &(t, r, _) in &gone[done..] {
+                last.entry(t).or_default().push(r);
+            }
+            done = gone.len();
             for rel in &self.relationships {
                 for (a, b, delete) in [
                     (rel.left, rel.right, rel.right_cascade_delete()),
                     (rel.right, rel.left, rel.left_cascade_delete()),
                 ] {
-                    if !delete || self.table_of(a).map(|x| x.id) != Some(t) {
+                    let from = self.table_of(a).and_then(|x| last.get(&x.id));
+                    let Some(from) = from.filter(|_| delete) else {
                         continue;
-                    }
-                    // Another file's records are read-only: they stay.
+                    };
+                    // Another file's records stay (docs/GAPS.md).
                     let Some(tb) = self.table_of(b).filter(|t| self.foreign(t.id).is_none()) else {
                         continue;
                     };
-                    for j in self.hop(a, &[idx], b, rel) {
-                        if seen.insert((tb.id, j)) {
-                            gone.push((tb.id, j));
-                        }
+                    for j in self.hop(a, from, b, rel) {
+                        add(&mut gone, tb, j);
                     }
                 }
             }
         }
-        let ids = gone
-            .iter()
-            .filter_map(|&(t, r)| Some((t, self.table(t)?.records.get(r)?.id)))
-            .collect();
         for t in self.tables.iter_mut() {
-            let mut r = 0..;
-            t.records
-                .retain(|_| !r.next().is_some_and(|r| seen.contains(&(t.id, r))));
+            if let Some(del) = at.get(&t.id) {
+                let mut n = 0;
+                t.records.retain(|_| {
+                    n += 1;
+                    !del.contains(&(n - 1))
+                });
+            }
         }
-        ids
+        gone
     }
 
     /// REC-06 §2.1, with `fmstore`'s rule ([`fmstore::records::serials`]):

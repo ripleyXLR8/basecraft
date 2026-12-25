@@ -5232,3 +5232,105 @@ fn read_only_account_types_into_a_global() {
     assert_eq!(stored(&h, ts), "1/31/2024 10:00 AM");
     calc::functions::set_use_system_formats(true);
 }
+
+/// CAL-30 §2.3: the files a full-access script saves hold every value;
+/// the account's own script, and its own export, leave out those it cannot
+/// see.
+#[test]
+fn full_access_script_saves_every_value() {
+    use fmp12::security::{NO_ACCESS, RecordAccess, TableAccess, flag};
+    let dir = std::env::temp_dir().join(format!("bc_full_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for full in [false, true] {
+        let (mut app, t, [_, ts, tm]) = dates_app();
+        app.doc.as_mut().unwrap().path = Some(dir.join("d.fmp12"));
+        restrict(&mut app, |s| {
+            s.set_flag(flag::EXPORT, true);
+            let mut a = TableAccess {
+                access: RecordAccess::ALL,
+                ..Default::default()
+            };
+            a.fields.insert(ts, NO_ACCESS);
+            s.tables.insert(t, a);
+        });
+        let mut h = harness_for(app);
+        h.run_steps(2);
+        add_script(&mut h, 900, "X", &[(143, "", "")]);
+        let e = h.state_mut().engine.as_mut().unwrap();
+        let s = &mut e.scripts.last_mut().unwrap().steps[0];
+        // No dialog; the path as FileMaker writes it (strings XOR 0x5A).
+        s.options = 0x80;
+        let x = |s: &[u8]| s.iter().map(|b| b ^ 0x5A).collect::<Vec<u8>>();
+        let path = [
+            &[0u8, 0, 0, 1, 4][..],
+            &x(b"file"),
+            &[0, 8],
+            &x(b"out.xlsx"),
+        ];
+        s.raw_params.kv.insert((vec![128], 130), path.concat());
+        if full {
+            e.full_access.insert(900);
+        }
+        h.state_mut()
+            .start_run(false, |e, host| e.start(host, 900, None));
+        h.run_steps(4);
+        assert!(h.state().active.is_none());
+        let out = dir.join("out.xlsx");
+        let bytes = std::fs::read(&out).expect("saved");
+        std::fs::remove_file(&out).unwrap();
+        let rows = engine::import::read_rows(engine::export::Format::Xlsx, &bytes).unwrap();
+        let col = |n: &str| rows[0].iter().position(|c| c == n);
+        let at = |c: Option<usize>| c.and_then(|c| rows[1].get(c)).cloned().unwrap_or_default();
+        assert!(!at(col("T")).is_empty(), "{tm}: {rows:?}");
+        assert_eq!(!at(col("TS")).is_empty(), full, "{rows:?}");
+        // The rights go with the step.
+        assert!(!h.state().doc.as_ref().unwrap().db.full_access());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Report assistant for an account that may modify the layouts: the
+/// layout is made; with a script, only when it may modify scripts too, and
+/// otherwise nothing is.
+#[test]
+fn report_with_a_script_needs_script_access() {
+    use fmp12::security::{LAYOUTS, MODIFIABLE, SCRIPTS};
+    for (scripts, named, made) in [
+        (false, false, true),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let (mut app, _, [d, ..]) = dates_app();
+        restrict(&mut app, |s| {
+            s.set_item(LAYOUTS, None, MODIFIABLE, MODIFIABLE);
+            if scripts {
+                s.set_item(SCRIPTS, None, MODIFIABLE, 0);
+            }
+        });
+        let doc = app.doc.as_ref().unwrap();
+        let to = (doc.layouts[app.layout].table_occurrence & 0xFFF) as u32;
+        let (n, had) = (
+            doc.layouts.len(),
+            app.engine.as_ref().unwrap().scripts.len(),
+        );
+        app.finish_layout(design::Then::Op(design::LayoutOp::Report {
+            name: "R".into(),
+            def: design::report::ReportDef {
+                to,
+                fields: vec![d],
+                categories: Vec::new(),
+                sort: Vec::new(),
+                header: [0; 3],
+                script: named.then(|| "Print R".to_string()),
+            },
+        }));
+        assert_eq!(app.error, None);
+        assert_eq!(app.messages.is_empty(), made);
+        let doc = app.doc.as_ref().unwrap();
+        assert_eq!(doc.layouts.len(), n + usize::from(made));
+        let now = app.engine.as_ref().unwrap().scripts.len();
+        assert_eq!(now, had + usize::from(made && named));
+        assert_eq!(app.dirty, made);
+        assert!(!doc.db.full_access());
+    }
+}

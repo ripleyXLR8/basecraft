@@ -161,6 +161,16 @@ pub struct Window {
     pub parent: Option<u32>,
 }
 
+/// Records of a found set's table moved: `f` gives each index its new
+/// one, `None` when the record is gone. The current record stays; when it
+/// is gone, the one that followed it.
+fn renumber_set(found: &mut Vec<usize>, current: &mut usize, f: &dyn Fn(usize) -> Option<usize>) {
+    let before = &found[..(*current).min(found.len())];
+    let at = before.iter().filter(|&&r| f(r).is_some()).count();
+    *found = found.iter().filter_map(|&r| f(r)).collect();
+    *current = at.min(found.len().saturating_sub(1));
+}
+
 impl Window {
     /// `Get ( WindowStyle )`: 0 Document, 1 Floating, 2 Dialog, 3 Card.
     pub fn style(&self) -> u8 {
@@ -786,6 +796,8 @@ enum Pending {
     Delete {
         table: u32,
         records: Vec<usize>,
+        /// The related records too ([`Engine::delete_records`]).
+        cascade: bool,
     },
     Pause,
     /// [`Suspend::Busy`]: nothing to finish, the run goes on.
@@ -957,7 +969,11 @@ impl Run {
                 Status::Suspended(Suspend::Pause(_) | Suspend::Breakpoint | Suspend::Busy) => {
                     answer = Answer::Continue
                 }
-                Status::Suspended(Suspend::Ui(r)) => answer = host.ui(&r),
+                Status::Suspended(Suspend::Ui(r)) => {
+                    host.db().access.elevated = self.elevates(e, &r);
+                    answer = host.ui(&r);
+                    host.db().access.elevated = false;
+                }
             }
         }
     }
@@ -973,6 +989,15 @@ impl Run {
         self.pending = None;
         e.ret(self, host, None, false);
         true
+    }
+
+    /// Whether the host does what `r` asks with [Full Access]: the waiting
+    /// step is a full-access script's (CAL-30 §2.3). The host sets
+    /// [`engine::Access::elevated`] while it does it, and no longer. Not
+    /// for a dialog, which stays open for the user.
+    pub fn elevates(&self, e: &Engine, r: &UiRequest) -> bool {
+        !matches!(r, UiRequest::Dialog(_))
+            && (self.stack.frames.last()).is_some_and(|f| e.full_access.contains(&f.script))
     }
 
     /// Whether the run is waiting for an answer.
@@ -1739,6 +1764,80 @@ impl Engine {
         }
     }
 
+    /// Records of `table` moved ([`renumber_set`]): the windows' found sets,
+    /// the open record and the locks follow.
+    fn renumber(&mut self, host: &mut dyn Host, table: u32, f: &dyn Fn(usize) -> Option<usize>) {
+        let shows = |db: &Database, w: &Window| {
+            layout_table(db, w.layout).is_some_and(|(_, t)| t.id == table)
+        };
+        let front = host.window().clone();
+        if shows(host.db(), &front) {
+            let w = host.window();
+            renumber_set(&mut w.found, &mut w.current, f);
+        }
+        let db = host.db();
+        for w in self.windows.iter_mut().filter(|w| shows(db, w)) {
+            renumber_set(&mut w.found, &mut w.current, f);
+        }
+        let at = |t: u32, r: usize| if t == table { f(r) } else { Some(r) };
+        self.open = (self.open.take()).and_then(|(t, r, old)| Some((t, at(t, r)?, old)));
+        let fields = |v: &mut Vec<(u32, usize, u32)>| {
+            *v = v
+                .iter()
+                .filter_map(|&(t, r, x)| Some((t, at(t, r)?, x)))
+                .collect();
+        };
+        fields(&mut self.written);
+        if let Some(t) = &mut self.transaction {
+            fields(&mut t.entered);
+        }
+        self.last_visited = self.last_visited.and_then(|(t, r)| Some((t, at(t, r)?)));
+        self.host_new = self.host_new.and_then(|(t, r)| Some((t, at(t, r)?)));
+        self.locks
+            .renumber(table, |r| f(r as usize).map(|r| r as u32));
+        // The undo history names its record by index.
+        self.edits.clear();
+    }
+
+    /// Removes records (table indexes), with `cascade` those their
+    /// relationships delete too; what names records by index follows. The
+    /// privileges are the caller's to check.
+    fn remove_records(
+        &mut self,
+        host: &mut dyn Host,
+        table: u32,
+        records: &[usize],
+        cascade: bool,
+    ) {
+        let gone = host.db().remove_records(table, records, cascade);
+        for (t, del) in by_table(&gone) {
+            self.renumber(host, t, &|r| after_removal(&del, r));
+        }
+    }
+
+    /// Deletes the records of `table` the account may delete; 200 when it
+    /// may not delete them all (SEC-02 §2.4, §2.5), or they are another
+    /// file's.
+    fn delete_records(
+        &mut self,
+        host: &mut dyn Host,
+        table: u32,
+        records: &[usize],
+        cascade: bool,
+    ) -> Result<(), u32> {
+        let db = host.db();
+        let may: Vec<usize> = records
+            .iter()
+            .copied()
+            .filter(|&r| db.can(engine::Action::Delete, table, Some(r)))
+            .collect();
+        self.remove_records(host, table, &may, cascade);
+        if may.len() < records.len() {
+            return Err(engine::RECORD_DENIED);
+        }
+        Ok(())
+    }
+
     /// Opens record `r` of `table` for editing in the front window: 301
     /// when another window holds it (REC-07 §2.5, `fmstore`'s [`Locks`]).
     fn lock(&mut self, host: &mut dyn Host, table: u32, r: usize) -> Result<(), u16> {
@@ -1895,6 +1994,8 @@ impl Engine {
                 if fmstore::runtime::windowsteps::dialog_commits(&commits, a.button) {
                     for (t, v) in inputs.iter().zip(a.inputs) {
                         match t {
+                            // Shown empty and left so: not a change.
+                            Target::Field(f) if v.is_empty() && !Self::sees(host, *f) => {}
                             Target::Field(f) => {
                                 if let Err(e) = self.set_field(host, *f, Value::text(v)) {
                                     err = e;
@@ -1935,12 +2036,15 @@ impl Engine {
                 };
                 let err = match p {
                     _ if !yes => error::USER_CANCELED,
-                    Pending::Delete { table, records } => {
-                        self.close_open();
-                        delete_records(host, table, &records);
-                        host.db().last_denied().unwrap_or(0)
-                    }
-                    _ => recordsteps::code(rs::delete_record(&mut Recs { e: self, host }))
+                    Pending::Delete {
+                        table,
+                        records,
+                        cascade,
+                    } => self
+                        .delete_records(host, table, &records, cascade)
+                        .err()
+                        .unwrap_or(0),
+                    _ => recordsteps::code(rs::delete_record(&mut Recs::new(self, host)))
                         .err()
                         .unwrap_or(0),
                 };
@@ -2836,7 +2940,9 @@ impl Engine {
                         .map(|v| v.to_text())
                         .unwrap_or_default();
                     let (f, value) = match &i.target {
-                        Target::Field(f) => (*f, self.field_value(host, *f).unwrap_or_default()),
+                        Target::Field(f) => {
+                            (*f, self.shown_field_value(host, *f).unwrap_or_default())
+                        }
                         Target::Variable(n) => (
                             FieldRef::default(),
                             datafiles::variable(&self.session.globals, frame, n).to_text(),
@@ -2867,7 +2973,7 @@ impl Engine {
                     w.requests.push(Request::default());
                     w.current_request = w.requests.len() - 1;
                 } else {
-                    recordsteps::code(rs::new_record(&mut Recs { e: self, host }))?;
+                    recordsteps::code(rs::new_record(&mut Recs::new(self, host)))?;
                 }
             }
             (_, id::DUPLICATE_RECORD) => {
@@ -2882,7 +2988,7 @@ impl Engine {
                     w.requests.push(q);
                     w.current_request = w.requests.len() - 1;
                 } else {
-                    recordsteps::code(rs::duplicate_record(&mut Recs { e: self, host }))?;
+                    recordsteps::code(rs::duplicate_record(&mut Recs::new(self, host)))?;
                 }
             }
             (StepParams::Records { dialog, .. }, id::DELETE_RECORD) => {
@@ -2905,11 +3011,10 @@ impl Engine {
                     };
                     return Ok(Flow::Suspend(Suspend::Dialog(d), Pending::DeleteRecord));
                 } else {
-                    recordsteps::code(rs::delete_record(&mut Recs { e: self, host }))?;
+                    recordsteps::code(rs::delete_record(&mut Recs::new(self, host)))?;
                 }
             }
             (StepParams::Records { dialog, .. }, id::DELETE_ALL_RECORDS) => {
-                self.close_open();
                 let (table, _, _) = Self::context(host);
                 let found = host.window().found.clone();
                 if *dialog {
@@ -2917,12 +3022,15 @@ impl Engine {
                         "Permanently delete ALL records in the found set?",
                         table,
                         found,
+                        true,
                     ));
                 }
-                delete_records(host, table, &found);
+                self.delete_records(host, table, &found, true)?;
             }
             (_, id::REVERT_RECORD) => {
-                recordsteps::code(rs::revert_record(&mut Recs { e: self, host }))?
+                let mut r = Recs::new(self, host);
+                r.reverting = true;
+                recordsteps::code(rs::revert_record(&mut r))?
             }
             (
                 StepParams::Commit {
@@ -3595,35 +3703,35 @@ impl rs::Names for ByName<'_> {
 }
 
 /// FileMaker's delete confirmation: Delete (button 1) or Cancel.
-fn confirm_delete(message: &str, table: u32, records: Vec<usize>) -> Flow {
+fn confirm_delete(message: &str, table: u32, records: Vec<usize>, cascade: bool) -> Flow {
     let d = Dialog {
         message: message.into(),
         buttons: vec!["Delete".into(), "Cancel".into()],
         ..Default::default()
     };
-    Flow::Suspend(Suspend::Dialog(d), Pending::Delete { table, records })
+    let ask = Pending::Delete {
+        table,
+        records,
+        cascade,
+    };
+    Flow::Suspend(Suspend::Dialog(d), ask)
 }
 
-/// Deletes records (table indexes), with the related records their
-/// relationships delete, and fixes the window's found set. Records the
-/// account may not delete, or of another file, stay: the step gives 200.
-fn delete_records(host: &mut dyn Host, table: u32, records: &[usize]) {
-    let (layout, found) = (host.window().layout, host.window().found.clone());
-    let ids = |db: &Database| -> Vec<u32> {
-        layout_table(db, layout).map_or(vec![], |(_, t)| t.records.iter().map(|r| r.id).collect())
-    };
-    let old = ids(host.db());
-    if host.db().delete_records(table, records).is_empty() {
-        return;
+/// Removed records ([`Database::remove_records`]) by table, their indexes
+/// sorted.
+fn by_table(gone: &[(u32, usize, u32)]) -> BTreeMap<u32, Vec<usize>> {
+    let mut v: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for &(t, r, _) in gone {
+        v.entry(t).or_default().push(r);
     }
-    // A cascade may reach the window's table from a portal row's.
-    let new: HashMap<u32, usize> = ids(host.db()).into_iter().zip(0..).collect();
-    let w = host.window();
-    w.found = found
-        .iter()
-        .filter_map(|&r| new.get(old.get(r)?).copied())
-        .collect();
-    w.current = w.current.min(w.found.len().saturating_sub(1));
+    v.values_mut().for_each(|d| d.sort_unstable());
+    v
+}
+
+/// The index of record `r` once the (sorted) records `del` are removed;
+/// `None` for one of them.
+fn after_removal(del: &[usize], r: usize) -> Option<usize> {
+    del.binary_search(&r).err().map(|n| r - n)
 }
 
 /// The fields of `table` among sort keys, for [`Window::sort`].

@@ -1669,12 +1669,33 @@ impl App {
         self.start_run(true, |e, h| e.start(h, script, value));
     }
 
+    /// Does `f`, with [Full Access] when `full`: what a full-access
+    /// script's step leaves to the application (CAL-30 §2.3).
+    fn elevated<T>(&mut self, full: bool, f: impl FnOnce(&mut App) -> T) -> T {
+        let set = |app: &mut App, on| {
+            if let Some(d) = app.doc.as_mut() {
+                d.db.access.elevated = on;
+            }
+        };
+        set(self, full);
+        let out = f(self);
+        set(self, false);
+        out
+    }
+
+    /// Whether [`App::elevated`] is on: kept by a dialog the step opens.
+    fn is_elevated(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.db.access.elevated)
+    }
+
     /// The dialog or the pause bar of the waiting script.
     fn script_wait_ui(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         let mut answer = None;
         if let Some(script::Suspend::Ui(r)) = self.active.as_ref().map(|a| a.wait.clone()) {
-            if let Some(a) = self.ui_request(ctx, &r) {
+            let full = (self.active.as_ref().zip(self.engine.as_ref()))
+                .is_some_and(|(a, e)| a.run.elevates(e, &r));
+            if let Some(a) = self.elevated(full, |app| app.ui_request(ctx, &r)) {
                 self.answer(a, now);
             }
             return;
@@ -2225,6 +2246,13 @@ impl App {
             // Layouts menu: written to the file (unsaved edits of the
             // current layout were saved or dropped by the question before).
             design::Then::Op(op) => {
+                // The Report assistant's script is made with the layout,
+                // or neither.
+                if matches!(&op, design::LayoutOp::Report { def, .. } if def.script.is_some())
+                    && !self.may_edit_scripts()
+                {
+                    return self.deny();
+                }
                 let Some(d) = self.doc.as_mut() else { return };
                 // Layouts are made and deleted with « Tous modifiables »
                 // (id 0: the set's choice for all of them), full access or not.

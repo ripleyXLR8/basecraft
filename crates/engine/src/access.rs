@@ -312,6 +312,12 @@ impl Database {
         self.set().is_none_or(|s| s.full_access())
     }
 
+    /// [`Database::full_access`] of the account itself, in a full-access
+    /// script too: what a dialog left open for the user goes by.
+    pub fn own_full_access(&self) -> bool {
+        self.own_set().is_none_or(|s| s.full_access())
+    }
+
     /// One of the set's other privileges ([`security::flag`]).
     pub fn allows(&self, flag: u16) -> bool {
         self.set().is_none_or(|s| s.allows(flag))

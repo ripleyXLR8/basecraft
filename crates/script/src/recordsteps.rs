@@ -7,11 +7,24 @@ use fmstore::privileges::RecordOp;
 use fmstore::records::RecordError;
 use fmstore::runtime::recordsteps::Records;
 
-use crate::{Engine, Host, delete_records, error};
+use crate::{Engine, Host, error};
 
 pub(crate) struct Recs<'a> {
     pub e: &'a mut Engine,
     pub host: &'a mut dyn Host,
+    /// Revert Record: a new record goes as if never made, its related
+    /// records stay.
+    pub reverting: bool,
+}
+
+impl<'a> Recs<'a> {
+    pub fn new(e: &'a mut Engine, host: &'a mut dyn Host) -> Recs<'a> {
+        Recs {
+            e,
+            host,
+            reverting: false,
+        }
+    }
 }
 
 /// A record step's result as the engine's: 0 is `Ok`.
@@ -49,9 +62,10 @@ impl Records for Recs<'_> {
     /// The app's own open record counts as existing: a script's Revert
     /// leaves it to the app.
     fn open_state(&mut self) -> u8 {
+        let (table, _, rec) = Engine::context(self.host);
         match &self.e.open {
             None => 0,
-            Some((_, _, None)) => 1,
+            Some((t, r, None)) if (*t, Some(*r)) == (table, rec) => 1,
             Some(_) => 2,
         }
     }
@@ -134,7 +148,9 @@ impl Records for Recs<'_> {
 
     fn delete(&mut self) -> Result<(), RecordError> {
         if let (table, _, Some(r)) = Engine::context(self.host) {
-            delete_records(self.host, table, &[r]);
+            // The step checked the privilege; a revert needs none.
+            let cascade = !self.reverting;
+            self.e.remove_records(self.host, table, &[r], cascade);
         }
         Ok(())
     }

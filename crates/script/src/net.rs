@@ -102,7 +102,7 @@ mod native {
                         None => String::new(),
                     };
                     let file = host.window().host.file_name.clone();
-                    let (code, out, msg) = dataapi::execute(host, &file, &req);
+                    let (code, out, msg) = dataapi::execute(self, host, &file, &req);
                     self.deliver(host, frame, s, Value::text(out), s.options & SELECT != 0)?;
                     if code != 0 {
                         self.step_detail = msg;

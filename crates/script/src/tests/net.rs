@@ -1282,3 +1282,34 @@ fn data_api_keeps_to_the_privileges() {
     assert_eq!((code, h.h.db.tables[1].records.len()), (0, 1));
     assert_eq!(h.h.win.found, [0, 1, 2]);
 }
+
+/// A delete that moves the records after it keeps the open one: Revert
+/// Record puts its own values back, not over the next record.
+#[test]
+fn open_record_follows_a_delete() {
+    let mut h = data_host("open-follows");
+    h.h.win.current = 2;
+    let mut e = Engine::new(Vec::new());
+    set_global(
+        &mut e,
+        "$$req",
+        r#"{"action":"delete","layouts":"People","recordId":"1"}"#,
+    );
+    e.scripts = vec![script(
+        1,
+        vec![
+            set_field(CITY, "\"Lyon\""),
+            st(DATA_API, 0x1000, 0, None, Some("$$out"), &["$$req"]),
+            super::steps::exit_c(&h.h, "Get ( RecordOpenState ) & People::Name"),
+        ],
+    )];
+    let o = e.perform(&mut h, 1, None);
+    assert_eq!(o.result.to_text(), "2Cid", "{}", g(&e, "$$out"));
+    e.scripts[0].steps = vec![plain(id::REVERT_RECORD)];
+    assert_eq!(e.perform(&mut h, 1, None).last_error, 0);
+    let cities: Vec<_> = (h.h.db.tables[0].records.iter())
+        .map(|r| (&*r.values[&NAME], &*r.values[&CITY]))
+        .collect();
+    assert_eq!(cities, [("Bob", "Oslo"), ("Cid", "Rome"), ("Dee", "Paris")]);
+    assert_eq!((&h.h.win.found[..], h.h.win.current), (&[0, 1, 2][..], 1));
+}

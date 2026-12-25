@@ -5648,7 +5648,7 @@ fn typing_keeps_the_edit_right_until_the_commit() {
         custom_functions: Vec::new(),
     };
     let name = db.table(t).unwrap().name.clone();
-    let src = format!("Length ( {name}::TS ) > 5");
+    let src = format!("Year ( {name}::TS ) > 2000");
     let mut a = TableAccess {
         access: RecordAccess {
             edit: Level::Limited,

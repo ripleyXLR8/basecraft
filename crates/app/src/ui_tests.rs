@@ -4772,6 +4772,52 @@ fn open_files_are_not_replaced() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A commit cut after some of its pages, through the app's open path: the
+/// file opens without a message on the state before the commit, is whole on
+/// the disk again, and its journal is gone.
+#[test]
+fn a_cut_commit_is_undone_at_opening() {
+    use fmstore::session::{FileIo, PageIo, Session, journal_path};
+    use std::io;
+    struct Cut(FileIo, usize);
+    impl PageIo for Cut {
+        fn read_all(&mut self) -> io::Result<Vec<u8>> {
+            self.0.read_all()
+        }
+        fn write_page(&mut self, n: u32, page: &[u8]) -> io::Result<()> {
+            self.1 = self.1.checked_sub(1).ok_or(io::ErrorKind::Other)?;
+            self.0.write_page(n, page)
+        }
+        fn set_page_count(&mut self, _: usize) -> io::Result<()> {
+            Err(io::ErrorKind::Other.into())
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_journal(&mut self, journal: &[u8]) -> io::Result<()> {
+            self.0.write_journal(journal)
+        }
+    }
+    let (dir, p, bytes) = shop_on_disk("cut_commit");
+    let mut s = Session::open(Cut(FileIo::open(&p).unwrap(), 3)).unwrap();
+    let r = s.commit(|f| {
+        for page in f.chunks_mut(4096).skip(2) {
+            page[0x30] ^= 1;
+        }
+        Ok::<_, ()>(())
+    });
+    assert!(r.is_err());
+    drop(s);
+    assert!(std::fs::read(&p).unwrap() != bytes && journal_path(&p).exists());
+    let mut app = App::default();
+    app.open_path(&p);
+    assert!(app.doc.is_some() && app.messages.is_empty() && app.error.is_none());
+    assert!(std::fs::read(&p).unwrap() == bytes);
+    assert!(!journal_path(&p).exists());
+    drop(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// STO-05 v1.1 §2.4.2 through the app's open path: a crashed file is
 /// checked and logged and opens silently; its clean close writes `AC`
 /// (T09); a read-only one is never written (T12); a damaged one is not

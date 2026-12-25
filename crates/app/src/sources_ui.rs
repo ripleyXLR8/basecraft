@@ -108,7 +108,7 @@ pub(crate) fn source_path(bytes: &[u8], dir: Option<&Path>, id: u32) -> Result<P
 
 /// [`source_path`]'s file, read; `None` when missing or not readable.
 pub(crate) fn source_file(bytes: &[u8], dir: Option<&Path>, id: u32) -> Option<fmp12::File> {
-    let b = std::fs::read(source_path(bytes, dir, id).ok()?).ok()?;
+    let b = fmstore::session::read_path(source_path(bytes, dir, id).ok()?).ok()?;
     fmp12::File::from_bytes(b).ok()
 }
 

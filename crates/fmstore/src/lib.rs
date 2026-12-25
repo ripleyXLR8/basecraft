@@ -102,6 +102,7 @@ pub mod found;
 pub mod header;
 pub mod icons;
 pub mod index;
+mod journal;
 pub mod labels;
 pub mod layouts;
 pub mod locale_data;

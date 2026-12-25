@@ -663,7 +663,7 @@ impl App {
             for src in wanted {
                 let dir = d.path.as_deref().and_then(std::path::Path::parent);
                 let file = match dlg.new_sources.iter().find(|n| n.0 == src) {
-                    Some(n) => std::fs::read(&n.3)
+                    Some(n) => fmstore::session::read_path(&n.3)
                         .ok()
                         .and_then(|b| fmp12::File::from_bytes(b).ok()),
                     None => crate::sources_ui::source_file(d.file.bytes(), dir, src),

@@ -322,7 +322,7 @@ impl App {
             // Not readable now (being written, or gone): what was read
             // stays, and is not written over it.
             s.stamp = Some(stamp(&s.path).unwrap_or((std::time::UNIX_EPOCH, 0)));
-            let file = std::fs::read(&s.path)
+            let file = fmstore::session::read_path(&s.path)
                 .ok()
                 .and_then(|b| fmp12::File::from_bytes(b).ok());
             let Some(file) = file else { continue };
@@ -444,7 +444,7 @@ impl App {
         let name = path
             .file_stem()
             .map_or(String::new(), |s| s.to_string_lossy().into_owned());
-        let file = std::fs::read(path)
+        let file = fmstore::session::read_path(path)
             .ok()
             .filter(|b| !fmp12::ear::is_encrypted(b))
             .and_then(|b| fmp12::File::from_bytes(b).ok());

@@ -1217,7 +1217,7 @@ impl App {
         )) else {
             return;
         };
-        match std::fs::read(&p) {
+        match fmstore::session::read_path(&p) {
             Ok(b) => {
                 let name = p
                     .file_name()

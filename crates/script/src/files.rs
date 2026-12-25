@@ -170,7 +170,7 @@ impl Disk {
 
     pub fn read(&self, fm: &str) -> Result<Vec<u8>, u32> {
         let (p, _) = self.path(fm)?;
-        std::fs::read(p).map_err(|_| FILE_MISSING)
+        fmstore::session::read_path(p).map_err(|_| FILE_MISSING)
     }
 
     /// A folder import's source (IO-06): 100 missing, 708 none of the kind.

@@ -124,6 +124,16 @@ type Requests = Vec<(BTreeMap<u32, String>, bool)>;
 /// One sort key of the dialog: field and order.
 type Key = (u32, SortOrder);
 
+/// A table's last sort by the user (Sort Records dialog, a Table view
+/// header): its keys, « trier les enregistrements vierges en dernier »,
+/// and « Conserver l'ordre de tri » (applied again after a commit).
+#[derive(Clone, Default)]
+pub struct Kept {
+    keys: Vec<Key>,
+    blank_last: bool,
+    pub(crate) keep: bool,
+}
+
 pub struct SortDialog {
     pub order: Vec<Key>,
     /// Field picked in the left list, key picked in the right one.
@@ -244,13 +254,6 @@ pub struct Dialogs {
     /// The finds of the open file, read once per version of its bytes
     /// (the menu bar is built every frame).
     finds_cache: std::cell::RefCell<Option<((usize, usize), sf::Finds)>>,
-    /// Last sort (Sort Records dialog, a Table view header), re-applied
-    /// when "keep records in sorted order" is on; the table sorted;
-    /// « trier les enregistrements vierges en dernier ».
-    sort_keys: Vec<Key>,
-    sort_table: Option<u32>,
-    blank_last: bool,
-    keep_sorted: bool,
     /// Values of the current record before its first change (Revert).
     snapshot: Option<(u32, usize, engine::Record)>,
     /// The Sort dialog a script opened was closed: OK or not.
@@ -917,23 +920,18 @@ impl App {
         if !for_script && !self.commit() {
             return;
         }
-        // Another table's sort is not this one's previous sort.
-        let same = self.m5.sort_table.is_some() && self.m5.sort_table == self.table();
-        let order = if same {
-            self.m5.sort_keys.clone()
-        } else {
-            Vec::new()
-        };
+        let kept = self.table().and_then(|t| self.kept_sorts.get(&t));
+        let kept = kept.cloned().unwrap_or_default();
         self.m5.sort = Some(SortDialog {
             pick: None,
             sel: None,
             kind: SortOrder::Ascending,
             // Checked until a sort says otherwise, as FileMaker opens it.
-            keep: self.m5.keep_sorted || order.is_empty(),
+            keep: kept.keep || kept.keys.is_empty(),
             for_script,
             table_fields: false,
-            blank_last: same && self.m5.blank_last,
-            order,
+            blank_last: kept.blank_last,
+            order: kept.keys,
         });
     }
 
@@ -950,35 +948,34 @@ impl App {
     }
 
     /// Sorts by `keys`, which the kept sort and the dialog then use.
-    pub(crate) fn sort_records(&mut self, keys: Vec<Key>, blank_last: bool) {
-        self.m5.sort_table = self.table();
-        self.m5.blank_last = blank_last;
-        self.apply_sort(&keys);
-        self.m5.sort_keys = keys;
+    pub(crate) fn sort_records(&mut self, keys: Vec<Key>, blank_last: bool, keep: bool) {
+        let Some(t) = self.table() else { return };
+        self.apply_sort(&keys, blank_last);
+        let kept = Kept {
+            keys,
+            blank_last,
+            keep,
+        };
+        self.kept_sorts.insert(t, kept);
     }
 
     /// FND-04 §2.8 « Conserver l'ordre de tri »: after a commit the found
     /// set is sorted again, while it still is the one that was sorted (not
-    /// after a find, Show All, a script's sort or in another table).
+    /// after a find, Show All or a script's sort).
     pub(crate) fn keep_sort(&mut self) {
-        let keys = &self.m5.sort_keys;
-        if self.m5.keep_sorted
-            && !keys.is_empty()
-            && self.m5.sort_table == self.table()
-            && self
-                .current_sort()
-                .iter()
-                .map(|k| k.0)
-                .eq(keys.iter().map(|k| k.0))
-        {
-            let keys = keys.clone();
-            self.apply_sort(&keys);
+        let kept = self.table().and_then(|t| self.kept_sorts.get(&t));
+        let Some(k) = kept.filter(|k| k.keep && !k.keys.is_empty()).cloned() else {
+            return;
+        };
+        let now = self.current_sort().iter().map(|k| k.0);
+        if now.eq(k.keys.iter().map(|k| k.0)) {
+            self.apply_sort(&k.keys, k.blank_last);
         }
     }
 
     /// Sorts the found set by `keys` (fields of the current table); the
     /// current record stays current (FND-04 §2.1).
-    fn apply_sort(&mut self, keys: &[Key]) {
+    fn apply_sort(&mut self, keys: &[Key], blank_last: bool) {
         let Some(tb) = self.table() else { return };
         let Some(to) = self
             .doc
@@ -1003,7 +1000,7 @@ impl App {
         let current = self.current_record();
         let mut found = self.found(tb).clone();
         if let Some(d) = &self.doc {
-            script::sort(&d.db, to, &mut found, &refs, self.m5.blank_last);
+            script::sort(&d.db, to, &mut found, &refs, blank_last);
         }
         let at = found.iter().position(|r| Some(*r) == current);
         self.found.insert(tb, found);
@@ -1130,8 +1127,7 @@ impl App {
             self.unsort();
         }
         if let Some(keys) = result {
-            self.m5.keep_sorted = st.keep;
-            self.sort_records(keys, st.blank_last);
+            self.sort_records(keys, st.blank_last, st.keep);
         }
     }
 

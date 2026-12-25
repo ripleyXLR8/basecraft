@@ -985,6 +985,7 @@ impl Engine {
                 w.found = found;
                 w.current = 0;
                 w.sorted = true;
+                w.sorted_now = true;
                 w.sort = fields;
                 Ok(Flow::Next)
             })(),

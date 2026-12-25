@@ -110,6 +110,8 @@ pub struct Window {
     /// Fields of the layout's table the found set is sorted by, in order
     /// (GetSummary needs its break field among them); empty when unsorted.
     pub sort: Vec<u32>,
+    /// A script sorted the found set since the host last read the window.
+    pub sorted_now: bool,
     /// Find requests (Find mode) and the current one.
     pub requests: Vec<Request>,
     pub current_request: usize,
@@ -233,6 +235,7 @@ impl Default for Window {
             current: 0,
             sorted: false,
             sort: Vec::new(),
+            sorted_now: false,
             requests: Vec::new(),
             current_request: 0,
             name: String::new(),
@@ -3039,6 +3042,7 @@ impl Engine {
                     w.found = found;
                     w.current = 0;
                     w.sorted = true;
+                    w.sorted_now = true;
                     w.sort = fields;
                 }
                 // With dialog: the Sort Records dialog, on the stored order.

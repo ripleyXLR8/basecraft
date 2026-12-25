@@ -92,7 +92,9 @@ impl App {
             Order::Ascending => fmp12::scripts::SortOrder::Ascending,
             Order::Descending => fmp12::scripts::SortOrder::Descending,
         };
-        self.sort_records(vec![(f, o)], false);
+        let kept = self.table().and_then(|t| self.kept_sorts.get(&t));
+        let keep = kept.is_some_and(|k| k.keep);
+        self.sort_records(vec![(f, o)], false, keep);
         self.views.sorted_by = Some((f, order));
     }
 

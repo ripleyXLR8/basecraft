@@ -450,6 +450,10 @@ mod tests {
             false,
         );
         assert_eq!(all, [2, 0, 1, 3, 4]);
+        // §2.2: without a pet, last in ascending order too.
+        let up = fmfind::sort::Order::Ascending;
+        sort_from(&db, T, &mut all, &[(pet, up)], true);
+        assert_eq!(all, [0, 2, 1, 3, 4]);
     }
 
     #[test]

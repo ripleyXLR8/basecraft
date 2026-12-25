@@ -576,8 +576,9 @@ pub struct Dialogs {
     /// opened: they are committed and reverted with it.
     pub lines: Vec<Line>,
     /// Portals scrolled: by layout, portal object and list row, the
-    /// parent record and the rows scrolled past.
-    pub portal_scroll: BTreeMap<(u32, u64, usize), (Option<usize>, f32)>,
+    /// parent record, the rows scrolled past, and the rows to scroll to
+    /// once the field being edited in it is left.
+    pub portal_scroll: BTreeMap<(u32, u64, usize), (Option<usize>, f32, Option<f32>)>,
 }
 
 /// A related record of [`Dialogs::lines`]: its table, its id, and its
@@ -2163,7 +2164,7 @@ impl App {
                 wpf::select_all(ui, find);
                 st.focused = true;
             }
-            wpf::text_box(
+            let what = wpf::text_box(
                 ui,
                 at(o, [101.0, 43.0, 306.0, 22.0]),
                 &mut st.q.find,
@@ -2172,13 +2173,21 @@ impl App {
             );
             let with = t("Replace with:");
             wpf::text(ui, o, 11.0, 76.0, with, INK);
-            wpf::text_box(
+            let by = wpf::text_box(
                 ui,
                 at(o, [101.0, 72.0, 306.0, 22.0]),
                 &mut st.q.replace,
                 with,
                 true,
             );
+            // Enter in either box is Find Next. (The default button does
+            // it only in an OS window of its own: this dialog, not modal,
+            // may be drawn in the layout's.)
+            if (what.lost_focus() || by.lost_focus())
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                act = Some(0);
+            }
             wpf::text(ui, o, 11.0, 104.0, t("Direction:"), INK);
             let name = |d| match d {
                 Direction::Forward => t("Forward"),

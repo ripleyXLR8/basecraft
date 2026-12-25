@@ -44,6 +44,8 @@ fn bills(n: usize, lines: usize, rows: u32) -> App {
     let item = db.add_field(&mut file, l, &item).unwrap();
     let qty = FieldSpec::new("Qty", DataType::Number);
     let qty = db.add_field(&mut file, l, &qty).unwrap();
+    let quand = FieldSpec::new("Quand", DataType::Timestamp);
+    db.add_field(&mut file, l, &quand).unwrap();
     // A serial given on commit has no Manage Database option yet.
     let mut spec = sf::NewField::standard(sf::DataType::Number);
     spec.options = Options::PLAIN
@@ -227,7 +229,16 @@ fn sees(h: &Harness<'_, App>, s: &str) -> bool {
 
 /// Records › Sort Records… on `field`, the options as they are.
 fn sort(h: &mut Harness<'_, App>, field: &str) {
+    sort_with(h, field, None);
+}
+
+/// The same, a check box of the dialog clicked.
+fn sort_with(h: &mut Harness<'_, App>, field: &str, check: Option<&'static str>) {
     ctrl(h, Key::S);
+    if let Some(c) = check {
+        h.get_by_label(browse::t(c)).click();
+        h.run_steps(2);
+    }
     h.get_by_label(browse::t("Clear All")).click();
     h.run_steps(2);
     let at = h.query_all_by_label(field).last().unwrap().rect().center();
@@ -658,4 +669,237 @@ fn export_order_list_scrolls() {
     press(&mut h, at);
     h.run_steps(3);
     assert!(row(&h).is_none(), "taken out");
+}
+
+/// A shortcut typed in a field of one of two windows acts in that one.
+#[test]
+fn shortcuts_act_in_the_window_they_are_typed_in() {
+    let mut h = run(no_portal(bills(3, 0, 1)));
+    menu(&mut h, tr("Window"), tr("New Window"));
+    let second = h.state().front_name();
+    assert_ne!(second, "Bills");
+    enter(&mut h, 100, 0);
+    retype(&mut h, "Two");
+    ctrl(&mut h, Key::N);
+    assert_eq!(values(&h, "Bills", "Nom"), ["Two", "B2", "B3", ""]);
+    assert_eq!(h.state().front_name(), second);
+    assert_eq!(shown(&mut h).1, "", "the new record, in this window");
+    let current = |h: &Harness<'_, App>| h.state().engine.as_ref().unwrap().windows[0].current;
+    assert_eq!(current(&h), 0, "the other one stays");
+    // On the desktop every window takes the keys: a shortcut held for a
+    // window is not another's.
+    let ev = egui::Event::Key {
+        key: Key::N,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: M::COMMAND,
+    };
+    h.state_mut().edits.held = Some((99, vec![ev]));
+    h.run_steps(3);
+    assert_eq!(values(&h, "Bills", "Nom").len(), 4);
+    assert!(h.state_mut().edits.held.take().is_some());
+    // Ctrl+W closes the window typed in.
+    enter(&mut h, 101, 0);
+    retype(&mut h, "Nice");
+    ctrl(&mut h, Key::W);
+    assert_eq!(h.state().window_names(), ["Bills"]);
+    assert_eq!(values(&h, "Bills", "Ville")[3], "Nice");
+}
+
+/// Tab passes a container and enters an empty portal's creation row; a
+/// field that did not take the focus never costs a later shortcut.
+#[test]
+fn tab_towards_a_field_that_cannot_be_entered() {
+    let mut app = bills(2, 0, 1);
+    let d = app.doc.as_mut().unwrap();
+    let t = d.db.tables.iter_mut().find(|t| t.name == "Bills").unwrap();
+    let ville = t.fields.iter_mut().find(|f| f.name == "Ville").unwrap();
+    ville.data_type = DataType::Container;
+    let mut h = run(app);
+    enter(&mut h, 100, 0);
+    key(&mut h, Key::Tab);
+    typed(&mut h, "1/31/2024");
+    assert_eq!(values(&h, "Bills", "Ne")[0], "1/31/2024", "Ville passed");
+    key(&mut h, Key::Tab);
+    key(&mut h, Key::Tab);
+    typed(&mut h, "Pen");
+    assert_eq!(values(&h, "Lines", "Item"), ["Pen"], "the creation row");
+    // A focus nobody took.
+    enter(&mut h, 100, 0);
+    retype(&mut h, "One");
+    h.ctx
+        .data_mut(|d| d.insert_temp(crate::objects::focus_id(), 999u64));
+    ctrl(&mut h, Key::N);
+    assert_eq!(values(&h, "Bills", "Nom"), ["One", "B2", ""]);
+}
+
+/// Scrolling a portal while an entry in it is refused: its row stays, and
+/// OK goes back to it.
+#[test]
+fn scrolling_does_not_leave_a_refused_entry() {
+    let mut app = bills(1, 4, 2);
+    let li = app.layout;
+    let d = app.doc.as_mut().unwrap();
+    let lines = d.db.tables.iter().find(|t| t.name == "Lines").unwrap();
+    let quand = lines.field_by_name("Quand").unwrap().id;
+    for o in &mut d.layouts[li].objects {
+        match o.id {
+            110 => o.portal_flags = portal_flags::SCROLL_BAR,
+            112 => o.field.as_mut().unwrap().1 = u64::from(quand),
+            _ => {}
+        }
+    }
+    let mut h = run(app);
+    enter(&mut h, 112, 0);
+    typed(&mut h, "1/31/2024");
+    let at = h
+        .get_all_by_role(Role::TextInput)
+        .find(|n| n.accesskit_node().is_focused());
+    let at = at.unwrap().rect().center();
+    wheel(&mut h, at, -400.0);
+    assert!(sees(&h, "must be a valid timestamp"));
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    // The same row's field.
+    enter(&mut h, 112, 0);
+    h.key_press(Key::End);
+    h.run_steps(1);
+    typed(&mut h, " 10:00 AM");
+    wheel(&mut h, at, -400.0);
+    assert_eq!(values(&h, "Lines", "Quand")[0], "1/31/2024 10:00 AM");
+    // Accepted: scrolled now.
+    enter(&mut h, 111, 1);
+    typed(&mut h, "Fifth");
+    assert_eq!(values(&h, "Lines", "Item").len(), 5);
+}
+
+/// OnObjectExit's False in a portal's second row: the insertion point
+/// goes back to that row.
+#[test]
+fn a_kept_portal_field_stays_in_its_row() {
+    use crate::trigger_tests::{on_object, script, trigger};
+    let mut app = bills(1, 3, 3);
+    script(&mut app, 90, "exited", "1", Some("0"));
+    on_object(&mut app, 111, trigger(event::OBJECT_EXIT, 90));
+    let mut h = run(app);
+    enter(&mut h, 111, 1);
+    retype(&mut h, "Pen");
+    key(&mut h, Key::Tab);
+    retype(&mut h, "Ink");
+    assert_eq!(values(&h, "Lines", "Item"), ["L1", "Ink", "L3"]);
+    // It drops a shortcut too.
+    ctrl(&mut h, Key::N);
+    assert_eq!(values(&h, "Bills", "Nom").len(), 1);
+}
+
+/// Enter in « Find what » is Find Next.
+#[test]
+fn enter_finds_next() {
+    let mut h = run(bills(3, 0, 1));
+    h.key_press_modifiers(M::COMMAND | M::SHIFT, Key::F);
+    h.run_steps(4);
+    typed(&mut h, "B3");
+    key(&mut h, Key::Enter);
+    assert_eq!(shown(&mut h).1, "B3");
+}
+
+/// FND-04 §2.8: the sort kept is not applied over a script's of the same
+/// field, the other way round.
+#[test]
+fn a_scripts_sort_is_not_undone() {
+    use fmp12::scripts::{FieldRef, SortOrder, Step, StepParams, id};
+    let mut h = run(bills(3, 0, 1));
+    sort(&mut h, "Ville");
+    assert_eq!(shown(&mut h).0, ["B3", "B2", "B1"]);
+    let d = h.state().doc.as_ref().unwrap();
+    let to = d.db.occurrences.iter().find(|o| o.name == "Bills").unwrap();
+    let t = d.db.table(to.base_table).unwrap();
+    let field = FieldRef {
+        to: to.id,
+        field: t.field_by_name("Ville").unwrap().id,
+        repetition: 1,
+    };
+    let mut step = Step::new(id::SORT);
+    step.params = StepParams::Sort {
+        dialog: false,
+        restore: true,
+        keys: vec![(field, SortOrder::Descending)],
+    };
+    h.state_mut()
+        .start_run(false, |e, x| e.start_step(x, &step));
+    h.run_steps(3);
+    assert_eq!(shown(&mut h).0, ["B1", "B2", "B3"]);
+    enter(&mut h, 102, 0);
+    typed(&mut h, "1/31/2024");
+    ctrl(&mut h, Key::ArrowDown);
+    assert_eq!(shown(&mut h).0, ["B1", "B2", "B3"]);
+}
+
+/// FND-04 §2.1, §2.8: each table, in each window, keeps its own sort.
+#[test]
+fn each_table_and_window_keeps_its_sort() {
+    let mut app = bills(3, 2, 1);
+    let d = app.doc.as_mut().unwrap();
+    let lines = d.db.occurrences.iter().find(|o| o.name == "Lines").unwrap();
+    let mut l = d.layouts[app.layout].clone();
+    l.id = 900;
+    l.name = "Only lines".into();
+    l.table_occurrence = 0x104000 | u64::from(lines.id);
+    l.objects.retain(|o| matches!(o.id, 111 | 112));
+    l.objects.iter_mut().for_each(|o| o.parent = None);
+    d.layouts.push(l);
+    let (bills, last) = (app.layout, d.layouts.len() - 1);
+    let mut h = run(app);
+    sort(&mut h, "Ville");
+    h.state_mut().go_to_layout(last);
+    h.run_steps(3);
+    sort(&mut h, "Item");
+    h.state_mut().go_to_layout(bills);
+    h.run_steps(3);
+    let moved = |h: &mut Harness<'_, App>, ville: &str, want: [&str; 3]| {
+        enter(h, 101, 0);
+        retype(h, ville);
+        ctrl(h, Key::ArrowDown);
+        assert_eq!(shown(h).0, want, "{ville}");
+    };
+    // B1, the current record, was the last.
+    moved(&mut h, "V0", ["B1", "B3", "B2"]);
+    // Another window, sorted by another field.
+    menu(&mut h, tr("Window"), tr("New Window"));
+    let t = h.state().doc.as_ref().unwrap().db.tables[0].clone();
+    let nom = t.field_by_name("Nom").unwrap().id;
+    h.state_mut().sort_by(nom, Order::Ascending);
+    h.run_steps(3);
+    assert_eq!(shown(&mut h).0, ["B1", "B2", "B3"]);
+    h.state_mut().select_window("Bills");
+    h.run_steps(3);
+    assert_eq!(shown(&mut h).0, ["B1", "B3", "B2"]);
+    // Behind the other window's frame: typed by hand here.
+    let a = h.state_mut();
+    let t = a.table().unwrap();
+    a.current.insert(t, 0);
+    let r = a.current_record().unwrap();
+    a.editing = Some((t, r));
+    let db = &mut a.doc.as_mut().unwrap().db;
+    let ville = db.table(t).unwrap().field_by_name("Ville").unwrap().id;
+    db.set_values(t, r, &[(ville, "V8".into())]);
+    assert!(a.commit());
+    assert_eq!(shown(&mut h).0, ["B3", "B2", "B1"]);
+}
+
+/// FND-04 §2.2: « Sort empty records last in ascending order ».
+#[test]
+fn empty_values_sort_last_when_asked() {
+    let mut app = bills(3, 0, 1);
+    let d = app.doc.as_mut().unwrap();
+    let t = d.db.tables.iter().find(|t| t.name == "Bills").unwrap();
+    let (id, ville) = (t.id, t.field_by_name("Ville").unwrap().id);
+    d.db.set_values(id, 1, &[(ville, String::new())]);
+    let mut h = run(app);
+    sort(&mut h, "Ville");
+    assert_eq!(shown(&mut h).0, ["B2", "B3", "B1"]);
+    let last = "Sort empty records last in ascending order";
+    sort_with(&mut h, "Ville", Some(last));
+    assert_eq!(shown(&mut h).0, ["B3", "B1", "B2"]);
 }

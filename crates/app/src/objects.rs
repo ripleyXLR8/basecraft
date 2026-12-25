@@ -39,6 +39,14 @@ pub fn focus_row_id() -> egui::Id {
     egui::Id::NULL.with("basecraft_tab_focus_row")
 }
 
+/// Field `o` takes (or loses) the focus asked for with [`focus_id`].
+pub fn focus_taken(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<u64>(focus_id());
+        d.remove::<usize>(focus_row_id());
+    });
+}
+
 /// A match to select (APP-12 §2.3): (field object, record index, char
 /// range start, end), read by the field editor, which takes the keyboard.
 pub fn select_id() -> egui::Id {
@@ -525,12 +533,13 @@ pub fn segment_highlight(painter: &egui::Painter, l: &Layout, o: &LayoutObject, 
 /// *Retour* moves on with Return too, while it has the keyboard focus.
 /// egui has one Enter key: the keypad's *Entrée* (`FO_NEXT_ENTER`) is not
 /// told apart, so that option has no effect here.
+/// Whether a field was given the focus.
 pub fn tab_navigation(
     ui: &egui::Ui,
     l: &Layout,
     st: &mut State,
     hidden: impl Fn(&LayoutObject) -> bool,
-) {
+) -> bool {
     use fmp12::layouts::field_flags as ff;
     let (tab, ret, back) = ui.input(|i| {
         (
@@ -548,7 +557,7 @@ pub fn tab_navigation(
         tab && flags(c) & ff::FO_NEXT_TAB != 0
             || ret && flags(c) & ff::FO_NEXT_RETURN != 0 && editing()
     }) else {
-        return;
+        return false;
     };
     // The editors drawn after this would take Return as their own.
     if ret {
@@ -564,7 +573,7 @@ pub fn tab_navigation(
         })
         .collect();
     let Some(i) = order.iter().position(|x| *x == cur) else {
-        return;
+        return false;
     };
     let n = order.len();
     let next = if back {
@@ -595,6 +604,7 @@ pub fn tab_navigation(
     // next widget (pending for the focused editor, drawn after) dropped.
     ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
     st.focus = Some(next);
+    true
 }
 
 #[cfg(test)]

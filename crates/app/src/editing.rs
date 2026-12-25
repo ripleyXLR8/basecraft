@@ -67,8 +67,9 @@ pub struct State {
     /// scripts' step 45 while they run).
     pub undo: script::FieldHistory,
     /// A shortcut kept for the next frame, the field being ended first
-    /// ([`App::end_field_first`]).
-    held: Vec<egui::Event>,
+    /// ([`App::end_field_first`]), and its window ([`script::Window::id`]).
+    /// Dropped when a trigger's False keeps the field.
+    pub held: Option<(u32, Vec<egui::Event>)>,
     /// APP-04 §2.3: the layout history kept over a trip to Browse mode
     /// (layout id, history).
     pub layout: Option<(u32, crate::design::LayoutUndo)>,
@@ -154,8 +155,8 @@ impl App {
     /// A shortcut that leaves the record or its mode while a field is
     /// being edited: the field is left first, as Tab leaves it (its text
     /// read, lookups, a refusal), and the shortcut acts on the next frame.
-    /// `keys`: this window takes the keyboard. A field that kept the focus
-    /// (refused, or its triggers' False) drops the shortcut.
+    /// `keys`: this window takes the keyboard. A refused entry drops the
+    /// shortcut.
     pub(crate) fn end_field_first(&mut self, ctx: &egui::Context, keys: bool) {
         use egui::{Event, Key, Modifiers as M};
         const LEAVE: [Key; 13] = [
@@ -173,12 +174,13 @@ impl App {
             Key::ArrowUp,
             Key::ArrowDown,
         ];
-        let held = std::mem::take(&mut self.edits.held);
-        let back = ctx.data(|d| {
-            d.get_temp::<u64>(crate::objects::focus_id()).is_some()
-                || d.get_temp::<crate::Refused>(crate::refused_id()).is_some()
-        });
-        if keys && !back {
+        // Only in the window it was typed in: every window of the file is
+        // drawn through here.
+        let window = self.win.id;
+        if let Some((_, held)) = self.edits.held.take_if(|h| h.0 == window)
+            && keys
+            && !crate::entry_refused(ctx)
+        {
             ctx.input_mut(|i| i.events.extend(held));
         }
         if !keys || self.mode() != Mode::Browse || self.active.is_some() {
@@ -194,13 +196,15 @@ impl App {
             matches!(e, Event::Key { key, pressed: true, modifiers, .. }
                 if LEAVE.contains(key) && modifiers.matches_exact(M::COMMAND))
         };
-        ctx.input_mut(|i| {
+        let held: Vec<Event> = ctx.input_mut(|i| {
             let (held, rest) = std::mem::take(&mut i.events).into_iter().partition(leaves);
-            (self.edits.held, i.events) = (held, rest);
+            i.events = rest;
+            held
         });
-        if self.edits.held.is_empty() {
+        if held.is_empty() {
             return;
         }
+        self.edits.held = Some((window, held));
         ctx.request_repaint();
         // Text typed in this very frame goes into the field first.
         if !ctx.input(|i| {

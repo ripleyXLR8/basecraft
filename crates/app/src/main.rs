@@ -267,6 +267,8 @@ struct App {
     /// Sort last applied to each table's found set, read through
     /// [`App::current_sort`] (sub-summaries, exports).
     last_sort: BTreeMap<u32, Vec<(u32, Order)>>,
+    /// The user's last sort of each table: the Sort dialog opens on it.
+    kept_sorts: BTreeMap<u32, browse::Kept>,
     /// Preview mode: current page and page count.
     page: usize,
     pages: usize,
@@ -1437,9 +1439,15 @@ impl App {
         let (raised, closed) = (host.raised, host.closed);
         d.db.windows.portal_row = None;
         self.engine = Some(engine);
+        // New Window: the window left behind keeps its sorts.
+        if window.id != self.win.id {
+            self.leave_sorts();
+        }
+        let d = self.doc.as_ref()?;
         self.view = window.view;
         (self.page, self.pages) = (window.page, window.pages);
         self.win = window.clone();
+        let sorted_now = std::mem::take(&mut self.win.sorted_now);
         if let Some(i) = d.layouts.iter().position(|l| l.id == window.layout) {
             self.layout = i;
         }
@@ -1474,6 +1482,10 @@ impl App {
             // LAY-12 §2.4: the script's sort is the found set's
             // (sub-summaries in List view and Preview).
             let last = self.last_sort.entry(t2).or_default();
+            if sorted_now {
+                // Its order is the script's, not the one the user kept.
+                self.kept_sorts.remove(&t2);
+            }
             if !window.sorted {
                 last.clear();
             } else if last.iter().map(|k| k.0).ne(window.sort.iter().copied()) {
@@ -2648,16 +2660,18 @@ impl App {
         }
         let tabs_before = self.tabs.clone();
         let browse = mode == Mode::Browse;
+        let mut tabbed = false;
         if browse {
             let oc = objects::context(t, layout_to, record);
             let (tabs, open) = (&self.tabs, self.objs.popover);
-            objects::tab_navigation(ui, &layout, &mut self.objs, |o| {
+            tabbed = objects::tab_navigation(ui, &layout, &mut self.objs, |o| {
                 use fmstore::layouts::FieldEntry;
                 print::objects::hidden(&doc.db, o, oc)
                     || behind(o, tabs)
                     || objects::popover_of(&layout, o).is_some_and(|p| open != Some(p))
                     || o.button.is_some()
                     || FieldEntry::of(o.field_flags, false) == FieldEntry::ViewOnly
+                    || !tab_stop(doc, o, ancestors(o), (t, layout_to, record), &found)
             });
         }
         // The object list runs front to back: paint it in reverse (the open
@@ -2904,9 +2918,18 @@ impl App {
                         let all = related.len() + usize::from(creates.is_some());
                         let max = all.saturating_sub(skip + nrows) as f32;
                         let past = self.m8.portal_scroll.get(&key).copied();
-                        let mut past = past
+                        let (mut past, wanted) = past
                             .filter(|p| p.0 == rec || o.portal_flags & pf::NO_RESET != 0)
-                            .map_or(0.0, |p| p.1.min(max));
+                            .map_or((0.0, None), |p| (p.1.min(max), p.2));
+                        // The field edited in it was left for this scroll,
+                        // unless its entry was refused or a trigger kept it.
+                        let refused = entry_refused(ui.ctx());
+                        let focus = objects::focus_id();
+                        let kept = refused || ui.data(|d| d.get_temp::<u64>(focus)).is_some();
+                        if let Some(to) = wanted.filter(|_| !kept) {
+                            past = to.min(max);
+                        }
+                        let mut wanted = None;
                         skip += past.round() as usize;
                         // The empty last row of a relationship that creates
                         // records: typing in it creates one.
@@ -2924,19 +2947,22 @@ impl App {
                         if mode == Mode::Browse && o.portal_flags & pf::SCROLL_BAR != 0 {
                             let by = portal_scrolled(ui, o.id, r, rows_right, row_h as f32, max);
                             let to = (past + by).clamp(0.0, max);
-                            if to != past {
+                            if to != past && !refused {
                                 // The field being edited in it is left first,
-                                // this frame, before its row goes.
+                                // this frame; its row goes on the next.
                                 if let Some(f) = toolbar::last_focus(ui.ctx())
                                     && f.record.is_some_and(|x| x.0 == ptable)
+                                    && ui.memory(|m| m.has_focus(f.id))
                                 {
                                     ui.memory_mut(|m| m.surrender_focus(f.id));
+                                    wanted = Some(to);
+                                } else {
+                                    past = to;
                                 }
                                 ui.ctx().request_repaint();
-                                past = to;
                             }
                         }
-                        self.m8.portal_scroll.insert(key, (rec, past));
+                        self.m8.portal_scroll.insert(key, (rec, past, wanted));
                         let painter = painter.with_clip_rect(Rect::from_x_y_ranges(
                             r.left()..=rows_right,
                             r.y_range(),
@@ -2984,6 +3010,7 @@ impl App {
                                             &looks[ci],
                                             child_rect(c),
                                             (o.id, layout_to, from, pto),
+                                            related.is_empty(),
                                         );
                                         match made {
                                             Some(true) => self.dirty = true,
@@ -3196,6 +3223,10 @@ impl App {
                 ui.memory_mut(|m| m.surrender_focus(id));
             }
             self.commit();
+        }
+        // Tab's field did not take the focus: no later one has it.
+        if tabbed {
+            objects::focus_taken(ui.ctx());
         }
         if browse {
             objects::close_popover_on_click(ui, &mut self.objs);
@@ -3958,11 +3989,54 @@ fn portal_scrolled(ui: &egui::Ui, id: u64, r: Rect, rows_right: f32, row_h: f32,
     by
 }
 
+/// Whether Tab can give field `o` (its ancestors `anc`) the insertion
+/// point: [`draw_field`] draws an editor for it. A portal's field is
+/// judged on the first row, or is in the row that creates a record.
+fn tab_stop(
+    doc: &Doc,
+    o: &fmp12::layouts::LayoutObject,
+    anc: Vec<&fmp12::layouts::LayoutObject>,
+    (t, layout_to, record): (u32, u32, Option<usize>),
+    found: &[usize],
+) -> bool {
+    let Some((to, field, _)) = o.field else {
+        return false;
+    };
+    let portal = anc.iter().find(|a| a.kind == 9);
+    let owner = match (portal, portal.and_then(|p| p.portal), record) {
+        (None, ..) => owner_of(doc, o, t, layout_to, record),
+        (Some(p), Some((pto, ..)), Some(rec)) => {
+            let pto = (pto & 0xFFF) as u32;
+            let rows = portal_rows(doc, p, layout_to, rec, pto, found);
+            if rows.is_empty() {
+                return (to & 0xFFF) as u32 == pto
+                    && doc.db.creates_related(layout_to, pto).is_some();
+            }
+            doc.db.table_of(pto).map(|x| (x.id, rows.first().copied()))
+        }
+        _ => None,
+    };
+    let Some((t, Some(rec))) = owner else {
+        return false;
+    };
+    let field = field as u32;
+    let entered =
+        |f: &engine::Field| f.calc.is_none() && f.data_type != fmp12::schema::DataType::Container;
+    doc.db
+        .table(t)
+        .and_then(|x| x.field(field))
+        .is_some_and(entered)
+        && doc.db.can_see(t, rec, field)
+        && doc.db.can_edit_field(t, rec, field)
+}
+
 /// Field `c` in a portal's empty last row: typing in it creates the
 /// related record (its match fields set) holding the text, and moves the
 /// cursor into that record's field. `Some(true)` when a record was
 /// created, `Some(false)` when the relationship's match field cannot take
-/// the key (APP-07 P10), `None` when nothing was typed.
+/// the key (APP-07 P10), `None` when nothing was typed. `only`: the
+/// portal's only row, which Tab enters.
+#[allow(clippy::too_many_arguments)]
 fn new_portal_row(
     ui: &mut egui::Ui,
     doc: &mut Doc,
@@ -3970,10 +4044,15 @@ fn new_portal_row(
     lk: &Look,
     r: Rect,
     (portal, from, record, to): (u64, u32, usize, u32),
+    only: bool,
 ) -> Option<bool> {
     let (_, field, rep) = c.field.filter(|f| (f.0 & 0xFFF) as u32 == to)?;
     let field = field as u32;
     let id = ui.scope_id().with(("portal_new", portal, c.id));
+    if only && ui.data(|d| d.get_temp::<u64>(objects::focus_id())) == Some(c.id) {
+        objects::focus_taken(ui.ctx());
+        ui.memory_mut(|m| m.request_focus(id));
+    }
     let mut s = String::new();
     display::put_editor(ui, display::edit_rect(c, lk, r, &s), lk.edit(&mut s).id(id));
     if s.is_empty() {
@@ -4251,10 +4330,7 @@ fn draw_field(
                 )
             });
             if c.current && wanted == Some(o.id) && row.is_none_or(|r| r == rec) {
-                ui.ctx().data_mut(|d| {
-                    d.remove::<u64>(objects::focus_id());
-                    d.remove::<usize>(objects::focus_row_id());
-                });
+                objects::focus_taken(ui.ctx());
                 ui.memory_mut(|m| m.request_focus(edit_id));
             }
             // APP-12 §2.3: a Find/Replace match, selected in the field.
@@ -4727,17 +4803,19 @@ fn draw_field(
                             read = true;
                         }
                         if leaving.is_some() {
+                            // A portal's row, to go back to (`keep_field`).
+                            let row = Some(rec).filter(|_| (t, record) != (c.table, c.record));
                             // A modified field: OnObjectValidate (which can
                             // keep the focus in it), then OnObjectSave.
                             let m = egui::Id::NULL.with(("modified", t, rec, key));
                             if changed || ui.data(|d| d.get_temp::<bool>(m)).is_some() {
                                 let v = egui::Id::NULL.with(("bc_validate", o.id));
-                                ui.data_mut(|d| d.insert_temp(v, (edit_id, m)));
+                                ui.data_mut(|d| d.insert_temp(v, (edit_id, m, row)));
                                 events.push((o.id, event::OBJECT_VALIDATE));
                                 events.push((o.id, event::OBJECT_SAVE));
                             }
                             let x = egui::Id::NULL.with(("bc_exit", o.id));
-                            ui.data_mut(|d| d.insert_temp(x, edit_id));
+                            ui.data_mut(|d| d.insert_temp(x, (edit_id, row)));
                             events.push((o.id, event::OBJECT_EXIT));
                         }
                         edit_before = edit_before.or(leaving);
@@ -4995,6 +5073,11 @@ fn refused_id() -> egui::Id {
     egui::Id::NULL.with("bc_refused")
 }
 
+/// A refused entry waits for its alert's answer.
+fn entry_refused(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Refused>(refused_id())).is_some()
+}
+
 /// The refused-entry alert's size, frame included (LAY-03 v1.13 V71,
 /// v1.14 V76): 152 high; the message wrapped at word boundaries below
 /// [`REFUSED_WRAP`], its box as wide as the widest line, the alert that
@@ -5190,12 +5273,10 @@ impl App {
                     // OnObjectSave and OnObjectExit do not fire.
                     kept = Some(o);
                     let v = egui::Id::NULL.with(("bc_validate", o));
-                    if let Some((edit, m)) = ctx.data(|d| d.get_temp::<(egui::Id, egui::Id)>(v)) {
-                        ctx.data_mut(|d| {
-                            d.insert_temp(m, true);
-                            d.insert_temp(edit.with("refocus"), true);
-                        });
-                        ctx.data_mut(|d| d.insert_temp(objects::focus_id(), o));
+                    type Left = (egui::Id, egui::Id, Option<usize>);
+                    if let Some((edit, m, row)) = ctx.data(|d| d.get_temp::<Left>(v)) {
+                        ctx.data_mut(|d| d.insert_temp(m, true));
+                        self.keep_field(&ctx, o, edit, row);
                     }
                 }
                 continue;
@@ -5212,11 +5293,9 @@ impl App {
                 if !self.run_pre(t, Default::default()) {
                     kept = Some(o);
                     let x = egui::Id::NULL.with(("bc_exit", o));
-                    if let Some(edit) = ctx.data(|d| d.get_temp::<egui::Id>(x)) {
-                        ctx.data_mut(|d| {
-                            d.insert_temp(edit.with("refocus"), true);
-                            d.insert_temp(objects::focus_id(), o);
-                        });
+                    type Left = (egui::Id, Option<usize>);
+                    if let Some((edit, row)) = ctx.data(|d| d.get_temp::<Left>(x)) {
+                        self.keep_field(&ctx, o, edit, row);
                     }
                 }
                 continue;
@@ -5344,6 +5423,21 @@ impl App {
         self.flush();
         self.close_question(&ctx);
         self.others_frame(&ctx);
+    }
+
+    /// A trigger's False: the focus goes back to field object `o` (its
+    /// editor `edit`, in the portal row of record `row`), and the shortcut
+    /// it was left for is dropped.
+    fn keep_field(&mut self, ctx: &egui::Context, o: u64, edit: egui::Id, row: Option<usize>) {
+        self.edits.held = None;
+        objects::focus_taken(ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(edit.with("refocus"), true);
+            d.insert_temp(objects::focus_id(), o);
+            if let Some(r) = row {
+                d.insert_temp(objects::focus_row_id(), r);
+            }
+        });
     }
 
     /// A refused date, time or timestamp entry (LAY-03 v1.12 §2.11.2): the

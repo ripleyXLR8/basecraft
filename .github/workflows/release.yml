@@ -143,6 +143,7 @@ jobs:
           iconutil -c icns $I -o $APP/Contents/Resources/basecraft.icns
           # Ad hoc: without a seal over the bundle, macOS calls a downloaded app damaged.
           codesign --force --deep --sign - $APP && codesign --verify --deep --strict $APP
+          $APP/Contents/MacOS/basecraft-cli check crates/fmp12/tests/fixtures/charts.fmp12
           ln -s /Applications stage/Applications
           hdiutil create -volname BaseCraft -srcfolder stage -ov -format UDZO "dist/$N.dmg"
       - uses: actions/upload-artifact@v4

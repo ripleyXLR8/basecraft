@@ -490,7 +490,9 @@ fn chart_styles_are_set_and_drawn() {
             .unwrap_or_else(|| panic!("{list}"))
             .click();
         h.run_steps(2);
-        h.get_by_label(tr(pick)).click();
+        // The list's entry (the Inspector behind has a « Bottom » box too).
+        h.get_by_role_and_label(egui::accesskit::Role::Button, tr(pick))
+            .click();
         h.run_steps(2);
     }
     h.get_by_label(tr("Major grid")).click();

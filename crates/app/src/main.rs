@@ -226,6 +226,9 @@ struct App {
     req_was: Option<(usize, FindRequest)>,
     /// Changes not written to disk yet (see [`App::flush`]).
     dirty: bool,
+    /// `dirty` as it was before the layout being drawn, where it then means
+    /// typing in a field; `None` between frames.
+    dirty_before: Option<bool>,
     /// File › Close of a file that cannot be written with changes: the
     /// "save changes?" question is showing.
     ask_close: bool,
@@ -1215,7 +1218,7 @@ impl App {
             // A new record left without typing is committed too.
             if let (Some((t, r)), Some(d)) = (self.created.take(), self.doc.as_mut()) {
                 d.db.assign_serials(t, r, engine::When::Commit);
-                self.changed(t);
+                self.committed(t);
             }
             return self.commit_foreign();
         }
@@ -1251,7 +1254,7 @@ impl App {
             } else {
                 // REC-06 §2.1: a new record's serials on commit.
                 d.db.assign_serials(t, r, engine::When::Commit);
-                self.changed(t);
+                self.committed(t);
             }
             self.editing = None;
             // APP-04 §2.2: a commit empties the field's history.
@@ -5533,8 +5536,7 @@ impl App {
             if let Some(e) = &self.error {
                 ui.colored_label(Color32::RED, e);
             }
-            let was_dirty = self.dirty;
-            self.dirty = false;
+            self.dirty_before = Some(std::mem::take(&mut self.dirty));
             // Windows' scroll bar: 17 pt, always there (VIS-01 §3).
             ui.spacing_mut().scroll = egui::style::ScrollStyle {
                 bar_width: 17.0,
@@ -5601,7 +5603,7 @@ impl App {
             {
                 self.editing = Some((t, r));
             }
-            self.dirty |= was_dirty;
+            self.dirty |= self.dirty_before.take() == Some(true);
         });
     }
 

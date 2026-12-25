@@ -963,6 +963,69 @@ fn charts_in_pdf() {
     }
 }
 
+/// CHT-01 v1.1 §2.4: a *Bulles* series takes its X data and radius from its
+/// own sub-nodes; without X data, from the chart's.
+#[test]
+fn bubbles_use_their_own_data() {
+    use fmstore::charts::{SUB_0004, bubble_radius, y_data};
+    let f = fmp12::File::open(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fmp12/tests/fixtures/charts.fmp12"
+    ))
+    .unwrap();
+    let db = engine::Database::load(&f).unwrap();
+    let l = db.layouts.iter().find(|l| l.name == "Sales").unwrap();
+    let o = l.objects.iter().find(|o| o.id == 11).unwrap();
+    let mut c = o.chart.as_deref().unwrap().clone();
+    c.set_calc(bubble_radius(2, 1), c.calc(y_data(1)).cloned());
+    c.set_calc(SUB_0004, c.calc(y_data(2)).cloned());
+    let to = (l.table_occurrence & 0xFFF) as u32;
+    let d = chart::data(&db, &c, to, &[0, 1, 2], Some(0));
+    let (a, b) = (&d.bubbles[0], &d.bubbles[1]);
+    assert_eq!(a.radius, d.series[0].1);
+    // Series 2 has no radius: the size BaseCraft wrote before v1.1.
+    assert_eq!(b.radius, d.series[1].1);
+    assert!(a.x.len() == 3 && b.x.is_empty());
+}
+
+/// CHT-02 §2.2, byte 161: a chart's X labels at 45° in the PDF, turned about
+/// their start; its Y title a quarter turn.
+#[test]
+fn chart_labels_turn_in_pdf() {
+    let f = fmp12::File::open(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fmp12/tests/fixtures/charts.fmp12"
+    ))
+    .unwrap();
+    let mut db = engine::Database::load(&f).unwrap();
+    let l = db.layouts.iter().position(|l| l.name == "Sales").unwrap();
+    let id = db.layouts[l].id;
+    let made = |db: &Database| {
+        pdf(db, &Charts::new(), id, &[0], &[], &Paper::letter(), None)
+            .unwrap()
+            .0
+    };
+    let flat = made(&db);
+    assert!(
+        !has(&flat, "0.707")
+            && has(
+                &flat,
+                "
+0 -1 1 0 "
+            )
+    );
+    for o in &mut db.layouts[l].objects {
+        if let Some(s) = o.chart.as_mut().and_then(|c| c.settings.as_mut()) {
+            s.set_x_label_angle(45).unwrap();
+        }
+    }
+    assert!(has(
+        &made(&db),
+        "
+0.707"
+    ));
+}
+
 /// `Get ( PageNumber )` and `Get ( PageCount )` while saving as PDF, in a
 /// footer calculation and in symbols (any case); 0 and nothing after.
 #[test]

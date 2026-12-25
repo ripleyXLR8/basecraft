@@ -1353,7 +1353,7 @@ impl App {
 
     /// The active portal row: its record and row number.
     fn active_row(&mut self) -> Option<(script::PortalRecord, usize)> {
-        let (pto, _, _, portal) = self.m8.portal_row?;
+        let (pto, _, id, portal) = self.m8.portal_row?;
         let (_, ri) = self.portal_row()?;
         let rec = self.current_record()?;
         let d = self.doc.as_ref()?;
@@ -1370,7 +1370,7 @@ impl App {
             .position(|&x| x == ri)?;
         let row = script::PortalRecord {
             to: pto,
-            record: ri,
+            record: id,
             portal,
             layout: l.id,
             parent: rec,
@@ -1421,7 +1421,7 @@ impl App {
         let row = window.portal_record.filter(|_| window.portal_row > 0);
         self.m8.portal_row = row.and_then(|p| {
             let t = d.db.table_of(p.to)?;
-            Some((p.to, t.id, t.records.get(p.record)?.id, p.portal))
+            Some((p.to, t.id, p.record, p.portal))
         });
         self.engine = Some(engine);
         self.view = window.view;
@@ -2964,12 +2964,23 @@ impl App {
                                 clip: painter.clip_rect(),
                             };
                             jobs.extend(inside.iter().map(|&j| (j, Some(w))));
-                            // The row whose field has the focus is the active one.
+                            // The row whose field has the focus is the active
+                            // one, in the portal holding that field: another
+                            // may show the same record.
                             let id = rid;
                             let focus = toolbar::last_focus(ui.ctx())
                                 .filter(|f| ui.memory(|m| m.has_focus(f.id)))
                                 .filter(|f| {
-                                    f.record.is_some_and(|f| f.0 == ptable && Some(f.1) == rr)
+                                    let Some((ft, r, key)) = f.record else {
+                                        return false;
+                                    };
+                                    let rep = engine::split_rep_key(key).1;
+                                    let id = |j: usize| {
+                                        let o = layout.objects[j].id;
+                                        ui.scope_id().with(("field", o, r, rep))
+                                    };
+                                    (ft, Some(r)) == (ptable, rr)
+                                        && inside.iter().any(|&j| id(j) == f.id)
                                 });
                             if let Some(id) = id {
                                 if let Some(f) = focus {
@@ -3116,7 +3127,9 @@ impl App {
         if let Some((tc, p)) = clicked_tab {
             self.tabs.insert(tc, p);
         }
-        if self.m8.portal_row.is_some_and(|p| !rows_shown.contains(&p)) {
+        // A script waiting keeps its row, even of a portal not drawn (a
+        // back tab panel): its next Go to Portal Row goes on from there.
+        if self.active.is_none() && self.m8.portal_row.is_some_and(|p| !rows_shown.contains(&p)) {
             self.m8.portal_row = None;
         }
         self.panel_switches(&tabs_before);

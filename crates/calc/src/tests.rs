@@ -1035,6 +1035,11 @@ fn json_is_bounded() {
     c.vars.insert(("$path".into(), 1), path);
     let got = eval_text("JSONSetElement ( \"\" ; $path ; 1 ; JSONNumber )", &mut c);
     assert!(got.starts_with('?'), "{got:.80}");
+    // The bound is the path's, not each index's.
+    let path = Value::text("[600000]".repeat(2));
+    c.vars.insert(("$path".into(), 1), path);
+    let set = "Left ( JSONSetElement ( \"\" ; $path ; 1 ; JSONNumber ) ; 1 )";
+    assert_eq!(eval_text(set, &mut c), "?");
     check(&[
         (
             "Left ( JSONSetElement ( \"[]\" ; \"[9999999999]\" ; 1 ; JSONNumber ) ; 1 )",

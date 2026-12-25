@@ -96,7 +96,8 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortalRecord {
     pub to: u32,
-    pub record: usize,
+    /// The record's id: its index moves when others are deleted.
+    pub record: u32,
     pub portal: u64,
     pub layout: u32,
     pub parent: usize,
@@ -1947,20 +1948,30 @@ impl Engine {
 
     /// Context of the current window: (table, occurrence, record).
     fn context(host: &mut dyn Host) -> (u32, u32, Option<usize>) {
-        let w = host.window();
-        // Another record, layout or mode: no portal row is active.
-        if w.portal_row > 0
-            && w.portal_record.is_some_and(|p| {
-                w.mode == Mode::Find || p.layout != w.layout || w.record() != Some(p.parent)
-            })
-        {
-            w.portal_row = 0;
-        }
-        let w = w.clone();
+        let w = host.window().clone();
         let db = host.db();
+        // Another record, layout or mode, or the row's record deleted: no
+        // portal row is active.
+        let row = w.portal_record.filter(|p| {
+            w.portal_row > 0
+                && w.mode != Mode::Find
+                && p.layout == w.layout
+                && w.record() == Some(p.parent)
+        });
+        let row = row.and_then(|p| {
+            let records = &db.table_of(p.to)?.records;
+            // Where it was last, else searched.
+            let last = db.windows.portal_row.map(|r| r.1);
+            let last = last.filter(|&r| records.get(r).is_some_and(|x| x.id == p.record));
+            let r = last.or_else(|| records.iter().position(|x| x.id == p.record))?;
+            Some((p.to, r))
+        });
         // Related fields read the active portal row of the front window.
-        let row = w.portal_record.filter(|_| w.portal_row > 0);
-        db.windows.portal_row = row.map(|p| (p.to, p.record));
+        db.windows.portal_row = row;
+        if row.is_none() {
+            host.window().portal_row = 0;
+        }
+        let db = host.db();
         match layout_table(db, w.layout) {
             Some((to, t)) => (t.id, to, w.record().filter(|_| w.mode != Mode::Find)),
             None => (0, 0, None),

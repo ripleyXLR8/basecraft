@@ -2172,3 +2172,133 @@ fn delete_portal_row_of_a_sorted_portal() {
         .collect();
     assert_eq!(left, ["a", "b"]);
 }
+
+/// Go to Portal Row: 1 first, 2 last, 3 previous, 4 next.
+fn go_row(arg: u16) -> Step {
+    Step {
+        arg,
+        ..step(id::GO_TO_PORTAL_ROW, StepParams::default())
+    }
+}
+
+/// Delete Portal Row, without dialog.
+fn delete_row() -> Step {
+    let mut del = plain(crate::steps::sid::DELETE_PORTAL_ROW);
+    del.options = fmp12::scripts::opt::NO_DIALOG;
+    del
+}
+
+/// The values of field `f` in table `t`, in record order.
+fn column(h: &TestHost, [t, f]: [u32; 2]) -> Vec<String> {
+    let n = h.db.table(t).unwrap().records.len();
+    (0..n).map(|r| h.db.value(t, r, f).to_text()).collect()
+}
+
+/// Delete Portal Row of the record a Set Field opened: Revert Record has
+/// nothing left to put back, and the row after it stays.
+#[test]
+fn delete_portal_row_closes_its_open_record() {
+    let (mut h, _, tto, _, tasks) = staff_host();
+    let mut e = Engine::new(vec![]);
+    let set = set_to(tto, tasks[1], "\"x\"");
+    for s in [go_row(1), set, delete_row(), plain(id::REVERT_RECORD)] {
+        assert_eq!(e.run_step(&mut h, &s).last_error, 0, "{s:?}");
+    }
+    assert_eq!(column(&h, tasks), ["b", "c"]);
+}
+
+/// The active row is a record, not a place in the table: a deletion from
+/// another window does not move it.
+#[test]
+fn portal_row_survives_a_deletion_in_another_window() {
+    use crate::steps::sid;
+    let (mut h, _, tto, _, tasks) = staff_host();
+    let mut e = Engine::new(vec![]);
+    for s in [
+        go_row(1),
+        go_row(4),
+        plain(sid::NEW_WINDOW),
+        go_row(1),
+        delete_row(),
+        plain(sid::CLOSE_WINDOW),
+        set_to(tto, tasks[1], "\"x\""),
+    ] {
+        assert_eq!(e.run_step(&mut h, &s).last_error, 0, "{s:?}");
+    }
+    assert_eq!(column(&h, tasks), ["x", "c"]);
+}
+
+/// Delete Portal Row leaves a record another window holds (301) or the
+/// account may not delete (200).
+#[test]
+fn delete_portal_row_checks_lock_and_privileges() {
+    use crate::steps::sid;
+    let (mut h, _, tto, _, tasks) = staff_host();
+    let mut e = Engine::new(vec![]);
+    let mut run = |h: &mut TestHost, s: Step| e.run_step(h, &s).last_error;
+    assert_eq!(run(&mut h, go_row(1)), 0);
+    assert_eq!(run(&mut h, set_to(tto, tasks[1], "\"x\"")), 0);
+    assert_eq!(run(&mut h, plain(sid::NEW_WINDOW)), 0);
+    assert_eq!(run(&mut h, go_row(1)), 0);
+    assert_eq!(run(&mut h, delete_row()), 301);
+    assert_eq!(column(&h, tasks), ["x", "b", "c"]);
+    assert_eq!(run(&mut h, plain(sid::CLOSE_WINDOW)), 0);
+    // Set 3: [Read-Only Access].
+    let k = fmp12::security::Account::new("k", "test123", 3);
+    h.db.access.security.as_mut().unwrap().add_account(k);
+    h.db.relogin("k", "test123").unwrap();
+    assert_eq!(run(&mut h, delete_row()), 200);
+    assert_eq!(column(&h, tasks), ["x", "b", "c"]);
+}
+
+/// A portal filter on a `$$` variable sees the script's value, not the
+/// one of the last frame drawn.
+#[test]
+fn portal_filter_sees_the_scripts_globals() {
+    let (mut h, _, _, _, tasks) = staff_host();
+    let names = crate::text::Names {
+        db: &h.db,
+        scripts: &[],
+    };
+    let filter = names.compile("Tasks::Title = $$kind").unwrap().0;
+    let layout = h.win.layout;
+    let l = h.db.layouts.iter_mut().find(|l| l.id == layout).unwrap();
+    l.objects[0].portal_flags = fmp12::layouts::portal_flags::FILTER;
+    l.objects[0].portal_filter = Some(filter);
+    let drawn = (("$$kind".to_string(), 1), Value::text("a"));
+    h.db.windows.globals = [drawn].into();
+    let mut e = Engine::new(vec![]);
+    for s in [var("$$kind", "\"b\""), go_row(1), delete_row()] {
+        assert_eq!(e.run_step(&mut h, &s).last_error, 0, "{s:?}");
+    }
+    assert_eq!(column(&h, tasks), ["a", "c"]);
+}
+
+/// A field in a group in the portal is one of the portal's fields.
+#[test]
+fn grouped_portal_field_keeps_the_row() {
+    let (mut h, _, tto, _, tasks) = staff_host();
+    let layout = h.win.layout;
+    let l = h.db.layouts.iter_mut().find(|l| l.id == layout).unwrap();
+    l.objects[1].parent = Some(4);
+    l.objects.push(fmp12::layouts::LayoutObject {
+        id: 4,
+        parent: Some(1),
+        ..Default::default()
+    });
+    let mut e = Engine::new(vec![]);
+    for s in [go_row(1), go_row(4)] {
+        assert_eq!(e.run_step(&mut h, &s).last_error, 0);
+    }
+    let f = h.win.field;
+    assert_eq!(f.map(|f| (f.to, f.field)), Some((tto, tasks[1])));
+    let params = StepParams::GoToField {
+        field: f,
+        select: false,
+    };
+    let set = set_to(tto, tasks[1], "\"x\"");
+    for s in [step(id::GO_TO_FIELD, params), set] {
+        assert_eq!(e.run_step(&mut h, &s).last_error, 0);
+    }
+    assert_eq!(column(&h, tasks), ["a", "x", "c"]);
+}

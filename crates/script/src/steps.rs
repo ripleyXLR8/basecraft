@@ -186,6 +186,14 @@ type PdfPages = (usize, Option<(usize, usize)>);
 /// initial row, and its object id.
 type PortalRows = (u32, Vec<usize>, (u32, u32), u64);
 
+/// Whether `o` is inside object `id` of layout `l`, directly or in a group.
+fn within(l: &fmp12::layouts::Layout, o: &fmp12::layouts::LayoutObject, id: u64) -> bool {
+    let up = |p: &u64| l.objects.iter().find(|x| x.id == *p)?.parent;
+    std::iter::successors(o.parent, up)
+        .take(l.objects.len())
+        .any(|p| p == id)
+}
+
 /// CAL-34 §2.2: no portal row is active with no active field, or with one
 /// outside the active row's portal.
 pub(crate) fn leave_portal(host: &mut dyn Host) {
@@ -196,7 +204,7 @@ pub(crate) fn leave_portal(host: &mut dyn Host) {
     let l = host.db().layouts.iter().find(|l| l.id == layout);
     let inside = field.zip(l).is_some_and(|(f, l)| {
         l.objects.iter().any(|o| {
-            o.parent == Some(p.portal)
+            within(l, o, p.portal)
                 && o.field
                     .is_some_and(|(t, x, _)| (t & 0xFFF) as u32 == f.to && x as u32 == f.field)
         })
@@ -1171,15 +1179,25 @@ impl Engine {
         }
     }
 
-    /// Delete Portal Row: the related record of the current portal row.
+    /// Delete Portal Row: the related record of the current portal row,
+    /// unless the account may not delete it or another window holds it.
     fn delete_portal_row(&mut self, host: &mut dyn Host, dialog: bool) -> Result<Flow, u32> {
-        let (pto, related) = self.active_portal(host)?;
-        let row = host.window().portal_row;
-        let r = *row
-            .checked_sub(1)
-            .and_then(|i| related.get(i))
-            .ok_or(error::RECORD_MISSING)?;
+        Self::context(host);
+        let Some((pto, r)) = host.db().windows.portal_row else {
+            // 3 when no portal is concerned, else no row is active.
+            self.active_portal_rows(host)?;
+            return Err(error::RECORD_MISSING);
+        };
         let table = host.db().table_of(pto).ok_or(err::TABLE_MISSING)?.id;
+        if !host.db().can(engine::Action::Delete, table, Some(r)) {
+            return Err(engine::RECORD_DENIED);
+        }
+        self.lock(host, table, r).map_err(u32::from)?;
+        let open = self.open.as_ref().map(|o| (o.0, o.1));
+        if open != Some((table, r)) {
+            let me = host.window().id;
+            self.locks.release(me, table, r as u32);
+        }
         if dialog {
             return Ok(confirm_delete(
                 "Permanently delete this related record?",
@@ -1187,20 +1205,28 @@ impl Engine {
                 vec![r],
             ));
         }
+        // The open record is known by its index, which the deletion moves.
+        match open {
+            Some((t, x)) if t == table && x == r => self.close_open(),
+            Some((t, _)) if t == table => self.commit(host)?,
+            _ => {}
+        }
         delete_records(host, table, &[r]);
         Ok(Flow::Next)
     }
 
-    /// The portal holding the active field, or the layout's first portal:
-    /// its occurrence and the current record's related records.
-    fn active_portal(&mut self, host: &mut dyn Host) -> Result<(u32, Vec<usize>), u32> {
-        self.active_portal_rows(host).map(|p| (p.0, p.1))
+    /// Portal filters see the script's `$$` variables, not those of the
+    /// last frame drawn.
+    fn publish_globals(&self, host: &mut dyn Host) {
+        host.db().windows.globals = self.session.globals.clone();
     }
 
-    /// [`Engine::active_portal`] with the portal's rows shown and its
-    /// initial row.
+    /// The portal holding the active field, or the layout's first portal:
+    /// its occurrence and the current record's related records, the rows it
+    /// shows and its initial row.
     fn active_portal_rows(&mut self, host: &mut dyn Host) -> Result<PortalRows, u32> {
         let (_, to, rec) = Self::context(host);
+        self.publish_globals(host);
         let w = host.window().clone();
         let db = host.db();
         let layout = db
@@ -1216,7 +1242,7 @@ impl Engine {
         let in_portal = |o: &&fmp12::layouts::LayoutObject| {
             w.field.is_some_and(|f| {
                 layout.objects.iter().any(|x| {
-                    x.parent == Some(o.id)
+                    within(layout, x, o.id)
                         && x.field.is_some_and(|(t, fid, _)| {
                             (t & 0xFFF) as u32 == f.to && fid as u32 == f.field
                         })
@@ -1244,6 +1270,7 @@ impl Engine {
     /// The portal named `name` on the layout, for Go to Object.
     pub(crate) fn portal_named(&mut self, host: &mut dyn Host, name: &str) -> Option<PortalRows> {
         let (_, to, rec) = Self::context(host);
+        self.publish_globals(host);
         let w = host.window().clone();
         let db = host.db();
         let layout = db.layouts.iter().find(|l| l.id == w.layout)?;
@@ -1315,7 +1342,7 @@ impl Engine {
         let layout = host.window().layout;
         let first = host.db().layouts.iter().find(|l| l.id == layout);
         let first = first.and_then(|l| {
-            let mut inside = l.objects.iter().filter(|o| o.parent == Some(portal));
+            let mut inside = l.objects.iter().filter(|o| within(l, o, portal));
             inside.find_map(|o| o.field)
         });
         let field = first.map(|(t, f, rep)| FieldRef {
@@ -1339,14 +1366,15 @@ impl Engine {
             .checked_sub(1)
             .and_then(|i| rows.get(i))
             .copied();
+        let id = record.and_then(|r| Some(host.db().table_of(pto)?.records.get(r)?.id));
         let w = host.window();
         // A master-detail row's record becomes the current one.
         let own = record.filter(|_| pto == to);
         if let Some(i) = own.and_then(|r| w.found.iter().position(|x| *x == r)) {
             w.current = i;
         }
-        w.portal_row = record.map_or(0, |_| row as usize);
-        w.portal_record = record
+        w.portal_row = id.map_or(0, |_| row as usize);
+        w.portal_record = id
             .zip(own.or(rec))
             .map(|(record, parent)| crate::PortalRecord {
                 to: pto,
@@ -1398,11 +1426,8 @@ impl Engine {
         related.dedup();
         // SCR-11 §2.5: from a row of a portal on the related table, that
         // row's record.
-        let row = w.portal_row.checked_sub(1).filter(|_| !match_all);
-        let chosen = match row.map(|_| self.active_portal(host)) {
-            Some(Ok((pto, rows))) if pto == target => rows.get(w.portal_row - 1).copied(),
-            _ => None,
-        };
+        let row = db.windows.portal_row.filter(|_| !match_all);
+        let chosen = row.filter(|r| r.0 == target).map(|r| r.1);
         let Some(chosen) = chosen.or(related.first().copied()) else {
             return Err(error::RECORD_MISSING);
         };

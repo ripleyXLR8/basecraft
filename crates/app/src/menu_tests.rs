@@ -1381,3 +1381,118 @@ fn clicked_portal_field_row_number() {
     h.run_steps(3);
     assert_eq!(global(&h, "$$row"), "2");
 }
+
+/// Copies the shown layout to the database's, which scripts read.
+fn sync_layout(app: &mut App) {
+    let doc = app.doc.as_mut().unwrap();
+    let l = doc.layouts[app.layout].clone();
+    let db = doc.db.layouts.iter_mut().find(|x| x.id == l.id).unwrap();
+    *db = l;
+}
+
+/// Two portals show the same records in opposite orders: a field entered
+/// in the first makes its own portal's row active, not the row of the
+/// portal drawn last, for the deletion check and Delete Portal Row.
+#[test]
+fn focused_field_names_its_own_portal() {
+    use fmp12::layouts::portal_flags as pf;
+    let (mut app, mto) = menu_app();
+    let label = {
+        let db = &app.doc.as_ref().unwrap().db;
+        db.table_of(mto).unwrap().field_by_name("Label").unwrap().id
+    };
+    let a = portal(&mut app, mto);
+    let f = LayoutObject {
+        kind: kind::FIELD,
+        bounds: at(4.0, 10.0, 20.0, 100.0),
+        parent: Some(a),
+        field: Some((mto as u64, label as u64, 1)),
+        ..Default::default()
+    };
+    add(&mut app, f);
+    let b = portal(&mut app, mto);
+    let li = app.layout;
+    for o in &mut app.doc.as_mut().unwrap().layouts[li].objects {
+        if o.id == a {
+            o.portal_flags = pf::NEW;
+        } else if o.id == b {
+            o.portal_flags = pf::NEW | pf::ALLOW_DELETE;
+            o.bounds.top += 100.0;
+            o.bounds.bottom += 100.0;
+            o.portal_sort = vec![fmp12::graph::SortKey {
+                to: mto,
+                field: label,
+                descending: true,
+            }];
+        }
+    }
+    sync_layout(&mut app);
+    let mut del = Step::new(104);
+    del.options = fmp12::scripts::opt::NO_DIALOG;
+    let del = script(&mut app, 900, vec![del]);
+    let mut h = browse(app);
+    let mut inputs: Vec<egui::Pos2> = h
+        .get_all_by_role(egui::accesskit::Role::TextInput)
+        .map(|n| n.rect().center())
+        .collect();
+    inputs.sort_by(|a, b| a.y.total_cmp(&b.y));
+    // The portal's three rows come last: its first one, Home.
+    let row1 = inputs[inputs.len() - 3];
+    click_at(&mut h, row1);
+    assert_eq!(h.state().m8.portal_row.map(|p| p.3), Some(a));
+    assert!(h.state().portal_row_locked());
+    h.state_mut().pending_step = Some(del);
+    h.run_steps(3);
+    assert_eq!(labels(&h, mto), ["Sales", "Stock"]);
+}
+
+/// A script's portal row outlives a dialog even in a portal not drawn (a
+/// back tab panel): Next goes on from it.
+#[test]
+fn script_row_of_a_hidden_portal_outlives_a_dialog() {
+    let (mut app, mto) = menu_app();
+    let top = body_top(&app) + 200.0;
+    let tabs = LayoutObject {
+        kind: 11,
+        bounds: at(top, 10.0, 150.0, 400.0),
+        ..Default::default()
+    };
+    let tabs = add(&mut app, tabs);
+    let panel = |parent| LayoutObject {
+        kind: 12,
+        parent: Some(parent),
+        bounds: at(20.0, 0.0, 130.0, 400.0),
+        ..Default::default()
+    };
+    add(&mut app, panel(tabs));
+    let back = add(&mut app, panel(tabs));
+    let p = portal(&mut app, mto);
+    let li = app.layout;
+    let l = &mut app.doc.as_mut().unwrap().layouts[li];
+    l.objects.iter_mut().find(|o| o.id == p).unwrap().parent = Some(back);
+    sync_layout(&mut app);
+    let mut next = Step::new(id::GO_TO_PORTAL_ROW);
+    next.arg = 4;
+    let mut dialog = Step::new(id::SHOW_CUSTOM_DIALOG);
+    dialog.params = StepParams::ShowCustomDialog {
+        title: None,
+        message: Some(compile(&app, "\"Next?\"")),
+        buttons: vec![fmp12::scripts::DialogButton {
+            label: Some(compile(&app, "\"Go on\"")),
+            commit: true,
+        }],
+        inputs: Default::default(),
+    };
+    let row = set_var(&app, "$$row", "Get ( ActivePortalRowNumber )");
+    let steps = vec![next.clone(), dialog, next, row];
+    let run = script(&mut app, 900, steps);
+    let mut h = browse(app);
+    h.state_mut().pending_step = Some(run);
+    h.run_steps(3);
+    assert!(h.state().active.is_some(), "the dialog waits");
+    h.get_by_label("Go on").click();
+    h.run_steps(3);
+    assert_eq!(global(&h, "$$row"), "2");
+    // Not drawn, the row goes once the script has ended.
+    assert_eq!(h.state().m8.portal_row, None);
+}

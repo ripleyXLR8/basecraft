@@ -836,6 +836,8 @@ pub(crate) fn set(doc: &mut Json, path: &[Seg], v: Json) -> Result<(), &'static 
         return Err(TOO_DEEP);
     }
     let mut j = doc;
+    // The whole path's: each index of it may pad an array of its own.
+    let mut room = MAX_PADDING;
     for seg in path {
         j = if let Seg::Key(k) = seg {
             if *j == Json::Null {
@@ -858,9 +860,9 @@ pub(crate) fn set(doc: &mut Json, path: &[Seg], v: Json) -> Result<(), &'static 
                         _ if a.is_empty() => return Ok(()),
                         _ => a.len() - 1,
                     };
-                    if i > a.len() + MAX_PADDING {
-                        return Err(INDEX_TOO_LARGE);
-                    }
+                    room = room
+                        .checked_sub(i.saturating_sub(a.len()))
+                        .ok_or(INDEX_TOO_LARGE)?;
                     if a.len() <= i {
                         a.resize(i + 1, Json::Null);
                     }

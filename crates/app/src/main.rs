@@ -752,7 +752,9 @@ impl App {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn load_path(&mut self, p: &std::path::Path) {
-        match std::fs::read(p) {
+        // A commit cut by a crash is undone first.
+        fmstore::session::repair_path(p);
+        match fmstore::session::read_path(p) {
             Ok(b) => {
                 let name = p
                     .file_stem()

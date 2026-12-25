@@ -89,7 +89,9 @@ struct Doc {
 
 impl Doc {
     fn open(path: &str, login: Option<&Login>) -> Res<Doc> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        // A commit cut by a crash is undone first.
+        fmstore::session::repair_path(std::path::Path::new(path));
+        let bytes = fmstore::session::read_path(path).map_err(|e| format!("{path}: {e}"))?;
         let seen = content_mark(&bytes);
         // STO-05 §2.4.2: a file left open by a crash (flag `00`) is checked
         // and the check logged in `Recuperer.log`; a damaged one is not

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use fmstore::recover::{self, IndexTiming, LogTime, Mode, Options};
 use fmstore::runtime::RealFs;
-use fmstore::session::{same_file, write_atomic};
+use fmstore::session::{read_path, same_file, write_atomic};
 use serde_json::{Value as Json, json};
 
 use crate::Res;
@@ -24,7 +24,7 @@ pub fn now() -> LogTime {
 }
 
 fn read(path: &str) -> Res<Vec<u8>> {
-    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+    read_path(path).map_err(|e| format!("{path}: {e}"))
 }
 
 fn lines(l: &[recover::LogLine]) -> Json {

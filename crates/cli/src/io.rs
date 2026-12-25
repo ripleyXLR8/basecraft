@@ -175,7 +175,7 @@ pub fn import_file(d: &mut Doc, table: &str, source: Option<&str>, o: &Opts) -> 
         skipped_files = src.skipped;
         src.rows
     } else {
-        let bytes = std::fs::read(source).map_err(|e| format!("{source}: {e}"))?;
+        let bytes = fmstore::session::read_path(source).map_err(|e| format!("{source}: {e}"))?;
         if format == Format::Fmp12 {
             // One table of another FileMaker file (--source-table, else the first).
             let tables = engine::import::fmp12_source(&bytes, &d.db.locale)?;

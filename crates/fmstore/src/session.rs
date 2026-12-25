@@ -22,9 +22,12 @@
 //!   (v1.1 §2.4.2, T08); a file opened with flag `00` gets its clean
 //!   close (§2.4, T09, T13).
 //!
-//! No other file is created during a session (§2.3); `Recuperer.log` only
-//! by [`recover_at_open`], at an unclean opening. Choices where the spec is silent
-//! are marked "spec silent".
+//! No other file stays next to the database during a session (§2.3);
+//! `Recuperer.log` only by [`recover_at_open`], at an unclean opening.
+//! FileMaker has no journal (§2.4.1); here [`FileIo`] keeps one next to the
+//! file, only while a commit writes: a commit cut anywhere is undone by the
+//! next [`Session::open_path`], [`repair_path`] or [`read_path`]. Choices
+//! where the spec is silent are marked "spec silent".
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -35,6 +38,7 @@ use std::path::{Path, PathBuf};
 use crate::header::{
     FLAG_DIRTY, FLAG_OFFSET, Header, HeaderError, PAGE_SIZE, PAGE_STAMP_OFFSET, max_page_stamp,
 };
+use crate::journal::{self, Journal, State};
 use crate::pages::{Page, ROOT_PAGE, chain, page_count};
 use crate::recover::{self, LogLine, LogTime};
 use crate::runtime::FileSystem;
@@ -50,17 +54,31 @@ pub trait PageIo {
     fn set_page_count(&mut self, pages: usize) -> io::Result<()>;
     /// Makes the writes so far durable.
     fn sync(&mut self) -> io::Result<()>;
+    /// Keeps `journal` apart from the file, durably, before the first write
+    /// of a commit. By default (a file in memory) there is nothing to keep.
+    fn write_journal(&mut self, _journal: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    /// Drops it: the commit is durable, or undone.
+    fn remove_journal(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A database file on disk, opened read-write.
-pub struct FileIo(File);
+pub struct FileIo {
+    file: File,
+    journal: PathBuf,
+}
 
 impl FileIo {
     /// While it is open no other program can write, replace or rename the
     /// file (Windows: shared for reading only; Unix: an advisory lock),
     /// and a file another program holds that way is refused: two sessions
-    /// writing their own pages would mix two trees.
+    /// writing their own pages would mix two trees. A commit cut by a crash
+    /// is undone first; an error there leaves the journal for next time.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
         let mut o = OpenOptions::new();
         o.read(true).write(true);
         #[cfg(windows)]
@@ -70,7 +88,22 @@ impl FileIo {
         if let Err(std::fs::TryLockError::WouldBlock) = f.try_lock() {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
-        Ok(Self(f))
+        let mut io = Self {
+            file: f,
+            journal: journal_path(path),
+        };
+        if let Some(raw) = read_journal(&io.journal)?
+            && let Some(j) = Journal::parse(&raw)
+        {
+            let state = j.state(&io.read_all()?);
+            if state == State::Torn {
+                j.put_back(&mut io)?;
+            }
+            if state != State::Foreign {
+                let _ = io.remove_journal();
+            }
+        }
+        Ok(io)
     }
 
     /// Whether `path` still names this open file: on Unix another file may
@@ -80,12 +113,61 @@ impl FileIo {
         {
             use std::os::unix::fs::MetadataExt;
             let id = |m: &std::fs::Metadata| (m.dev(), m.ino());
-            matches!((self.0.metadata(), std::fs::metadata(path)),
+            matches!((self.file.metadata(), std::fs::metadata(path)),
                 (Ok(a), Ok(b)) if id(&a) == id(&b))
         }
         #[cfg(not(unix))]
         path.exists()
     }
+}
+
+/// The journal of the file at `path`: next to the file a link names.
+pub fn journal_path(path: &Path) -> PathBuf {
+    let real = std::fs::canonicalize(path);
+    let mut p = real.as_deref().unwrap_or(path).as_os_str().to_owned();
+    p.push(".basecraft-journal");
+    p.into()
+}
+
+/// `None` when there is none; one that cannot be read is an error, since
+/// the file may be cut in the middle of a commit.
+fn read_journal(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(at_path(path, &e)),
+    }
+}
+
+/// `e` with the file it is about, when that is not the database.
+fn at_path(path: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
+/// Undoes on disk a commit of the file at `path` cut by a crash. Does
+/// nothing without a journal, nor when the file cannot be written or
+/// another program holds it (perhaps the one committing): [`read_path`]
+/// still gives a whole state then.
+pub fn repair_path(path: &Path) {
+    if journal_path(path).exists() {
+        let _ = FileIo::open(path);
+    }
+}
+
+/// The content of the database file at `path`, a commit cut by a crash
+/// undone in memory; writes nothing.
+pub fn read_path(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    let path = path.as_ref();
+    let bytes = std::fs::read(path)?;
+    if let Some(raw) = read_journal(&journal_path(path))?
+        && let Some(j) = Journal::parse(&raw)
+        && j.state(&bytes) == State::Torn
+    {
+        let mut io = MemIo::new(bytes);
+        j.put_back(&mut io)?;
+        return Ok(io.bytes);
+    }
+    Ok(bytes)
 }
 
 /// Writes `bytes` to `path` so that a failure (full disk, crash) leaves
@@ -151,20 +233,43 @@ pub fn content_mark(file: &[u8]) -> u64 {
 impl PageIo for FileIo {
     fn read_all(&mut self) -> io::Result<Vec<u8>> {
         let mut v = Vec::new();
-        self.0.seek(SeekFrom::Start(0))?;
-        self.0.read_to_end(&mut v)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.read_to_end(&mut v)?;
         Ok(v)
     }
     fn write_page(&mut self, number: u32, page: &[u8]) -> io::Result<()> {
-        self.0
+        self.file
             .seek(SeekFrom::Start(u64::from(number) * PAGE_SIZE as u64))?;
-        self.0.write_all(page)
+        self.file.write_all(page)
     }
     fn set_page_count(&mut self, pages: usize) -> io::Result<()> {
-        self.0.set_len((pages * PAGE_SIZE) as u64)
+        self.file.set_len((pages * PAGE_SIZE) as u64)
     }
     fn sync(&mut self) -> io::Result<()> {
-        self.0.sync_data()
+        self.file.sync_data()
+    }
+    fn write_journal(&mut self, journal: &[u8]) -> io::Result<()> {
+        let mode = self.file.metadata()?.permissions();
+        let r = File::create(&self.journal).and_then(|mut f| {
+            // It holds the file's data: no more readers than the file.
+            f.set_permissions(mode)?;
+            f.write_all(journal)?;
+            f.sync_all()
+        });
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&self.journal);
+            return Err(at_path(&self.journal, &e));
+        }
+        // The name must be durable too; Windows does it with the file. Some
+        // file systems refuse to sync a folder: the commit goes on.
+        #[cfg(unix)]
+        if let Some(d) = self.journal.parent() {
+            let _ = File::open(d).and_then(|d| d.sync_all());
+        }
+        Ok(())
+    }
+    fn remove_journal(&mut self) -> io::Result<()> {
+        std::fs::remove_file(&self.journal)
     }
 }
 
@@ -474,12 +579,12 @@ impl<I: PageIo> Session<I> {
     ///
     /// Spec silent (🔸 §5) on a commit that grows or shrinks the file:
     /// new pages are written and synced before the old ones that link to
-    /// them, and the file is cut after all page writes. A full disk or a
-    /// crash there leaves the old content. After a crash (not a full disk:
-    /// the commit is undone) in a commit that adds an index level, the next
-    /// opening still refuses the file, and Recover is needed: the added
-    /// index pages have a kind the old page 1 does not allow. The pages a
-    /// crash left at the end stay in the file.
+    /// them, and the file is cut after all page writes.
+    ///
+    /// The pages as they were go to a journal first
+    /// ([`PageIo::write_journal`]); when it cannot be written, nothing is.
+    /// A crash is undone from it at the next opening by this crate; another
+    /// program sees the file as the crash left it.
     ///
     /// When a write fails, the pages are put back as they were, page 0
     /// last, and the session goes on from the state before the commit. If
@@ -512,13 +617,34 @@ impl<I: PageIo> Session<I> {
             let o = p as usize * PAGE_SIZE + PAGE_STAMP_OFFSET;
             work[o..o + 4].copy_from_slice(&(counter as u32).to_be_bytes());
         }
-        if let Err(e) = self.write_commit(&work, &pages) {
-            self.broken = self.undo_commit(&written, page_count(&work)).is_err();
-            return Err(e.into());
-        }
-        self.image = work;
+        self.write_journaled(work, &pages, Self::write_commit)?;
         self.counter = counter;
         Ok(value)
+    }
+
+    /// Runs `write`, which turns the file into `new` by writing `pages` and
+    /// page 0, under a journal; undoes it when it fails.
+    fn write_journaled(
+        &mut self,
+        new: Vec<u8>,
+        pages: &[u32],
+        write: impl FnOnce(&mut Self, &[u8], &[u32]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let raw = journal::encode(&self.image, &new, pages);
+        self.io.write_journal(&raw)?;
+        let r = write(self, &new, pages);
+        if r.is_ok() {
+            self.image = new;
+        } else {
+            self.broken = Journal::parse(&raw).is_none_or(|j| j.put_back(&mut self.io).is_err());
+        }
+        // One that stays after a failed undo repairs the file at the next
+        // opening. One that cannot be removed does no harm: the file is
+        // whole, and the next commit replaces it.
+        if !self.broken {
+            let _ = self.io.remove_journal();
+        }
+        r
     }
 
     /// The writes of a commit: the flag, the pages added at the end, then
@@ -542,21 +668,6 @@ impl<I: PageIo> Session<I> {
         if page_count(new) != n {
             self.io.set_page_count(page_count(new))?;
         }
-        self.io.sync()
-    }
-
-    /// Puts the file back as it was before a failed commit that wrote
-    /// `pages` and gave the file `size` pages.
-    fn undo_commit(&mut self, pages: &BTreeSet<u32>, size: usize) -> io::Result<()> {
-        let n = page_count(&self.image) as u32;
-        // First: it frees the space a growing commit took.
-        self.io.set_page_count(n as usize)?;
-        // The pages a shrinking commit cut come back too.
-        for p in (1..n).filter(|p| pages.contains(p) || *p as usize >= size) {
-            self.io.write_page(p, page_of(&self.image, p))?;
-        }
-        self.io.sync()?;
-        self.io.write_page(0, &self.image[..PAGE_SIZE])?;
         self.io.sync()
     }
 
@@ -608,29 +719,34 @@ impl<I: PageIo> Session<I> {
             .collect();
         let old = self.header.counter();
         let delta = (self.counter + 1).saturating_sub(old);
-        for p in pages {
+        for &p in &pages {
             let stamp = u128::from(stamp_of(&self.image, p)) + delta;
-            self.write(p, &work, stamp as u32)?;
+            let o = p as usize * PAGE_SIZE + PAGE_STAMP_OFFSET;
+            work[o..o + 4].copy_from_slice(&(stamp as u32).to_be_bytes());
         }
         // ponytail: stamps are the counter's low 32 bits; past 2^32 this
         // max is taken on those bits only.
-        let top = self.counter.max(u128::from(max_page_stamp(&self.image)));
-        self.io.sync()?;
+        let top = self.counter.max(u128::from(max_page_stamp(&work)));
         let mut header = self.header.clone();
         header.set_counter(top);
         header.close();
-        self.io.write_page(0, header.page())?;
-        self.io.sync()?;
+        work[..PAGE_SIZE].copy_from_slice(header.page());
+        let pages: Vec<u32> = pages.into_iter().collect();
+        let write = |s: &mut Self, new: &[u8], pages: &[u32]| {
+            for &p in pages {
+                s.io.write_page(p, page_of(new, p))?;
+            }
+            s.io.sync()?;
+            s.io.write_page(0, &new[..PAGE_SIZE])?;
+            s.io.sync()
+        };
+        if pages.is_empty() {
+            // The flag and the counter alone, in one sector: no journal.
+            write(&mut self, &work, &pages)?;
+        } else {
+            self.write_journaled(work, &pages, write)?;
+        }
         Ok(self.io)
-    }
-
-    /// Copies page `p` of `work` into the image with `stamp`, and writes it.
-    fn write(&mut self, p: u32, work: &[u8], stamp: u32) -> io::Result<()> {
-        let o = p as usize * PAGE_SIZE;
-        let page = &mut self.image[o..o + PAGE_SIZE];
-        page.copy_from_slice(&work[o..o + PAGE_SIZE]);
-        page[PAGE_STAMP_OFFSET..PAGE_STAMP_OFFSET + 4].copy_from_slice(&stamp.to_be_bytes());
-        self.io.write_page(p, &self.image[o..o + PAGE_SIZE])
     }
 }
 

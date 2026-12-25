@@ -721,7 +721,9 @@ impl Engine {
         } else {
             *db.related(to, rec, f.to).first()?
         };
-        let data = match db.value_rep(t, r, f.field, f.repetition.max(1) as u32) {
+        let rep = f.repetition.max(1) as u32;
+        let v = db.shown_value(t, r, f.field, rep, None);
+        let data = match v.unwrap_or_else(Value::empty) {
             Value::Container(c) if c.data.is_empty() && !c.path.is_empty() => {
                 // A reference: the first of its paths that reads.
                 let file = c.path.lines().find_map(|l| {

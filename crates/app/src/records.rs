@@ -699,7 +699,7 @@ impl App {
     }
 
     /// Record ids of every found set, to rebuild them after deletions.
-    fn found_ids(&self) -> BTreeMap<u32, Vec<u32>> {
+    pub(crate) fn found_ids(&self) -> BTreeMap<u32, Vec<u32>> {
         let Some(d) = self.doc.as_ref() else {
             return BTreeMap::new();
         };
@@ -717,7 +717,7 @@ impl App {
             .collect()
     }
 
-    fn restore_found(&mut self, ids: BTreeMap<u32, Vec<u32>>) {
+    pub(crate) fn restore_found(&mut self, ids: BTreeMap<u32, Vec<u32>>) {
         let Some(d) = self.doc.as_ref() else { return };
         for (t, list) in ids {
             let Some(tbl) = d.db.table(t) else { continue };
@@ -742,19 +742,7 @@ impl App {
         // OnWindowTransaction reads the records before they go.
         self.window_transaction("Deleted", t, records);
         let Some(d) = self.doc.as_mut() else { return };
-        let Some(tbl) = d.db.table(t) else { return };
-        let rids: Vec<u32> = records
-            .iter()
-            .filter_map(|&r| tbl.records.get(r).map(|x| x.id))
-            .collect();
-        for id in rids {
-            if let Some(i) =
-                d.db.table(t)
-                    .and_then(|x| x.records.iter().position(|r| r.id == id))
-            {
-                d.db.delete_record(t, i);
-            }
-        }
+        d.db.delete_records(t, records);
         self.editing = None;
         self.created = None;
         self.restore_found(ids);
@@ -1010,9 +998,7 @@ impl App {
         }
         // The privilege set's "Allow exporting".
         if self.doc.as_ref().is_some_and(|d| !d.db.can_export()) {
-            let msg = crate::security_ui::denied().to_string();
-            self.messages.push((String::new(), msg));
-            return;
+            return self.deny();
         }
         let Some(d) = self.doc.as_ref() else { return };
         let Some(l) = d.layouts.get(self.layout) else {
@@ -1718,6 +1704,8 @@ impl App {
                     self.messages.push((t("Import Records").to_string(), msg));
                 }
             }
+            // The refused action's own alert says it.
+            Err(e) if e == engine::DENIED_MESSAGE => {}
             Err(e) => {
                 let e = match e.as_str() {
                     engine::import::TOO_MANY_REPETITIONS => {

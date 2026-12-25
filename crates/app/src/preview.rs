@@ -256,9 +256,15 @@ pub fn draw(
                 }?;
                 Some((tbl, rec, field as u32))
             });
+            // As Browse mode: <No Access> for what the account cannot see.
+            let unseen = match (at, o.field) {
+                (Some((t, r, f)), _) => !doc.db.can_see(t, r, f),
+                (None, Some(f)) => print::no_access(&doc.db, layout_to, f, band.record),
+                _ => false,
+            };
             let value = at.map(|(t, r, f)| doc.db.value(t, r, f));
             let cond_look;
-            let lk = if o.conditions.is_empty() {
+            let lk = if o.conditions.is_empty() || unseen {
                 lk
             } else {
                 let v = value
@@ -274,6 +280,11 @@ pub fn draw(
             }
             if let Some(p) = o.picture.and_then(|id| doc.db.pictures.get(&id)) {
                 crate::container::picture(ui.ctx(), &painter, r, p.data());
+            }
+            if unseen {
+                let ink = lk.paint_text_ink(&painter, r, engine::NO_ACCESS_TEXT);
+                ink_node(ui, ink, engine::NO_ACCESS_TEXT, lk);
+                continue;
             }
             // LAY-08 v1.2 §2.7: a checkbox or radio set draws its items.
             if let (3 | 4, Some(vl), Some(v)) = (o.display, o.value_list, value.as_ref()) {

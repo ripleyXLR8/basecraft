@@ -1132,6 +1132,10 @@ impl App {
     /// ponytail: FileMaker's dialog options (details for analysis tools,
     /// binary data) are left off; add a dialog when they are wanted.
     fn save_xml(&mut self) {
+        // IO-07 §2: files open with full access only.
+        if self.doc.as_ref().is_some_and(|d| !d.db.full_access()) {
+            return self.deny();
+        }
         if !self.commit_record() {
             return;
         }
@@ -1383,6 +1387,8 @@ impl App {
         let window = self.script_window()?;
         let other_windows = self.other_windows();
         let row = self.active_row();
+        // Records a step deletes may take others along, of any table.
+        let ids = self.found_ids();
         let d = self.doc.as_mut()?;
         d.db.windows.portal_row = row.map(|(to, r, _)| (to, r));
         let mut engine = self.engine.take()?;
@@ -1446,6 +1452,7 @@ impl App {
                 .map(|r| (r.criteria.iter().cloned().collect(), r.omit))
                 .collect();
         }
+        self.restore_found(ids);
         if let Some(t2) = self.table() {
             self.found.insert(t2, window.found);
             self.current.insert(t2, window.current);
@@ -2156,6 +2163,9 @@ impl App {
 
     /// View › Layout Mode: edits a copy of the current layout.
     fn enter_layout(&mut self) {
+        if self.mode() != Mode::Layout && self.doc.is_some() && !self.may_edit_layout(self.layout) {
+            return self.deny();
+        }
         // Phone mode: no Layout mode (no room for the inspector).
         if self.phone
             || self.mode() == Mode::Layout
@@ -2207,6 +2217,7 @@ impl App {
                     self.fire(event::MODE_ENTER);
                 }
             }
+            design::Then::Switch(i) if !self.may_edit_layout(i) => self.deny(),
             design::Then::Switch(i) => {
                 self.layout = i;
                 self.designer = self.doc.as_ref().map(|d| design::Designer::new(d, i));
@@ -2215,7 +2226,12 @@ impl App {
             // current layout were saved or dropped by the question before).
             design::Then::Op(op) => {
                 let Some(d) = self.doc.as_mut() else { return };
-                match design::run_layout_op(d, self.layout, &op) {
+                // Layouts are made and deleted with « Tous modifiables »
+                // (id 0: the set's choice for all of them), full access or not.
+                d.db.access.elevated = d.db.layout_access(0) == fmp12::security::MODIFIABLE;
+                let done = design::run_layout_op(d, self.layout, &op);
+                d.db.access.elevated = false;
+                match done {
                     Ok(i) => {
                         self.layout = i;
                         self.designer = Some(design::Designer::new(d, i));
@@ -2262,6 +2278,9 @@ impl App {
     }
 
     fn open_workspace(&mut self) {
+        if self.engine.is_some() && !self.may_edit_scripts() {
+            return self.deny();
+        }
         if let Some(e) = self.engine.as_ref() {
             self.workspace.show_scripts(&e.scripts);
         }
@@ -3363,7 +3382,8 @@ fn merge_fields(
             } else {
                 *doc.related(layout_to, rec?, to).first()?
             };
-            Some(doc.db.value(tbl.id, r, f).to_text())
+            let v = doc.db.shown_value(tbl.id, r, f, 1, None);
+            Some(v.map_or(engine::NO_ACCESS_TEXT.into(), |v| v.to_text()))
         });
         out.push_str(&value.unwrap_or_default());
         rest = &rest[a + b + 2..];
@@ -3858,6 +3878,9 @@ fn new_portal_row(
 ) -> Option<bool> {
     let (_, field, rep) = c.field.filter(|f| (f.0 & 0xFFF) as u32 == to)?;
     let field = field as u32;
+    if doc.db.field_access(doc.db.table_of(to)?.id, field) != fmp12::security::MODIFIABLE {
+        return None;
+    }
     let id = ui.scope_id().with(("portal_new", portal, c.id));
     let mut s = String::new();
     display::put_editor(ui, display::edit_rect(c, lk, r, &s), lk.edit(&mut s).id(id));
@@ -4074,7 +4097,7 @@ fn draw_field(
         (Mode::Find | Mode::Layout | Mode::Preview, _) | (Mode::Browse, None) => {}
         // FileMaker draws <No Access> for a field the account cannot see.
         (Mode::Browse, Some(rec)) if !doc.db.can_see(t, rec, field) => {
-            text(painter, "<No Access>", lk);
+            text(painter, engine::NO_ACCESS_TEXT, lk);
         }
         (Mode::Browse, Some(rec)) if is_container => {
             let v = doc.db.value_rep(t, rec, field, rep);
@@ -4193,6 +4216,7 @@ fn draw_field(
                     .value_lists
                     .iter()
                     .find(|v| v.id == vl && matches!(v.source, Source::Custom(_)))
+                    .filter(|_| doc.db.value_list_access(vl) == fmp12::security::MODIFIABLE)
                     .map(|v| (v.id, v.name.clone())),
                 _ => None,
             };
@@ -4806,7 +4830,7 @@ fn commit_field(
     }
     let v = db
         .table(t)
-        .and_then(|x| x.records.get(rec)?.values.get(&field).cloned())
+        .and_then(|x| x.raw(rec, field).cloned())
         .unwrap_or_default();
     let v = if read {
         match db.entered_text(t, field, &v) {

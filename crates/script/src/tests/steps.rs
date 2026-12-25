@@ -79,7 +79,7 @@ fn rawf(id: u16, f: u32, calcs: &[Calc], options: u32) -> Step {
 }
 
 /// Puts the three fields on layout 1, named after them.
-fn with_fields(h: &mut TestHost) {
+pub(super) fn with_fields(h: &mut TestHost) {
     h.db.layouts[0].objects = [(NAME, "Name"), (AGE, "Age"), (CITY, "City")]
         .iter()
         .enumerate()

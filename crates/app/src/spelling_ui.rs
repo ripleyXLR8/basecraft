@@ -391,13 +391,17 @@ impl App {
     /// The text fields of record `r` of table `t`: (table, record, key,
     /// whole value range, value).
     fn spell_record(&self, t: u32, r: usize) -> Vec<(u32, usize, u32, Range<usize>, String)> {
-        let Some(tbl) = self.doc.as_ref().and_then(|d| d.db.table(t)) else {
+        let Some(db) = self.doc.as_ref().map(|d| &d.db) else {
+            return Vec::new();
+        };
+        let Some(tbl) = db.table(t) else {
             return Vec::new();
         };
         tbl.fields
             .iter()
             .filter(|f| {
                 f.kind == fmp12::schema::FieldKind::Normal
+                    && db.can_see(t, r, f.id)
                     && f.data_type == fmp12::schema::DataType::Text
             })
             .filter_map(|f| {

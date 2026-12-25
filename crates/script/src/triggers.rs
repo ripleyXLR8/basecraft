@@ -257,6 +257,10 @@ impl Engine {
         let Some(i) = self.scripts.iter().position(|s| s.id == script) else {
             return false;
         };
+        // As a missing script: the event goes on.
+        if host.db().script_access(script) == fmp12::security::NO_ACCESS {
+            return false;
+        }
         let value = param
             .and_then(|c: Calc| {
                 let mut frame = crate::bare_frame(host.window().layout);

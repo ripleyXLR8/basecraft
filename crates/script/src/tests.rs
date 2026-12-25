@@ -1511,6 +1511,7 @@ mod datafiles;
 mod front;
 #[cfg(not(target_arch = "wasm32"))]
 mod net;
+mod privileges;
 mod rec07;
 mod steps;
 mod triggers;

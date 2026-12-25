@@ -445,7 +445,21 @@ pub fn import(
         }
         _ => Vec::new(),
     };
-    if db.foreign(table).is_some() {
+    let adds = match &opts.mode {
+        Mode::Add => true,
+        Mode::Update { add_remaining, .. } | Mode::Replace { add_remaining } => *add_remaining,
+    };
+    // 🔸 What FileMaker does with a mapped field that may not be modified.
+    let fixed =
+        |(f, ..): &(u32, DataType, u32)| db.field_access(table, *f) != fmp12::security::MODIFIABLE;
+    let denied = if targets.iter().flatten().any(fixed) {
+        Some(crate::FIELD_DENIED)
+    } else {
+        (db.foreign(table).is_some() || adds && !db.can(crate::Action::Create, table, None))
+            .then_some(crate::RECORD_DENIED)
+    };
+    if denied.is_some() {
+        db.access.denied = denied;
         return Err(crate::DENIED_MESSAGE.into());
     }
     let ti = db
@@ -551,29 +565,26 @@ pub fn import(
                 .collect(),
             Mode::Replace { .. } => found.get(k).copied().into_iter().collect(),
         };
-        let add = dest.is_empty()
-            && match &opts.mode {
-                Mode::Add => true,
-                Mode::Update { add_remaining, .. } | Mode::Replace { add_remaining } => {
-                    *add_remaining
-                }
-            };
+        let add = dest.is_empty() && adds;
         if dest.is_empty() && !add {
             report.skipped += 1;
             continue;
         }
         let targets_now: Vec<(usize, bool)> = if add {
-            let r = if opts.auto_enter {
-                db.new_record(table).ok_or("no such table")?
-            } else {
-                db.tables[ti].new_record()
-            };
+            let r = db
+                .new_record_with(table, opts.auto_enter)
+                .ok_or(crate::DENIED_MESSAGE)?;
             vec![(r, true)]
         } else {
             dest.into_iter().map(|r| (r, false)).collect()
         };
         let mut skipped_row = false;
         for (r, new) in targets_now {
+            if !new && !db.can(crate::Action::Edit, table, Some(r)) {
+                db.access.denied = Some(crate::RECORD_DENIED);
+                skipped_row = true;
+                continue;
+            }
             let before = db.tables[ti].records[r].values.clone();
             for (f, reps, texts) in &values {
                 for n in 1..=*reps {

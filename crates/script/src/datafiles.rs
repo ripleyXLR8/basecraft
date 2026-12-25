@@ -201,7 +201,8 @@ impl Engine {
                 let v = match target(s) {
                     Target::Variable(n) => variable(&self.session.globals, frame, &n),
                     Target::Field(f) => {
-                        Value::text(self.field_value(host, f).ok_or(error::RECORD_MISSING)?)
+                        let v = self.shown_field_value(host, f);
+                        Value::text(v.ok_or(error::RECORD_MISSING)?)
                     }
                     Target::None => Value::empty(),
                 };
@@ -468,8 +469,10 @@ impl Engine {
                 Target::Field(f) => {
                     let (table, _, rec) = Self::context(host);
                     let rec = rec.ok_or(error::RECORD_MISSING)?;
+                    let rep = f.repetition.max(1) as u32;
                     host.db()
-                        .value_rep(table, rec, f.field, f.repetition.max(1) as u32)
+                        .shown_value(table, rec, f.field, rep, None)
+                        .unwrap_or_else(Value::empty)
                 }
                 Target::None => return Err(err::COMMAND_INVALID),
             };

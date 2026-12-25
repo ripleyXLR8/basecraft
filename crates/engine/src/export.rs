@@ -140,7 +140,8 @@ pub fn columns(db: &Database, to: u32, names: &[String]) -> Result<Vec<Column>, 
 /// Values of `field` of occurrence `field_to` for record `record` seen from
 /// occurrence `from`: one value for the record's own field, one per related
 /// record otherwise. Summary fields summarize `found` (running ones up to
-/// the record).
+/// the record). A value the account may not see is empty (🔸 FileMaker's
+/// own output is not in the specs).
 pub fn values_through(
     db: &Database,
     from: u32,
@@ -153,6 +154,9 @@ pub fn values_through(
         return Vec::new();
     };
     if field_to == from {
+        if !db.can_see(t.id, record, field) {
+            return vec![Value::empty()];
+        }
         let summary = t.field(field).is_some_and(|f| f.kind == FieldKind::Summary);
         return vec![if summary {
             crate::summary_at(db, t.id, field, record, found, &[])
@@ -162,7 +166,10 @@ pub fn values_through(
     }
     db.related(from, record, field_to)
         .into_iter()
-        .map(|r| db.value(t.id, r, field))
+        .map(|r| {
+            db.shown_value(t.id, r, field, 1, None)
+                .unwrap_or_else(Value::empty)
+        })
         .collect()
 }
 
@@ -348,6 +355,10 @@ impl Export<'_> {
         let Some(f) = t.field(c.field) else {
             return vec![String::new()];
         };
+        if !self.db.can_see(c.table, record, c.field) {
+            let n = if all_reps { repetitions(f) } else { 1 };
+            return vec![String::new(); n as usize];
+        }
         // Unformatted, a normal field exports as stored (a container as
         // its file name or path).
         let raw =
@@ -464,7 +475,10 @@ impl Export<'_> {
                 for (i, s) in texts.iter().take(reps).enumerate() {
                     let rep = i as u32 + 1;
                     let v = match (c.data_type, c.to == self.to) {
-                        (DataType::Container, true) => self.db.value_rep(c.table, r, c.field, rep),
+                        (DataType::Container, true) => self
+                            .db
+                            .shown_value(c.table, r, c.field, rep, None)
+                            .unwrap_or_else(Value::empty),
                         (DataType::Container, false) => {
                             values_through(self.db, self.to, r, c.to, c.field, self.found)
                                 .into_iter()

@@ -97,10 +97,29 @@ struct Shape {
 }
 
 fn layout<'a>(db: &'a Database, name: &str) -> Result<&'a fmp12::layouts::Layout, u32> {
-    db.layouts
+    let l = db
+        .layouts
         .iter()
         .find(|l| l.name == name && l.table_occurrence != 0)
-        .ok_or(error::LAYOUT_MISSING)
+        .ok_or(error::LAYOUT_MISSING)?;
+    if db.layout_access(l.id) == fmp12::security::NO_ACCESS {
+        return Err(engine::PRIVILEGES); // 🔸 as Go to Layout
+    }
+    Ok(l)
+}
+
+/// The code of a record action that made nothing: the privileges' one, or
+/// `other`.
+fn refused(db: &mut Database, other: u32) -> u32 {
+    db.last_denied().unwrap_or(other)
+}
+
+/// Takes back record `r`, just created by the request (the last one): no
+/// Delete privilege is needed.
+fn uncreate(db: &mut Database, table: u32, r: usize) {
+    if let Some(t) = db.tables.iter_mut().find(|t| t.id == table) {
+        t.records.truncate(r);
+    }
 }
 
 fn to_name(db: &Database, to: u32) -> String {
@@ -161,7 +180,9 @@ fn shape(db: &Database, l: &fmp12::layouts::Layout) -> Shape {
 /// A field's value as the Data API gives it: numbers as JSON numbers,
 /// containers as their file name, the rest as text.
 fn json_value(db: &Database, table: u32, record: usize, field: u32) -> Json {
-    let v = db.value(table, record, field);
+    let v = db
+        .shown_value(table, record, field, 1, None)
+        .unwrap_or_else(Value::empty);
     let dt = db
         .table(table)
         .and_then(|t| t.field(field))
@@ -327,7 +348,10 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
                 values.push((engine::rep_key(f, 1), text(v)));
             }
             let (r, created) = if *action == "create" {
-                (db.new_record(table).ok_or(TABLE_MISSING)?, true)
+                match db.new_record(table) {
+                    Some(r) => (r, true),
+                    None => return Err(refused(db, TABLE_MISSING).into()),
+                }
             } else {
                 (by_id(db)?, false)
             };
@@ -337,7 +361,7 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
                 let sh = shape(host.db(), l);
                 if pd.keys().any(|k| !sh.portals.iter().any(|p| p.0 == *k)) {
                     if created {
-                        delete_records(host, table, &[r]);
+                        uncreate(host.db(), table, r);
                     }
                     return Err(error::FIELD_MISSING.into());
                 }
@@ -345,6 +369,12 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
             let db = host.db();
             let old = db.table(table).and_then(|t| t.records.get(r)).cloned();
             db.set_values(table, r, &values);
+            if let Some(code) = db.last_denied() {
+                if created {
+                    uncreate(db, table, r);
+                }
+                return Err(code.into());
+            }
             let script = req
                 .pointer("/options/entrymode")
                 .and_then(Json::as_str)
@@ -353,7 +383,7 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
                 let bad = db.validate(table, r).first().map(|b| b.rule.code());
                 if let Some(code) = bad {
                     if created {
-                        delete_records(host, table, &[r]);
+                        uncreate(host.db(), table, r);
                     } else if let (Some(t), Some(old)) =
                         (host.db().tables.iter_mut().find(|t| t.id == table), old)
                     {
@@ -375,7 +405,9 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
         }
         "duplicate" => {
             let r = by_id(db)?;
-            let n = db.duplicate_record(table, r).ok_or(error::RECORD_MISSING)?;
+            let Some(n) = db.duplicate_record(table, r) else {
+                return Err(refused(db, error::RECORD_MISSING).into());
+            };
             db.assign_serials(table, n, engine::When::Commit);
             Ok(obj([
                 ("recordId", q(&record_id(db, table, n))),
@@ -385,7 +417,10 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
         _ => {
             let r = by_id(db)?;
             delete_records(host, table, &[r]);
-            Ok("{}".into())
+            match host.db().last_denied() {
+                Some(code) => Err(code.into()),
+                None => Ok("{}".into()),
+            }
         }
     }
 }

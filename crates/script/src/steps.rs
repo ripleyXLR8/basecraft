@@ -387,16 +387,22 @@ impl Engine {
                     _ if ft == Some(t) => (t, r),
                     _ => return Err(error::RECORD_MISSING),
                 };
-                let v = db.value(t, r, f.field).to_text();
+                let v = db.shown_value(t, r, f.field, 1, None);
+                let v = v.map_or(String::new(), |v| v.to_text());
                 self.insert(host, f, &v, o & bit::SELECT != 0)?;
                 Ok(Flow::Next)
             })(),
+            EXPORT_FIELD | SAVE_AS_EXCEL if !host.db().can_export() => Err(engine::PRIVILEGES),
+            // 🔸 Which right governs it: printing, as `print-pdf`.
+            SAVE_AS_PDF if !host.db().can_print() => Err(engine::PRIVILEGES),
             EXPORT_FIELD => (|| {
                 if let Some(r) = self.export_field_stored(host, frame, s) {
                     return r;
                 }
                 let f = s.inline_field().ok_or(error::FIELD_MISSING)?;
-                let text = self.field_value(host, f).ok_or(error::RECORD_MISSING)?;
+                let text = self
+                    .shown_field_value(host, f)
+                    .ok_or(error::RECORD_MISSING)?;
                 ui(UiRequest::ExportField {
                     path: stored_path(p),
                     text,
@@ -1371,7 +1377,13 @@ impl Engine {
         s: &Step,
         op: Edit,
     ) -> Result<(), u32> {
-        let v = self.field_value(host, f).ok_or(error::RECORD_MISSING)?;
+        // Cutting or pasting in a text one does not see would lose it.
+        if op != Edit::Copy && !Self::sees(host, f) {
+            return Err(engine::FIELD_DENIED);
+        }
+        let v = self
+            .shown_field_value(host, f)
+            .ok_or(error::RECORD_MISSING)?;
         let len = u32::try_from(v.chars().count()).unwrap_or(u32::MAX);
         let w = host.window();
         let active = (w.field == Some(f)).then(|| {
@@ -1435,8 +1447,8 @@ impl Engine {
             let (Some(t), Some(r)) = (db.table_of(occ), r) else {
                 return String::new();
             };
-            let v = db.value_rep(t.id, r, f, rep.max(1));
-            v.to_text().replace('\r', "\u{b}")
+            let v = db.shown_value(t.id, r, f, rep.max(1), None);
+            v.map_or(String::new(), |v| v.to_text().replace('\r', "\u{b}"))
         };
         let source = |occ: u32, r: usize| {
             if occ == to {

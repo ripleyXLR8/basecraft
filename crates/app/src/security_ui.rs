@@ -903,6 +903,31 @@ impl App {
         }
     }
 
+    /// The alert of an action the privileges refuse.
+    pub(crate) fn deny(&mut self) {
+        self.messages.push((String::new(), denied().to_string()));
+    }
+
+    /// Whether the account may modify layout `i` (SEC-02 §2.1: the sets
+    /// other than [Full Access] only view layouts).
+    pub(crate) fn may_edit_layout(&self, i: usize) -> bool {
+        self.doc.as_ref().is_some_and(|d| {
+            d.layouts
+                .get(i)
+                .is_none_or(|l| d.db.layout_access(l.id) == security::MODIFIABLE)
+        })
+    }
+
+    /// Whether the account may modify every script, new ones too (id 0:
+    /// the set's choice for all scripts): the workspace saves them all.
+    pub(crate) fn may_edit_scripts(&self) -> bool {
+        let modifiable =
+            |id| (self.doc.as_ref()).is_none_or(|d| d.db.script_access(id) == security::MODIFIABLE);
+        self.engine
+            .as_ref()
+            .is_some_and(|e| modifiable(0) && e.scripts.iter().all(|s| modifiable(s.id)))
+    }
+
     /// The login dialog, Manage Security, and the alert for an action the
     /// privileges refused (once per refusal).
     pub(crate) fn security_dialogs(&mut self, ctx: &egui::Context) {
@@ -913,7 +938,7 @@ impl App {
         if let Some(d) = self.doc.as_mut()
             && d.db.last_denied().is_some()
         {
-            self.messages.push((String::new(), denied().to_string()));
+            self.deny();
         }
         self.manage_ui(ctx);
     }

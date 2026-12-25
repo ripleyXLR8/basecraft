@@ -410,6 +410,10 @@ impl App {
                 );
                 x += w;
                 let (name, is_calc, _) = names.get(&f).cloned().unwrap_or_default();
+                if !d.db.can_see(t, rec, f) {
+                    cell_text(ui, cell, engine::NO_ACCESS_TEXT, &name, f);
+                    continue;
+                }
                 if is_calc || !d.db.can_edit_field(t, rec, f) {
                     // As the window sees it: summaries over the found set.
                     let fs = engine::FoundSet {
@@ -490,7 +494,10 @@ impl App {
                 let v =
                     d.db.related(layout_to, rec, *to)
                         .first()
-                        .and_then(|r| Some(d.db.value(d.db.table_of(*to)?.id, *r, *f).to_text()))
+                        .and_then(|r| {
+                            let v = d.db.shown_value(d.db.table_of(*to)?.id, *r, *f, 1, None);
+                            Some(v.map_or(engine::NO_ACCESS_TEXT.into(), |v| v.to_text()))
+                        })
                         .unwrap_or_default();
                 cell_text(ui, cell, &v, name, *f);
             }
@@ -535,17 +542,19 @@ impl App {
             for (k, f) in totals {
                 let x = row.left() + MARGIN + widths[..k].iter().sum::<f32>();
                 let num = names.get(&f).is_some_and(|n| n.2);
+                // Only the values the account may see count.
+                let shown = |r: &usize| {
+                    let v = d.db.shown_value(t, *r, f, 1, None);
+                    v.map_or(String::new(), |v| v.to_text())
+                };
                 let text = if num {
                     let sum: f64 = found
                         .iter()
-                        .filter_map(|r| d.db.value(t, *r, f).to_text().trim().parse::<f64>().ok())
+                        .filter_map(|r| shown(r).trim().parse::<f64>().ok())
                         .sum();
                     format!("{} {sum}", tv("Total"))
                 } else {
-                    let n = found
-                        .iter()
-                        .filter(|r| !d.db.value(t, **r, f).to_text().is_empty())
-                        .count();
+                    let n = found.iter().filter(|r| !shown(r).is_empty()).count();
                     format!("{} {n}", tv("Count"))
                 };
                 let cell = egui::Rect::from_min_size(

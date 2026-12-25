@@ -5113,3 +5113,122 @@ fn manage_steps_pause_and_error_104_alerts() {
     assert_eq!(a.len(), 1);
     assert_eq!(a[0].buttons, ["OK"]);
 }
+
+/// Makes `app`'s open file one of an account with a copy of [Read-Only
+/// Access] changed by `change`.
+fn restrict(app: &mut App, change: impl FnOnce(&mut fmp12::security::PrivilegeSet)) {
+    use fmp12::security::{Account, Security};
+    let blank = include_bytes!("../../fmp12/assets/blank.fmp12").to_vec();
+    let mut sec = Security::load(&fmp12::File::from_bytes(blank).unwrap()).unwrap();
+    let mut set = sec.sets[2].clone();
+    change(&mut set);
+    let id = sec.add_set(set);
+    sec.add_account(Account::new("v", "test123", id));
+    app.doc.as_mut().unwrap().db.access = engine::Access {
+        session: Some(sec.login("v", "test123").unwrap()),
+        ..Default::default()
+    };
+}
+
+/// SEC-02 §2.1, §2.2: an account that only views layouts and only runs
+/// scripts reaches neither Layout mode nor the Script Workspace, nor
+/// (IO-07 §2) the XML copy: the menu commands are off, and each action is
+/// refused with the privilege alert.
+#[test]
+fn layout_mode_and_workspace_need_modifiable() {
+    let (mut app, ..) = dates_app();
+    assert!(app.may_edit_layout(app.layout) && app.may_edit_scripts());
+    restrict(&mut app, |_| {});
+    let mut h = harness_for(app);
+    h.run_steps(2);
+    for f in [
+        (|a: &mut App| a.enter_layout()) as fn(&mut App),
+        |a| a.open_workspace(),
+        |a| a.save_xml(),
+    ] {
+        f(h.state_mut());
+        h.run_steps(3);
+        assert!(h.state().mode() == Mode::Browse && !h.state().workspace.open);
+        h.get_by_label(security_ui::denied());
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+        assert!(h.query_by_label(security_ui::denied()).is_none());
+    }
+}
+
+/// SEC-02 §2.5: Browse, Preview and Table view draw `<No Access>`, not the
+/// value of a field the account cannot see.
+#[test]
+fn unseen_values_are_drawn_nowhere() {
+    use fmp12::security::{NO_ACCESS, RecordAccess, TableAccess};
+    let (mut app, t, [_, ts, _]) = dates_app();
+    restrict(&mut app, |s| {
+        let mut a = TableAccess {
+            access: RecordAccess::ALL,
+            ..Default::default()
+        };
+        a.fields.insert(ts, NO_ACCESS);
+        s.tables.insert(t, a);
+    });
+    let mut h = harness_for(app);
+    let check = |h: &Harness<'_, App>, what: &str| {
+        let shown = crate::lay02_tests::painted(h);
+        let has = |s: &str| shown.iter().any(|x| x.contains(s));
+        assert!(
+            !has("10:00") && has(engine::NO_ACCESS_TEXT),
+            "{what}: {shown:?}"
+        );
+    };
+    for view in [View::Form, View::List, View::Table] {
+        h.state_mut().set_view(view);
+        h.run_steps(3);
+        check(&h, &format!("{view:?}"));
+    }
+    h.state_mut().set_view(View::Form);
+    h.state_mut().mode = Some(Mode::Preview);
+    h.run_steps(3);
+    assert!(h.state().mode() == Mode::Preview);
+    check(&h, "Preview");
+}
+
+/// SEC-02 §2.1: a read-only account types into a global field, and the
+/// value stays when the field is left; an ordinary field takes nothing.
+#[test]
+fn read_only_account_types_into_a_global() {
+    let (mut app, t, [d, ts, _]) = dates_app();
+    let db = &mut app.doc.as_mut().unwrap().db;
+    let tbl = db.tables.iter_mut().find(|x| x.id == t).unwrap();
+    let f = tbl.fields.iter_mut().find(|f| f.id == d).unwrap();
+    let global = f.def.store_options().with_global(true);
+    f.def.options.splice(2.., global.bytes().iter().copied());
+    restrict(&mut app, |_| {});
+    calc::functions::set_use_system_formats(false);
+    let mut h = harness_for(app);
+    h.run_steps(3);
+    click_input(&mut h, 0);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("3/4/2005".into()));
+    h.run_steps(2);
+    // Left by a click beside it: the global is the only edit box, Tab
+    // would come back to it.
+    let at = egui::pos2(700.0, 600.0);
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(3);
+    assert!(h.ctx.memory(|m| m.focused()).is_none());
+    assert!(h.query_by_label(security_ui::denied()).is_none());
+    let stored = |h: &Harness<'_, App>, f| {
+        let db = &h.state().doc.as_ref().unwrap().db;
+        db.stored_rep(t, 0, f, 1).unwrap_or_default().to_string()
+    };
+    assert_eq!(stored(&h, d), "3/4/2005");
+    assert_eq!(stored(&h, ts), "1/31/2024 10:00 AM");
+    calc::functions::set_use_system_formats(true);
+}

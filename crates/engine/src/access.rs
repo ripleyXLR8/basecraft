@@ -33,6 +33,9 @@ pub(crate) fn load_security(file: &fmp12::File) -> Result<Security, fmp12::Error
     Security::load(file)
 }
 
+/// What FileMaker draws for a value the account may not see.
+pub const NO_ACCESS_TEXT: &str = "<No Access>";
+
 /// The actions of a record privilege.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -158,7 +161,10 @@ impl Database {
     /// Whether the account may manage accounts at all: full access or
     /// "manage accounts" (9). Checked first (SEC-01 v1.4 L26).
     fn may_manage_accounts(&self) -> Result<(), u32> {
-        if self.full_access() || self.allows(security::flag::MANAGE_ACCOUNTS) {
+        if self
+            .own_set()
+            .is_none_or(|s| s.allows(security::flag::MANAGE_ACCOUNTS))
+        {
             return Ok(());
         }
         Err(PRIVILEGES)
@@ -169,7 +175,7 @@ impl Database {
     /// other than [Full Access] (FileMaker's 9 and 217).
     fn may_manage(&self, set: u32) -> Result<(), u32> {
         self.may_manage_accounts()?;
-        if !self.full_access() && set == 1 {
+        if set == 1 && self.own_set().is_some_and(|s| !s.full_access()) {
             return Err(ADMIN_ACCOUNT);
         }
         Ok(())
@@ -287,7 +293,18 @@ impl Database {
         Ok(bytes)
     }
 
+    /// The privilege set in effect: `None` (no restriction) also while a
+    /// full-access script's step runs (CAL-30 §2.3).
     fn set(&self) -> Option<&PrivilegeSet> {
+        if self.access.elevated {
+            return None;
+        }
+        self.own_set()
+    }
+
+    /// The logged-in account's own set, in a full-access script too: the
+    /// account steps are written as that account ([`Database::save`]).
+    fn own_set(&self) -> Option<&PrivilegeSet> {
         self.access.session.as_ref().map(|s| s.privileges())
     }
 
@@ -339,8 +356,9 @@ impl Database {
     }
 
     /// Field access: [`security::MODIFIABLE`], [`security::VIEW_ONLY`] or
-    /// [`security::NO_ACCESS`].
+    /// [`security::NO_ACCESS`]. `field` may be the key of a repetition.
     pub fn field_access(&self, table: u32, field: u32) -> u8 {
+        let field = crate::split_rep_key(field).0;
         if fmp12::graph::external_source(table).is_some() {
             let set = self.foreign(table).unwrap_or(self).set();
             let id = fmp12::graph::native_id(table);
@@ -354,8 +372,7 @@ impl Database {
 
     /// Whether the account may type into `field` of `record`.
     pub fn can_edit_field(&self, table: u32, record: usize, field: u32) -> bool {
-        self.field_access(table, field) == security::MODIFIABLE
-            && self.can(Action::Edit, table, Some(record))
+        self.edit_denied(table, record, &[field]).is_none()
     }
 
     /// Whether the value of `field` of `record` may be shown (FileMaker
@@ -363,6 +380,27 @@ impl Database {
     pub fn can_see(&self, table: u32, record: usize, field: u32) -> bool {
         self.field_access(table, field) != security::NO_ACCESS
             && self.can(Action::View, table, Some(record))
+    }
+
+    /// The value to show, print or export: [`Database::value_in`], `None`
+    /// where the account may not see it. What only computes with a value
+    /// (relationships, lookups, validation, calculations) reads `value_in`.
+    pub fn shown_value(
+        &self,
+        table: u32,
+        record: usize,
+        field: u32,
+        rep: u32,
+        found: Option<crate::FoundSet>,
+    ) -> Option<Value> {
+        self.can_see(table, record, field)
+            .then(|| self.value_in(table, record, field, rep, found))
+    }
+
+    /// Value list access: a list with no access shows no values.
+    pub fn value_list_access(&self, list: u32) -> u8 {
+        self.set()
+            .map_or(security::MODIFIABLE, |s| s.value_list(list))
     }
 
     /// Layout access: a layout with no access is not listed.
@@ -388,20 +426,31 @@ impl Database {
         self.access.denied.take()
     }
 
-    /// Why setting `values` on `record` is refused, if it is.
-    pub(crate) fn edit_denied(
-        &self,
-        table: u32,
-        record: usize,
-        values: &[(u32, String)],
-    ) -> Option<u32> {
-        if values
+    /// Why setting `fields` (field or repetition keys) of `record` is
+    /// refused, if it is. Global fields are no part of the record: SEC-02
+    /// §2.1, [Read-Only Access] writes them.
+    pub fn edit_denied(&self, table: u32, record: usize, fields: &[u32]) -> Option<u32> {
+        if fields
             .iter()
-            .any(|(f, _)| self.field_access(table, *f) != security::MODIFIABLE)
+            .any(|f| self.field_access(table, *f) != security::MODIFIABLE)
         {
             return Some(FIELD_DENIED);
         }
-        (!self.can(Action::Edit, table, Some(record))).then_some(RECORD_DENIED)
+        let globals = !fields.is_empty()
+            && self
+                .table(table)
+                .is_some_and(|t| fields.iter().all(|f| t.is_global(*f)));
+        (!globals && !self.can(Action::Edit, table, Some(record))).then_some(RECORD_DENIED)
+    }
+
+    /// [`Database::edit_denied`], kept for [`Database::last_denied`]:
+    /// whether the change is refused.
+    pub(crate) fn refuse_edit(&mut self, table: u32, record: usize, fields: &[u32]) -> bool {
+        let code = self.edit_denied(table, record, fields);
+        if code.is_some() {
+            self.access.denied = code;
+        }
+        code.is_some()
     }
 
     /// CAL-30 `Get` values of the logged-in account, by cal01's rules:
@@ -678,6 +727,228 @@ mod tests {
                 .to_text(),
             "[Read-Only Access]"
         );
+    }
+
+    /// An account of a copy of [Read-Only Access] changed by `change`.
+    fn access(change: impl FnOnce(&mut fmp12::security::PrivilegeSet)) -> crate::Access {
+        use fmp12::security::{Account, Security};
+        let blank = include_bytes!("../../fmp12/assets/blank.fmp12").to_vec();
+        let mut sec = Security::load(&fmp12::File::from_bytes(blank).unwrap()).unwrap();
+        let mut set = sec.sets[2].clone();
+        change(&mut set);
+        let id = sec.add_set(set);
+        sec.add_account(Account::new("v", "test123", id));
+        crate::Access {
+            session: Some(sec.login("v", "test123").unwrap()),
+            ..Default::default()
+        }
+    }
+
+    /// `sample`, its fields' access for table T changed.
+    fn seen_by(fields: &[(u32, u8)], records: security::RecordAccess) -> Database {
+        let mut db = crate::tests::sample();
+        db.access = access(|s| {
+            let t = security::TableAccess {
+                access: records,
+                fields: fields.iter().copied().collect(),
+                ..Default::default()
+            };
+            s.tables.insert(crate::tests::T, t);
+        });
+        db
+    }
+
+    /// SEC-02 §2.4: every path that changes records without [`Database::set_values`]
+    /// leaves them as they were (modification counts too) and gives 200;
+    /// §2.1: the global fields can be written.
+    #[test]
+    fn read_only_account_changes_no_record() {
+        use crate::export::Format;
+        use crate::import::{Mapping, Mode, Options, import};
+        use crate::replace::{FindReplace, Hit, ReplaceWith, replace_all, replace_field_contents};
+        use crate::tests::{CITY, NAME, T};
+        let mut db = crate::tests::sample();
+        db.access = access(|_| {});
+        let before = format!("{:?}", db.tables);
+        let all: Vec<usize> = (0..5).collect();
+        let with = ReplaceWith::Value("x".into());
+        for auto in [true, false] {
+            let n = replace_field_contents(&mut db, T, &all, CITY, &with, auto);
+            assert_eq!((n, db.last_denied()), (Ok(0), Some(RECORD_DENIED)));
+        }
+        let fr = FindReplace {
+            find: "Rome".into(),
+            replace: "x".into(),
+            ..Default::default()
+        };
+        assert_eq!(replace_all(&mut db, T, &all, &[CITY], &fr), 0);
+        let hit = Hit {
+            pos: 0,
+            field: CITY,
+            range: 0..4,
+        };
+        assert!(!crate::replace::replace_hit(&mut db, T, &all, &fr, &hit));
+        db.last_denied();
+        db.relookup(T, &all, NAME);
+        assert_eq!(db.last_denied(), Some(RECORD_DENIED));
+        assert!(db.delete_records(T, &all).is_empty());
+        db.last_denied();
+        let update = |add_remaining| Mode::Update {
+            match_fields: vec!["Name".into()],
+            add_remaining,
+        };
+        let replace = |add_remaining| Mode::Replace { add_remaining };
+        for mode in [
+            Mode::Add,
+            update(true),
+            update(false),
+            replace(true),
+            replace(false),
+        ] {
+            for auto_enter in [true, false] {
+                let o = Options {
+                    format: Format::Csv,
+                    mapping: Mapping::ByOrder(vec!["Name".into(), "City".into()]),
+                    mode: mode.clone(),
+                    auto_enter,
+                    ..Default::default()
+                };
+                let rows = vec![vec!["Ada".to_string(), "Lyon".to_string()]];
+                match import(&mut db, T, &all, rows, &o) {
+                    Ok(r) => assert_eq!((r.skipped, r.updated.len()), (1, 0), "{mode:?}"),
+                    Err(e) => assert_eq!(e, DENIED_MESSAGE),
+                }
+                assert_eq!(db.last_denied(), Some(RECORD_DENIED), "{mode:?}");
+            }
+        }
+        assert_eq!(format!("{:?}", db.tables), before);
+
+        // §2.1: « accès en écriture à toutes les rubriques de type Global ».
+        let g = crate::tests::NOTE;
+        let f = db.tables[0].fields.iter_mut().find(|f| f.id == g).unwrap();
+        let global = f.def.store_options().with_global(true);
+        f.def.options.splice(2.., global.bytes().iter().copied());
+        assert!(db.tables[0].is_global(g) && db.can_edit_field(T, 0, g));
+        db.set_values(T, 0, &[(g, "typed".into())]);
+        assert_eq!(
+            (db.last_denied(), &*db.tables[0].globals[&g]),
+            (None, "typed")
+        );
+        db.set_values(T, 0, &[(g, "no".into()), (CITY, "no".into())]);
+        assert_eq!(db.last_denied(), Some(RECORD_DENIED));
+    }
+
+    /// SEC-02 §2.5: a view-only field, its repetitions too, is changed by
+    /// no path (201).
+    #[test]
+    fn view_only_field_is_never_changed() {
+        use crate::export::Format;
+        use crate::import::{Mapping, Options, import};
+        use crate::replace::{ReplaceWith, replace_field_contents};
+        use crate::tests::{CITY, T};
+        let fields = [(CITY, security::VIEW_ONLY)];
+        let mut db = seen_by(&fields, security::RecordAccess::ALL);
+        let before = format!("{:?}", db.tables);
+        let with = ReplaceWith::Value("x".into());
+        assert_eq!(
+            replace_field_contents(&mut db, T, &[0], CITY, &with, false),
+            Ok(0)
+        );
+        assert_eq!(db.last_denied(), Some(FIELD_DENIED));
+        db.set_values(T, 0, &[(crate::rep_key(CITY, 2), "x".into())]);
+        assert_eq!(db.last_denied(), Some(FIELD_DENIED));
+        let o = Options {
+            format: Format::Csv,
+            mapping: Mapping::ByOrder(vec!["City".into()]),
+            ..Default::default()
+        };
+        assert!(import(&mut db, T, &[], vec![vec!["x".into()]], &o).is_err());
+        assert_eq!(db.last_denied(), Some(FIELD_DENIED));
+        assert_eq!(format!("{:?}", db.tables), before);
+    }
+
+    /// SEC-02 §2.2, §2.5: what the account may not see is in no list, no
+    /// search and no exported file; validation still knows the values.
+    #[test]
+    fn unseen_values_are_not_given_out() {
+        use crate::export::{Format, Options, export};
+        use crate::replace::{Direction, FindReplace, find_next};
+        use crate::tests::{CITY, NAME, T};
+        use fmp12::valuelists::{Source, ValueList};
+        let all: Vec<usize> = (0..5).collect();
+        let list = |id, source| ValueList {
+            id,
+            name: format!("L{id}"),
+            source,
+            raw: Vec::new(),
+        };
+        let field = |field| Source::Field {
+            to: T,
+            field,
+            second: None,
+            second_only: false,
+            sort_by_second: false,
+            related_from: None,
+            resort: None,
+        };
+        let records = [
+            security::RecordAccess::ALL,
+            security::RecordAccess {
+                view: Level::No,
+                ..security::RecordAccess::ALL
+            },
+        ];
+        for (records, fields) in [
+            (records[0], vec![(CITY, security::NO_ACCESS)]),
+            (records[1], vec![]),
+        ] {
+            let mut db = seen_by(&fields, records);
+            db.value_lists = vec![list(1, field(CITY)), list(2, field(NAME))];
+            assert_eq!(db.shown_value(T, 0, CITY, 1, None), None);
+            assert_eq!(db.value(T, 0, CITY).to_text(), "Rome");
+            assert!(db.index_values(T, CITY).is_empty());
+            assert!(db.completions(T, CITY, "R").is_empty());
+            assert!(db.value_list_values(1).is_empty());
+            assert_eq!(db.value_list_values_from(1, None).len(), 3);
+            let fr = FindReplace {
+                find: "Rome".into(),
+                ..Default::default()
+            };
+            let hit = find_next(&db, T, &all, &[CITY], &fr, None, Direction::All);
+            assert!(hit.is_none());
+            for format in [Format::Csv, Format::Tab, Format::Merge, Format::Html] {
+                let o = Options {
+                    format,
+                    ..Default::default()
+                };
+                let out = export(&db, T, &all, None, "x", &o).unwrap();
+                let out = String::from_utf8_lossy(&out).into_owned();
+                assert!(!out.contains("Rome"), "{format:?}: {out}");
+                assert_eq!(out.contains("Ada"), !fields.is_empty(), "{format:?}");
+            }
+        }
+        // « Accès refusé » on the list itself.
+        let mut db = crate::tests::sample();
+        db.value_lists = vec![list(1, Source::Custom("a\rb".into()))];
+        db.access = access(|s| {
+            s.set_item(security::VALUE_LISTS, Some(1), security::NO_ACCESS, 0);
+        });
+        assert!(db.value_list_values(1).is_empty());
+        assert_eq!(db.value_list_values_from(1, None), ["a", "b"]);
+    }
+
+    /// SEC-02 §2.1: « Gérer la base de données… » is [Full Access]'s.
+    #[test]
+    fn schema_needs_full_access() {
+        let mut f = protected();
+        let mut ro = Database::load_as(&f, "ro", "test123").unwrap();
+        let before = f.bytes().to_vec();
+        let e = ro.add_table(&mut f, "New").unwrap_err();
+        assert_eq!(e.to_string(), DENIED_MESSAGE);
+        assert!(ro.reload_schema(&mut f, before.clone()).is_err());
+        assert_eq!(*f.bytes(), before[..]);
+        let mut admin = Database::load_as(&f, "Admin", "test123").unwrap();
+        assert!(admin.add_table(&mut f, "New").is_ok());
     }
 
     /// CAL-30 §3 through the engine: G01–G04, G10–G12, G16, G17.

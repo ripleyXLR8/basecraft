@@ -435,6 +435,25 @@ pub fn field_text(
     ctx.field_text(field, band.record, group, body)
 }
 
+/// Whether the account may not see field object `field`'s value for
+/// `record` of occurrence `from` (its first related record's, for a field
+/// of another occurrence).
+pub fn no_access(db: &Database, from: u32, field: (u64, u64, u64), record: Option<usize>) -> bool {
+    let (to, f) = ((field.0 & 0xFFF) as u32, field.1 as u32);
+    let Some(t) = db.table_of(to) else {
+        return false;
+    };
+    let summary = t.field(f).is_some_and(|x| x.kind == FieldKind::Summary);
+    if summary || db.field_access(t.id, f) == fmp12::security::NO_ACCESS {
+        return db.field_access(t.id, f) == fmp12::security::NO_ACCESS;
+    }
+    let shown = match record {
+        Some(r) if to != from => db.related(from, r, to).first().copied(),
+        r => r,
+    };
+    shown.is_some_and(|r| !db.can_see(t.id, r, f))
+}
+
 /// What a band draws its objects with.
 struct Ctx<'a> {
     db: &'a Database,
@@ -499,6 +518,9 @@ impl Ctx<'_> {
         group: &[usize],
         body: bool,
     ) -> String {
+        if no_access(self.db, layout_to(self.layout), field, record) {
+            return engine::NO_ACCESS_TEXT.into();
+        }
         self.field_value(field, record, group, body)
             .map(|v| self.text(&v))
             .unwrap_or_default()
@@ -1861,6 +1883,12 @@ fn draw(
     if objects::hidden(ctx.db, o, oc) {
         return;
     }
+    if o.field
+        .is_some_and(|f| no_access(ctx.db, layout_to(ctx.layout), f, record))
+    {
+        paint_box(out, lk, r);
+        return out.text(lk, r, engine::NO_ACCESS_TEXT);
+    }
     let value = o
         .field
         .and_then(|f| ctx.field_value(f, record, group, body));
@@ -2020,8 +2048,9 @@ fn portal(
             if let Some((to, fid, _)) = c.field {
                 let to = (to & 0xFFF) as u32;
                 if let Some(t) = ctx.db.table_of(to) {
-                    let v = ctx.db.value(t.id, rr, fid as u32);
-                    out.text(lk, cr, &ctx.text(&v));
+                    let v = ctx.db.shown_value(t.id, rr, fid as u32, 1, None);
+                    let s = v.map_or(engine::NO_ACCESS_TEXT.into(), |v| ctx.text(&v));
+                    out.text(lk, cr, &s);
                 }
             } else if c.text.is_some() {
                 paint_styled(out, lk, cr, c, str::to_string);

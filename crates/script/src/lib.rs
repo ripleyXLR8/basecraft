@@ -937,9 +937,13 @@ impl Run {
             e.session.last_error = code as u16;
         }
         if let Some(p) = self.pending.take() {
+            e.elevate(self, host);
             e.answer(self, host, p, answer);
         }
-        e.drive(self, host)
+        let status = e.drive(self, host);
+        // Between two runs the account's own privileges hold.
+        host.db().access.elevated = false;
+        status
     }
 
     /// Runs to the end, answering dialogs with [`Host::dialog`] and
@@ -1480,6 +1484,10 @@ impl Engine {
         self.session.launch();
         let mut run = Run::new(Vec::new());
         match self.scripts.iter().position(|s| s.id == id) {
+            // SEC-02 §2.2: not with the account's « Accès refusé ».
+            Some(_) if host.db().script_access(id) == fmp12::security::NO_ACCESS => {
+                run.early = Some(engine::PRIVILEGES)
+            }
             Some(i) => self.push(host, &mut run, i, parameter.unwrap_or_else(Value::empty)),
             None => run.early = Some(error::SCRIPT_MISSING),
         }
@@ -1549,10 +1557,20 @@ impl Engine {
         run.stack.push(Frame::new(script.id, name, body, parameter));
     }
 
+    /// CAL-30 §2.3: a full-access script's steps run with [Full Access],
+    /// those of the scripts it calls with their own setting.
+    fn elevate(&self, run: &mut Run, host: &mut dyn Host) {
+        host.db().access.elevated = run
+            .stack
+            .top_mut()
+            .is_some_and(|f| self.full_access.contains(&f.script));
+    }
+
     /// Runs steps until the run ends or suspends.
     fn drive(&mut self, run: &mut Run, host: &mut dyn Host) -> Status {
         let mut busy = 0;
         loop {
+            self.elevate(run, host);
             if let Some(d) = run.alerts.pop_front() {
                 run.pending = Some(Pending::Alert);
                 return Status::Suspended(Suspend::Dialog(d));
@@ -1920,7 +1938,7 @@ impl Engine {
                     Pending::Delete { table, records } => {
                         self.close_open();
                         delete_records(host, table, &records);
-                        0
+                        host.db().last_denied().unwrap_or(0)
                     }
                     _ => recordsteps::code(rs::delete_record(&mut Recs { e: self, host }))
                         .err()
@@ -2488,13 +2506,16 @@ impl Engine {
                     };
                     // SCR-13 §2.2 through fmstore::runtime::fieldsteps.
                     let (values, next) = fieldsteps::serials(&initial, increment, w.found.len());
+                    let mut n = 0;
                     for (&r, v) in w.found.iter().zip(values) {
                         let with = ReplaceWith::Value(v);
-                        replace_field_contents(host.db(), table, &[r], f.field, &with, auto_enter)
+                        let db = host.db();
+                        n += replace_field_contents(db, table, &[r], f.field, &with, auto_enter)
                             .map_err(|_| error::FIELD_MISSING)?;
                     }
                     let db = host.db();
                     if p.byte(4) == Some(1)
+                        && n > 0
                         && let Some(fd) = db
                             .tables
                             .iter_mut()
@@ -3128,6 +3149,10 @@ impl Engine {
     }
 
     fn go_to_layout(&mut self, host: &mut dyn Host, layout: u32) -> Result<(), u32> {
+        // 🔸 The code (SEC-02 §4): as a script with no access.
+        if host.db().layout_access(layout) == fmp12::security::NO_ACCESS {
+            return Err(engine::PRIVILEGES);
+        }
         self.commit(host)?;
         let current = host.window().layout;
         let db = host.db();
@@ -3252,6 +3277,23 @@ impl Engine {
         Some(db.value(t.id, r, f.field).to_text())
     }
 
+    /// Whether the account may see field `f` of the current record (or
+    /// of its first related record).
+    fn sees(host: &mut dyn Host, f: FieldRef) -> bool {
+        Self::field_key(host, f).is_none_or(|(t, r, key)| host.db().can_see(t, r, key))
+    }
+
+    /// [`Self::field_value`] to give out (clipboard, files): empty where
+    /// the account may not see it.
+    fn shown_field_value(&mut self, host: &mut dyn Host, f: FieldRef) -> Option<String> {
+        let v = self.field_value(host, f)?;
+        Some(if Self::sees(host, f) {
+            v
+        } else {
+            String::new()
+        })
+    }
+
     /// Insert Text, Insert Calculated Result, Insert Current Date, Time
     /// and User Name (SCR-13): into a field that is not active and that no
     /// object of the layout shows, 102 and nothing written (v1.2 §2.3,
@@ -3370,9 +3412,13 @@ impl Engine {
                 .first()
                 .ok_or(error::RECORD_MISSING)?
         };
+        let key = engine::rep_key(f.field, f.repetition.max(1) as u32);
+        // Before the record opens: a refused change leaves nothing behind.
+        if let Some(code) = db.edit_denied(tid, r, &[key]) {
+            return Err(code);
+        }
         // Containers join the table's store (Base64Decode, Insert File…).
         let text = db.store_value(tid, f.field, &v);
-        let key = engine::rep_key(f.field, f.repetition.max(1) as u32);
         let ti = db
             .tables
             .iter()
@@ -3558,35 +3604,24 @@ fn confirm_delete(message: &str, table: u32, records: Vec<usize>) -> Flow {
     Flow::Suspend(Suspend::Dialog(d), Pending::Delete { table, records })
 }
 
-/// Deletes records (table indexes) and fixes the window's found set.
-/// Another file's records stay: the step gives 200.
+/// Deletes records (table indexes), with the related records their
+/// relationships delete, and fixes the window's found set. Records the
+/// account may not delete, or of another file, stay: the step gives 200.
 fn delete_records(host: &mut dyn Host, table: u32, records: &[usize]) {
-    let db = host.db();
-    if db.foreign(table).is_some() {
-        db.access.denied = Some(engine::RECORD_DENIED);
+    let (layout, found) = (host.window().layout, host.window().found.clone());
+    let ids = |db: &Database| -> Vec<u32> {
+        layout_table(db, layout).map_or(vec![], |(_, t)| t.records.iter().map(|r| r.id).collect())
+    };
+    let old = ids(host.db());
+    if host.db().delete_records(table, records).is_empty() {
         return;
     }
-    let mut del = records.to_vec();
-    del.sort_unstable();
-    del.dedup();
-    if let Some(t) = host.db().tables.iter_mut().find(|t| t.id == table) {
-        for &r in del.iter().rev() {
-            if r < t.records.len() {
-                t.records.remove(r);
-            }
-        }
-    }
-    // Records of another table (a portal row): the found set stays.
-    let layout = host.window().layout;
-    if layout_table(host.db(), layout).map(|(_, t)| t.id) != Some(table) {
-        return;
-    }
+    // A cascade may reach the window's table from a portal row's.
+    let new: HashMap<u32, usize> = ids(host.db()).into_iter().zip(0..).collect();
     let w = host.window();
-    w.found = w
-        .found
+    w.found = found
         .iter()
-        .filter(|r| del.binary_search(r).is_err())
-        .map(|&r| r - del.iter().filter(|&&d| d < r).count())
+        .filter_map(|&r| new.get(old.get(r)?).copied())
         .collect();
     w.current = w.current.min(w.found.len().saturating_sub(1));
 }
@@ -3610,8 +3645,10 @@ pub fn sort(db: &Database, from: u32, found: &mut [usize], keys: &[(FieldRef, So
             let o = match o {
                 SortOrder::Ascending => Order::Ascending,
                 SortOrder::Descending => Order::Descending,
-                SortOrder::Custom(v) => Order::ValueList(db.value_list_values(*v)),
-                SortOrder::CustomReversed(v) => Order::ReversedValueList(db.value_list_values(*v)),
+                SortOrder::Custom(v) => Order::ValueList(db.value_list_values_from(*v, None)),
+                SortOrder::CustomReversed(v) => {
+                    Order::ReversedValueList(db.value_list_values_from(*v, None))
+                }
             };
             let key = if f.to == from {
                 f.field

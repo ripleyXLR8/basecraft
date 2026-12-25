@@ -110,6 +110,9 @@ mod native {
                     }
                     Ok(Flow::Next)
                 }
+                SAVE_AS_JSONL if !host.db().can_export() => Err(engine::PRIVILEGES),
+                // IO-07 §2: files open with full access only.
+                SAVE_AS_XML if !host.db().full_access() => Err(engine::PRIVILEGES),
                 SAVE_AS_JSONL => {
                     let data = self.jsonl(host, frame, s)?;
                     self.save(host, s, "Records.jsonl", &data)
@@ -376,7 +379,11 @@ mod native {
                     let db = host.db();
                     let Some(t) = db.table(tid) else { break };
                     let c = completion.map(|f| f.field);
-                    let answer = c.map(|f| db.value(tid, r, f).to_text()).unwrap_or_default();
+                    let shown = |f| {
+                        db.shown_value(tid, r, f, 1, None)
+                            .map_or(String::new(), |v| v.to_text())
+                    };
+                    let answer = c.map(shown).unwrap_or_default();
                     if answer.is_empty() {
                         continue;
                     }
@@ -386,7 +393,7 @@ mod native {
                         .filter(|f| {
                             Some(f.id) != c && f.data_type != fmp12::schema::DataType::Container
                         })
-                        .map(|f| format!("{}={}", f.name, db.value(tid, r, f.id).to_text()))
+                        .map(|f| format!("{}={}", f.name, shown(f.id)))
                         .collect();
                     // ponytail: FileMaker's predefined system prompt is
                     // not documented; no system message is written.

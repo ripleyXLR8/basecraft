@@ -427,6 +427,15 @@ impl App {
         self.dirty |= fmp12::graph::external_source(t).is_none();
     }
 
+    /// The same for a commit, which a click may bring while the layout is
+    /// drawn: it is no typing, so the record does not open again.
+    pub(crate) fn committed(&mut self, t: u32) {
+        match self.dirty_before.as_mut() {
+            Some(d) => *d |= fmp12::graph::external_source(t).is_none(),
+            None => self.changed(t),
+        }
+    }
+
     fn open_external(&mut self, source: u32, path: &Path) {
         let name = path
             .file_stem()

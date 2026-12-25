@@ -45,6 +45,57 @@ pub enum Action {
     Delete = 3,
 }
 
+thread_local! {
+    /// How many [`ForFile`] are held.
+    static FOR_FILE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many [`ForCalc`] are held.
+    static FOR_CALC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// A record privilege's calculation is being evaluated.
+    static DECIDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, values are read for the file, not for the account: what is
+/// kept in records or decides about them (stored calculations, auto-enter
+/// calculations, validation, record privileges, cascading deletes, match
+/// field indexes) is the same whoever is logged in. Every other read gives
+/// an empty value where the account has no access ([`Database::value_in`]).
+pub(crate) struct ForFile(());
+
+impl ForFile {
+    pub(crate) fn enter() -> Self {
+        FOR_FILE.with(|n| n.set(n.get() + 1));
+        ForFile(())
+    }
+}
+
+impl Drop for ForFile {
+    fn drop(&mut self) {
+        FOR_FILE.with(|n| n.set(n.get() - 1));
+    }
+}
+
+pub(crate) fn for_file() -> bool {
+    FOR_FILE.with(|n| n.get() > 0)
+}
+
+/// While held, a calculation field is being evaluated: it reads fields the
+/// account may not, as in FileMaker 26, where the calculation's own access
+/// decides. Records the account may not view stay hidden.
+pub(crate) struct ForCalc(());
+
+impl ForCalc {
+    pub(crate) fn enter() -> Self {
+        FOR_CALC.with(|n| n.set(n.get() + 1));
+        ForCalc(())
+    }
+}
+
+impl Drop for ForCalc {
+    fn drop(&mut self) {
+        FOR_CALC.with(|n| n.set(n.get() - 1));
+    }
+}
+
 impl Database {
     /// Opens a protected file with an account name and password (the login
     /// dialog's). The file's own "Log in using" is not tried.
@@ -337,6 +388,31 @@ impl Database {
     /// Another file's table: as its own account may, and only viewed when
     /// that file is not written ([`crate::Origin`]).
     pub fn can(&self, action: Action, table: u32, record: Option<usize>) -> bool {
+        (action == Action::View || self.through() == security::MODIFIABLE)
+            && self.may(action, table, record)
+    }
+
+    /// « Records via this layout » of [`crate::Access::layout`].
+    fn through(&self) -> u8 {
+        self.access
+            .layout
+            .map_or(security::MODIFIABLE, |l| self.layout_records(l))
+    }
+
+    /// Whether the layout in use shows no record at all.
+    pub(crate) fn blind(&self) -> bool {
+        self.through() == security::NO_ACCESS
+    }
+
+    /// [`Database::can`] whatever the layout. A record that cannot be
+    /// viewed cannot be edited either (FileMaker 26: 200).
+    pub(crate) fn may(&self, action: Action, table: u32, record: Option<usize>) -> bool {
+        (action != Action::Edit || self.right(Action::View, table, record))
+            && self.right(action, table, record)
+    }
+
+    /// The privilege set's right alone.
+    fn right(&self, action: Action, table: u32, record: Option<usize>) -> bool {
         if fmp12::graph::external_source(table).is_some() {
             let db = self.foreign(table).unwrap_or(self);
             return db.table(table).is_some()
@@ -355,9 +431,24 @@ impl Database {
                 let Some(l) = set.limit(table, action as usize) else {
                     return false;
                 };
+                let id = |r: usize| Some(self.table(table)?.records.get(r)?.id);
+                if matches!(action, Action::View | Action::Edit)
+                    && !self.access.made.is_empty()
+                    && (record.and_then(id))
+                        .is_some_and(|id| self.access.made.contains(&(table, id)))
+                {
+                    return true;
+                }
+                // It reads the real values, denied ones too. One that asks
+                // for the access it decides (Get ( RecordAccess )) has none.
+                if DECIDING.with(|d| d.replace(true)) {
+                    return false;
+                }
+                let _file = ForFile::enter();
                 let to = fmp12::calc::context(&l.context).unwrap_or(0);
-                self.eval_tokens_in(&l.tokens, table, to, record, None)
-                    .is_ok_and(|v: Value| v.truth())
+                let v = self.eval_tokens_in(&l.tokens, table, to, record, None);
+                DECIDING.with(|d| d.set(false));
+                v.is_ok_and(|v: Value| v.truth())
             }
         }
     }
@@ -386,15 +477,102 @@ impl Database {
     }
 
     /// Whether the value of `field` of `record` may be shown (FileMaker
-    /// draws `<No Access>` otherwise).
+    /// draws `<No Access>` otherwise). A global field is no part of the
+    /// record: only a table that cannot be viewed at all hides it. On a
+    /// layout that gives no access to records, nothing may be shown.
     pub fn can_see(&self, table: u32, record: usize, field: u32) -> bool {
-        self.field_access(table, field) != security::NO_ACCESS
-            && self.can(Action::View, table, Some(record))
+        !self.blind() && self.may_read(table, record, field)
+    }
+
+    /// [`Database::can_see`] whatever the layout: what a calculation reads
+    /// (Claris help, « Editing layouts privileges »: a layout protects what
+    /// it shows, not other uses of the data).
+    fn may_read(&self, table: u32, record: usize, field: u32) -> bool {
+        if !self.opens(table, field) {
+            return false;
+        }
+        if fmp12::graph::external_source(table).is_none()
+            && self.table(table).is_some_and(|t| t.is_global(field))
+        {
+            return !self.unseen_table(table);
+        }
+        self.can(Action::View, table, Some(record))
+    }
+
+    /// Whether who reads now may read `field` at all: what it is not
+    /// refused to the account, to the file's own work nor to a
+    /// calculation field.
+    pub(crate) fn opens(&self, table: u32, field: u32) -> bool {
+        for_file()
+            || FOR_CALC.with(|n| n.get() > 0)
+            || self.field_access(table, field) != security::NO_ACCESS
+    }
+
+    /// Whether the account views only some records of `table`.
+    pub(crate) fn limits_view(&self, table: u32) -> bool {
+        self.guarded(table) && (self.set()).is_some_and(|s| s.table(table).view == Level::Limited)
+    }
+
+    /// Whether a field looked up by name (GetField, Evaluate, GetNthRecord,
+    /// ExecuteSQL) is refused, in a calculation field too (🔸 there: what
+    /// FileMaker 26 lets one read was seen for plain references only).
+    pub(crate) fn refuses(&self, table: u32, field: u32) -> bool {
+        !for_file() && self.field_access(table, field) == security::NO_ACCESS
+    }
+
+    /// Whether the account views no record of `table`, one of this file's.
+    pub(crate) fn unseen_table(&self, table: u32) -> bool {
+        !for_file()
+            && fmp12::graph::external_source(table).is_none()
+            && (self.set()).is_some_and(|s| s.table(table).view == Level::No)
+    }
+
+    /// Whether reads of this file's `table` are checked: not for the file,
+    /// nor with full access. (Another file's view has nothing to hide:
+    /// [`Database::into_external`].)
+    fn guarded(&self, table: u32) -> bool {
+        !for_file() && !self.full_access() && fmp12::graph::external_source(table).is_none()
+    }
+
+    /// Whether a value is hidden from who reads it now.
+    pub(crate) fn hides(&self, table: u32, record: usize, field: u32) -> bool {
+        self.guarded(table) && !self.may_read(table, record, field)
+    }
+
+    /// Whether a value reads empty now: a hidden one, but an unstored
+    /// calculation of a hidden record is evaluated, and finds nothing but
+    /// empty fields there (FileMaker 26).
+    pub(crate) fn reads_empty(&self, table: u32, record: usize, field: u32) -> bool {
+        self.hides(table, record, field)
+            && !(self.opens(table, field)
+                && !self.is_stored(table, field)
+                && (self.table(table).and_then(|t| t.field(field)))
+                    .is_some_and(|f| f.calc.is_some()))
+    }
+
+    /// Whether relationship `rel` works for who reads now: both match
+    /// fields of each criterion can be viewed (Claris help, « Editing
+    /// record access privileges »).
+    pub(crate) fn follows(&self, rel: &fmp12::graph::Relationship) -> bool {
+        let seen = |to: u32, f: u32| self.table_of(to).is_none_or(|t| self.opens(t.id, f));
+        rel.predicates.iter().all(|p| {
+            p.op == fmp12::graph::JoinOp::Cartesian
+                || seen(rel.left, p.left_field) && seen(rel.right, p.right_field)
+        })
+    }
+
+    /// Takes out the `records` of `table` the account may not view, as
+    /// FileMaker does from every found set (same page).
+    pub(crate) fn retain_viewable(&self, table: u32, records: &mut Vec<usize>) {
+        if for_file() || self.full_access() && fmp12::graph::external_source(table).is_none() {
+            return;
+        }
+        records.retain(|&r| self.can(Action::View, table, Some(r)));
     }
 
     /// The value to show, print or export: [`Database::value_in`], `None`
     /// where the account may not see it. What only computes with a value
-    /// (relationships, lookups, validation, calculations) reads `value_in`.
+    /// (finds, sorts, calculations) reads `value_in`, empty there.
     pub fn shown_value(
         &self,
         table: u32,
@@ -915,7 +1093,8 @@ mod tests {
             let mut db = seen_by(&fields, records);
             db.value_lists = vec![list(1, field(CITY)), list(2, field(NAME))];
             assert_eq!(db.shown_value(T, 0, CITY, 1, None), None);
-            assert_eq!(db.value(T, 0, CITY).to_text(), "Rome");
+            assert_eq!(db.value(T, 0, CITY).to_text(), "");
+            assert_eq!(db.tables[0].records[0].values[&CITY], "Rome");
             assert!(db.index_values(T, CITY).is_empty());
             assert!(db.completions(T, CITY, "R").is_empty());
             assert!(db.value_list_values(1).is_empty());
@@ -1014,5 +1193,297 @@ mod tests {
             t(&mut guest),
             format!("[Guest]|Guest|[Read-Only Access]|[Read-Only Access]|{kg}|-1|")
         );
+    }
+
+    /// [`limit`] of `sample`'s People to view.
+    fn view_limit(db: &Database, src: &str) -> security::Limit {
+        let names = fmp12::calc::FileNames {
+            tables: db.tables.iter().map(crate::Table::schema).collect(),
+            occurrences: db.occurrences.clone(),
+            custom_functions: Vec::new(),
+        };
+        security::limit(src, crate::tests::T, &names).unwrap()
+    }
+
+    /// Whether calculation field `f` is stored.
+    fn keep(f: &mut crate::Field, stored: bool) {
+        let o = f.def.store_options().with_unstored(!stored);
+        f.def.options.splice(2.., o.bytes().iter().copied());
+    }
+
+    /// `sample`, an unstored calculation of City added, seen by an account
+    /// that may not view the field City (`by_field`), or the records of Rome.
+    fn romans_hidden(by_field: bool) -> (Database, u32) {
+        use crate::tests::{CITY, T};
+        let mut db = crate::tests::sample();
+        let calc = 60;
+        let mut f = crate::tests::field(calc, "Calc", 2, 1);
+        f.calc = Some("${City} & \"!\"".into());
+        keep(&mut f, false);
+        db.tables[0].fields.push(f);
+        let limit = view_limit(&db, "People::City ≠ \"Rome\"");
+        db.access = access(|s| {
+            let mut t = security::TableAccess {
+                access: security::RecordAccess::ALL,
+                ..Default::default()
+            };
+            if by_field {
+                t.fields.insert(CITY, security::NO_ACCESS);
+            } else {
+                t.access.view = Level::Limited;
+                t.limits[Action::View as usize] = Some(limit);
+            }
+            s.tables.insert(T, t);
+        });
+        (db, calc)
+    }
+
+    /// GAPS §14: neither a find, a sort, a summary, a calculation nor
+    /// ExecuteSQL tells what the account may not see. Records it may not
+    /// view are in no found set and no summary (Claris help, « Editing
+    /// record access privileges »). A full-access script sees everything.
+    #[test]
+    fn hidden_values_cannot_be_deduced() {
+        use crate::tests::{AMOUNT, CITY, NAME, T, summary_field};
+        use crate::{Order, Request, find, sort};
+        use fmp12::schema::SummaryOp;
+        let req = |field, c: &str, omit| Request {
+            criteria: vec![(field, c.to_string())],
+            omit,
+        };
+        for by_field in [true, false] {
+            let (mut db, calc) = romans_hidden(by_field);
+            let count = summary_field(&mut db, SummaryOp::Count, CITY);
+            let total = summary_field(&mut db, SummaryOp::Total, AMOUNT);
+            let text = |db: &Database, src: &str, r| db.eval_source(src, T, T, Some(r)).to_text();
+            // FileMaker 26 (account « alice »): `?` naming the denied field,
+            // the visible rows otherwise.
+            let sql = "ExecuteSQL ( \"SELECT Name, City FROM People\" ; \",\" ; \"/\" )";
+            let where_sql =
+                "ExecuteSQL ( \"SELECT COUNT(*) FROM People WHERE City = 'Rome'\" ; \"\" ; \"\" )";
+            // The account, then a full-access script, then the account.
+            for full in [false, true, false] {
+                db.access.elevated = full;
+                let found = |f| find(&db, T, &[req(f, "Rome", false)]).map_err(|e| e.code());
+                let all = Ok(vec![0, 2, 4]);
+                let no = if by_field { Err(400) } else { Err(401) };
+                assert_eq!(found(CITY), if full { all.clone() } else { no });
+                // The calculation field's own access decides.
+                let of_calc = if full || by_field { all } else { Err(401) };
+                assert_eq!(found(calc), of_calc);
+                let mut others = find(&db, T, &[req(NAME, "zz", true), req(NAME, "*", false)])
+                    .unwrap_or_default();
+                others.sort_unstable();
+                let mut found: Vec<usize> = (0..5).collect();
+                sort(&db, T, &mut found, &[(CITY, Order::Ascending)]);
+                let sum = |f| db.value(T, 1, f).to_text();
+                let got = (
+                    text(&db, "City & Calc & GetNthRecord ( City ; 3 )", 0),
+                    text(&db, where_sql, 1),
+                    (sum(count), sum(total)),
+                );
+                if full {
+                    assert_eq!(others, [0, 1, 2, 3, 4]);
+                    assert_eq!(found, [3, 1, 0, 2, 4]);
+                    let all = (
+                        "RomeRome!Rome".into(),
+                        "3".into(),
+                        ("5".into(), "100".into()),
+                    );
+                    assert_eq!(got, all);
+                    continue;
+                }
+                assert_eq!(text(&db, "Length ( City )", 0), "0");
+                assert_eq!(text(&db, "GetNthRecord ( City ; 3 )", 0), "?");
+                if by_field {
+                    assert_eq!(others, [0, 1, 2, 3, 4]);
+                    assert_eq!(found, [0, 1, 2, 3, 4], "nothing to sort by");
+                    assert_eq!(got.0, "Rome!?");
+                    assert_eq!((&*got.1, text(&db, sql, 1)), ("?", "?".into()));
+                    assert_eq!(got.2.1, "100");
+                    assert_eq!(text(&db, "GetField ( \"City\" )", 0), "?");
+                    let e = "EvaluationError ( Evaluate ( \"City\" ) )";
+                    assert_eq!(text(&db, e, 0), "102");
+                    let mut db = db.clone();
+                    let t = db.tables.iter_mut().find(|t| t.id == T).unwrap();
+                    let f = t.fields.iter_mut().find(|f| f.id == calc).unwrap();
+                    f.calc = Some("GetField ( \"City\" )".into());
+                    assert_eq!(db.value(T, 0, calc).to_text(), "?");
+                } else {
+                    assert_eq!(others, [1, 3]);
+                    assert_eq!(found, [3, 1, 0, 2, 4], "hidden records last");
+                    assert_eq!(got.0, "!?", "the calculation of an empty record");
+                    assert_eq!(got.1, "0");
+                    assert_eq!(got.2.1, "60");
+                    assert_eq!(text(&db, sql, 1), "Bob \"B\",Paris/Di,Oslo");
+                    let edit = [(NAME, "x".to_string())];
+                    let mut db = db.clone();
+                    db.set_values(T, 0, &edit);
+                    assert_eq!(db.last_denied(), Some(RECORD_DENIED));
+                    assert_eq!(db.duplicate_record(T, 0), None);
+                    assert_eq!(db.last_denied(), Some(RECORD_DENIED));
+                    // A record it makes is filled in before it is judged.
+                    let r = db.new_record(T).unwrap();
+                    db.set_values(T, r, &[(CITY, "Rome".into())]);
+                    db.set_values(T, r, &edit);
+                    assert_eq!(db.last_denied(), None);
+                    assert_eq!(db.value(T, r, NAME).to_text(), "x");
+                    db.assign_serials(T, r, crate::When::Commit);
+                    assert_eq!(db.value(T, r, NAME).to_text(), "");
+                }
+                assert_eq!(got.2.0, if by_field { "0" } else { "2" });
+                assert_eq!(text(&db, "Get ( RecordAccess )", 1), "2");
+            }
+        }
+    }
+
+    /// A record privilege's calculation that asks for the access it
+    /// decides ends, and gives none.
+    #[test]
+    fn a_limit_on_the_record_access_ends() {
+        use crate::tests::T;
+        let (mut db, _) = romans_hidden(false);
+        let limit = view_limit(&db, "Get ( RecordAccess ) > 0");
+        db.access = access(|s| {
+            let mut t = security::TableAccess {
+                access: security::RecordAccess::ALL,
+                ..Default::default()
+            };
+            t.access.view = Level::Limited;
+            t.access.edit = Level::No;
+            t.limits[Action::View as usize] = Some(limit);
+            s.tables.insert(T, t);
+        });
+        assert!(!db.can(Action::View, T, Some(1)));
+        assert_eq!(db.value(T, 1, crate::tests::NAME).to_text(), "");
+    }
+
+    /// Stored and auto-enter calculations are the file's: made by an
+    /// account that may not see what they read, they hold the real values;
+    /// validation checks those too. Once kept, a result is as visible as
+    /// its own field.
+    #[test]
+    fn kept_results_are_never_made_of_hidden_values() {
+        use crate::tests::{AMOUNT, CITY, NOTE, T};
+        let (mut db, calc) = romans_hidden(true);
+        for r in 0..5 {
+            db.settle(T, r);
+        }
+        // Calc again, stored this time, of a visible and a hidden field.
+        let i = db.tables[0].fields.iter().position(|f| f.id == calc);
+        let f = &mut db.tables[0].fields[i.unwrap()];
+        f.calc = Some("${City} & ${Amount}".into());
+        keep(f, true);
+        let note = &mut db.tables[0].fields[4];
+        note.auto_calc = Some("${City} & ${Amount}".into());
+        db.recalc = Default::default();
+        db.redefine(T, &[calc]);
+        assert!(db.is_stored(T, calc), "the fixture's calculation is stored");
+        db.set_values(T, 4, &[(AMOUNT, "7".into())]);
+        assert_eq!(db.last_denied(), None);
+        let rec = &db.tables[0].records[4].values;
+        assert_eq!(rec[&calc], "Rome7");
+        assert_eq!(rec[&NOTE], "Rome7");
+        assert_eq!(db.value(T, 4, calc).to_text(), "Rome7");
+        assert_eq!(db.value(T, 4, CITY).to_text(), "");
+        db.tables[0].fields[1].validation_calc = Some("${City} = \"Rome\"".into());
+        db.tables[0].fields[1].def.options.resize(26, 0);
+        assert!(db.validate(T, 4).is_empty());
+    }
+
+    /// Claris help, « Editing record access privileges »: a relationship
+    /// works when both match fields can be viewed; no lookup through or
+    /// from what cannot. The indexes and what is kept from one account do
+    /// not serve the next.
+    #[test]
+    fn relationships_need_their_match_fields() {
+        use crate::tests::{NAME, PETS, T};
+        let mut db = crate::tests::sample();
+        let see = |db: &Database| {
+            // The second time through the index.
+            db.related(T, 0, PETS);
+            let of = db.related(T, 0, PETS);
+            let n = db.eval_source("Count ( Pets::Pet )", T, T, Some(0));
+            (of, n.to_text())
+        };
+        assert_eq!(see(&db), (vec![0, 1], "2".into()));
+        let all = db.access.clone();
+        for (table, field, records) in [(T, NAME, true), (PETS, 1, true), (PETS, 0, false)] {
+            db.access = access(|s| {
+                let mut t = security::TableAccess {
+                    access: security::RecordAccess::ALL,
+                    ..Default::default()
+                };
+                t.fields.insert(field, security::NO_ACCESS);
+                if !records {
+                    t.access.view = Level::No;
+                }
+                s.tables.insert(table, t);
+            });
+            let (of, n) = see(&db);
+            assert!(of.is_empty() && (n.is_empty() || n == "0"), "{table} {n}");
+            db.access.elevated = true;
+            assert_eq!(see(&db), (vec![0, 1], "2".into()));
+        }
+        // Deleting still takes the related records with it.
+        db.access.elevated = false;
+        db.relationships[0].raw = vec![fmp12::graph::RIGHT_DELETE];
+        db.access = all;
+        db.access.session = access(|s| {
+            let mut t = security::TableAccess {
+                access: security::RecordAccess::ALL,
+                ..Default::default()
+            };
+            t.fields.insert(NAME, security::NO_ACCESS);
+            s.tables.insert(T, t);
+        })
+        .session;
+        assert_eq!(db.delete_records(T, &[0]).len(), 3);
+    }
+
+    /// Full access costs no more reads than no login at all.
+    #[test]
+    fn full_access_reads_no_more() {
+        use crate::tests::{AMOUNT, CITY, T};
+        let mut db = crate::tests::sample();
+        for i in 0..40_000 {
+            let t = &mut db.tables[0];
+            let r = t.new_record();
+            let r = &mut t.records[r].values;
+            *r = [(CITY, format!("c{}", i % 10)), (AMOUNT, i.to_string())].into();
+        }
+        let work = |db: &Database| {
+            let req = crate::Request {
+                criteria: vec![(CITY, "c3".into())],
+                omit: false,
+            };
+            let at = std::time::Instant::now();
+            let reads = crate::work::reads(|| {
+                let mut found = crate::find(db, T, &[req]).unwrap();
+                crate::sort(db, T, &mut found, &[(AMOUNT, crate::Order::Descending)]);
+                found.len()
+            });
+            (reads, at.elapsed())
+        };
+        let (none, before) = work(&db);
+        let blank = fmp12::security::Security::load(&blank()).unwrap();
+        db.access.session = blank.login("Admin", "").ok();
+        assert!(db.access.session.is_some());
+        let (full, after) = work(&db);
+        assert_eq!(none, full);
+        println!("40,000 records: no login {before:?}, full access {after:?}");
+        db.access = access(|_| {});
+        println!("read-only account {:?}", work(&db).1);
+        let limit = view_limit(&db, "People::City ≠ \"c4\"");
+        db.access = access(|s| {
+            let mut t = security::TableAccess {
+                access: security::RecordAccess::ALL,
+                ..Default::default()
+            };
+            t.access.view = Level::Limited;
+            t.limits[Action::View as usize] = Some(limit);
+            s.tables.insert(T, t);
+        });
+        println!("limited by a calculation {:?}", work(&db).1);
     }
 }

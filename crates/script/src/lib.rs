@@ -1103,6 +1103,8 @@ impl Run {
             e.session.last_error = code as u16;
         }
         e.elevate(self, host);
+        // Layout privileges are the user's, not the script's.
+        let through = host.db().access.layout.take();
         // The app may have moved to another record while the run waited.
         e.leave_open(host);
         if let Some(p) = self.pending.take() {
@@ -1111,6 +1113,7 @@ impl Run {
         let st = e.drive(self, host);
         // Between two runs the account's own privileges hold.
         host.db().access.elevated = false;
+        host.db().access.layout = through;
         let at = Engine::place(host);
         e.left.insert(host.window().id, at);
         st
@@ -3143,7 +3146,15 @@ impl Engine {
                     LayoutDest::NameByCalc(c) => {
                         let name = self.eval(host, frame, c)?.to_text();
                         let db = host.db();
-                        let all = db.layouts.iter().map(|l| (l.id, &l.name, l.is_layout()));
+                        // FileMaker 26: 105 for one with no access.
+                        let open = |l: &&fmp12::layouts::Layout| {
+                            db.layout_access(l.id) != fmp12::security::NO_ACCESS
+                        };
+                        let all = db
+                            .layouts
+                            .iter()
+                            .filter(open)
+                            .map(|l| (l.id, &l.name, l.is_layout()));
                         navsteps::layout_named(all, &name).unwrap_or(0)
                     }
                     LayoutDest::NumberByCalc(c) => {
@@ -3812,6 +3823,10 @@ impl Engine {
         select: bool,
     ) -> Result<(), u32> {
         let action = fmstore::undo::Action::Typing;
+        // Never over a value the account may edit but not see.
+        if !select && !Self::sees(host, f) {
+            return Err(engine::RECORD_DENIED);
+        }
         let old = self.field_value(host, f).unwrap_or_default();
         let len = u32::try_from(old.chars().count()).unwrap_or(u32::MAX);
         let w = host.window();

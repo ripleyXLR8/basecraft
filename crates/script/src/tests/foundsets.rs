@@ -141,7 +141,12 @@ fn deletes_need_the_privilege() {
         truncate,
     ] {
         let (_, o) = go(&mut h, vec![s.clone()]);
-        assert_eq!(o.last_error, engine::RECORD_DENIED, "{}", s.id);
+        // Truncate Table has its own code (FileMaker 26).
+        let code = match s.id {
+            sid::TRUNCATE_TABLE => engine::PRIVILEGES,
+            _ => engine::RECORD_DENIED,
+        };
+        assert_eq!(o.last_error, code, "{}", s.id);
         assert_eq!((count(&h, t), h.win.found.len()), (2, 2), "{}", s.id);
     }
 }

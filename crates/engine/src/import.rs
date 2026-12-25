@@ -523,6 +523,9 @@ pub fn import(
     let mut place: HashMap<usize, Vec<usize>> = HashMap::new();
     if matches!(opts.mode, Mode::Update { .. }) {
         for (i, &r) in found.iter().enumerate() {
+            if !db.can(crate::Action::View, table, Some(r)) {
+                continue;
+            }
             by_key
                 .entry(key_of(&db.tables[ti].records[r].values))
                 .or_default()

@@ -238,6 +238,12 @@ pub trait Context {
     fn named_field(&self, table: Option<&str>, name: &str, rep: i64) -> Result<Value, u32> {
         self.field_rep(table, name, rep)
     }
+    /// Whether the account's privileges hide field `name`; with `n`, in
+    /// record `n` of its records ([`Context::record_field`]). `GetField`
+    /// and `GetNthRecord` then give `?` (FileMaker 26).
+    fn denied(&self, _table: Option<&str>, _name: &str, _n: Option<usize>) -> bool {
+        false
+    }
     /// `LookupNext` with no related record (CAL-17 §2.9): `name` in the
     /// first record, in creation order, of the related table's records
     /// whose match key is the nearest below (`higher` false) or above the

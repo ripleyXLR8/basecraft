@@ -2551,6 +2551,7 @@ impl App {
         let Some(doc) = self.doc.as_mut() else { return };
         // Layout calculations (hide, labels, portal filters) see `$$`.
         doc.db.windows.globals = globals.clone();
+        doc.db.access.layout = doc.layouts.get(self.layout).map(|l| l.id);
         doc.related_cache.refresh(&doc.db);
         let Some(layout) = doc.layouts.get(self.layout).cloned() else {
             return;

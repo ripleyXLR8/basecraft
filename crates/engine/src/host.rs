@@ -132,7 +132,7 @@ impl Database {
                 .map(|v| cs::ValueList {
                     id: v.id as u64,
                     name: v.name.clone(),
-                    items: self.value_list_values_from(v.id, None),
+                    items: self.value_list_values(v.id),
                     source: match &v.source {
                         Source::Custom(_) => "Custom",
                         Source::Field {
@@ -156,10 +156,21 @@ impl Database {
             Some(o) => self.table(o.base_table),
             None => self.tables.iter().find(|t| same(&t.name)),
         }?;
+        // FileMaker 26: a table with no view right and a field with no
+        // access do not exist here, and hidden records give no row.
+        if self.unseen_table(t.id) {
+            return None;
+        }
+        let fields: Vec<&crate::Field> = (t.fields.iter())
+            .filter(|f| !self.refuses(t.id, f.id))
+            .collect();
+        let mut records: Vec<usize> = (0..t.records.len()).collect();
+        self.retain_viewable(t.id, &mut records);
         Some(cs::Rows {
-            columns: t.fields.iter().map(|f| f.name.clone()).collect(),
-            rows: (0..t.records.len())
-                .map(|r| t.fields.iter().map(|f| self.value(t.id, r, f.id)).collect())
+            columns: fields.iter().map(|f| f.name.clone()).collect(),
+            rows: records
+                .into_iter()
+                .map(|r| fields.iter().map(|f| self.value(t.id, r, f.id)).collect())
                 .collect(),
         })
     }

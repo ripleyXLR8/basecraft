@@ -33,9 +33,10 @@ pub(crate) struct Memo {
 
 #[derive(Default)]
 struct Kept {
-    /// The data's stamp, and whether a full-access script's step ran: it
-    /// sees more than the account ([`engine::Access::elevated`]).
-    stamp: (u64, bool),
+    /// The data's stamp, whether a full-access script's step ran: it
+    /// sees more than the account ([`engine::Access::elevated`]), and the
+    /// layout, which may show less ([`engine::Access::layout`]).
+    stamp: (u64, bool, Option<u32>),
     /// Who all this was made for: another account sees other values.
     session: Option<fmp12::security::Session>,
     globals: Globals,
@@ -109,11 +110,12 @@ impl Memo {
     /// `f` on what is kept for the data as it is now.
     fn now<R>(&self, db: &Database, f: impl FnOnce(&mut Kept) -> R) -> R {
         let mut k = self.kept.borrow_mut();
-        let stamp = (db.data_stamp(), db.access.elevated);
-        if k.stamp != stamp {
+        let stamp = (db.data_stamp(), db.access.elevated, db.access.layout);
+        // A script may log in again between two frames.
+        if k.stamp != stamp || k.session != db.access.session {
             *k = Kept {
                 stamp,
-                session: std::mem::take(&mut k.session),
+                session: db.access.session.clone(),
                 globals: std::mem::take(&mut k.globals),
                 lists: std::mem::take(&mut k.lists),
                 ..Default::default()
@@ -122,17 +124,10 @@ impl Memo {
         f(&mut k)
     }
 
-    /// Before each frame: what a `$$` variable, a value list's
-    /// definition or another login changes goes too.
+    /// Before each frame: what a `$$` variable or a value list's
+    /// definition changes goes too.
     pub(crate) fn refresh(&self, db: &Database) {
         self.now(db, |k| {
-            if k.session != db.access.session {
-                *k = Kept {
-                    stamp: k.stamp,
-                    session: db.access.session.clone(),
-                    ..Default::default()
-                };
-            }
             k.see_globals(db);
             if k.lists.0 != db.value_lists || k.lists.1 != db.external_lists {
                 k.lists = (db.value_lists.clone(), db.external_lists.clone());

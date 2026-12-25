@@ -2291,16 +2291,9 @@ fn journey_accounts() {
     );
     // A new set refuses everything: its layouts made modifiable.
     assert!(j.click(security_ui::t("Layouts")), "the Layouts section");
-    let all = j
-        .text_rect(security_ui::t("All layouts"))
-        .expect("All layouts");
-    let combo =
-        j.h.query_all_by_role(Role::ComboBox)
-            .find(|n| (n.rect().center().y - all.center().y).abs() < 8.0)
-            .map(|n| n.accesskit_node().value().unwrap_or_default())
-            .expect("All layouts' menu");
+    // The records through them come with it, else they would show nothing.
     assert!(
-        j.pick(&combo, security_ui::t("modifiable")),
+        j.pick_near(security_ui::t("All layouts"), security_ui::t("modifiable")),
         "modifiable layouts"
     );
     assert!(j.click(security_ui::t("Close")), "the sets' Close");

@@ -46,7 +46,9 @@ fn deletes_need_the_privilege() {
     ] {
         let mut h = viewer();
         let (_, o) = go(&mut h, vec![s.clone()]);
-        assert_eq!(o.last_error, 200, "{}", s.id);
+        // Truncate Table has its own code (FileMaker 26).
+        let code = if s.id == sid::TRUNCATE_TABLE { 9 } else { 200 };
+        assert_eq!(o.last_error, code, "{}", s.id);
         assert_eq!((h.db.tables[0].records.len(), h.win.found.len()), (4, 4));
     }
 }
@@ -96,6 +98,15 @@ fn go_to_layout_needs_access() {
     let (_, o) = go(&mut h, vec![s]);
     assert_eq!(o.last_error, engine::PRIVILEGES);
     assert_eq!((h.win.layout, &h.win.found[..]), (1, &[1, 2][..]));
+    // By its name it is not found (FileMaker 26).
+    let name = h.db.layouts[1].name.clone();
+    let dest = LayoutDest::NameByCalc(super::steps::calc(&h, &format!("\"{name}\"")));
+    let s = step(
+        id::GO_TO_LAYOUT,
+        StepParams::GoToLayout { dest, animation: 0 },
+    );
+    let (_, o) = go(&mut h, vec![s]);
+    assert_eq!((o.last_error, h.win.layout), (105, 1));
 }
 
 /// §2.2: a script with no access does not run, however it is started.

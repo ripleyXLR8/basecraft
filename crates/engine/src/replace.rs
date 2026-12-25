@@ -285,6 +285,10 @@ pub fn replace_all(
     for &r in records {
         let mut changes: Vec<(u32, String)> = Vec::new();
         for &f in &fields {
+            // Not even whether a hidden value matched.
+            if !db.can_see(table, r, f) {
+                continue;
+            }
             let (new, k) = fr.replace_in(stored(db, table, r, f));
             if k > 0 && !db.refuse_edit(table, r, &[f]) {
                 n += k;

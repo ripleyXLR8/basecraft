@@ -5499,6 +5499,54 @@ fn unseen_values_are_drawn_nowhere() {
     check(&h, "Preview");
 }
 
+/// « Enregistrements via ce modèle » (Claris help, « Editing layouts
+/// privileges »): with no access the layout draws `<No Access>` in every
+/// field and no find on it tells a value; view only, it shows them but no
+/// record is made, changed or deleted through it.
+#[test]
+fn records_through_a_layout_need_its_privilege() {
+    use fmp12::security::{LAYOUTS, NO_ACCESS, RecordAccess, TableAccess, VIEW_ONLY};
+    for through in [NO_ACCESS, VIEW_ONLY] {
+        let (mut app, t, [d, ..]) = dates_app();
+        let id = app.doc.as_ref().unwrap().layouts[app.layout].id;
+        restrict(&mut app, |s| {
+            let a = TableAccess {
+                access: RecordAccess::ALL,
+                ..Default::default()
+            };
+            s.tables.insert(t, a);
+            s.set_item(LAYOUTS, Some(id), VIEW_ONLY, through);
+        });
+        let mut h = harness_for(app);
+        let seen = through == VIEW_ONLY;
+        for view in [View::Form, View::List, View::Table] {
+            h.state_mut().set_view(view);
+            h.run_steps(3);
+            let shown = crate::lay02_tests::painted(&h);
+            let has = |s: &str| shown.iter().any(|x| x.contains(s));
+            assert_eq!(
+                (has("10:00"), has(engine::NO_ACCESS_TEXT)),
+                (seen, !seen),
+                "{view:?}: {shown:?}"
+            );
+        }
+        let db = |h: &Harness<'_, App>| h.state().doc.as_ref().unwrap().db.clone();
+        let find = engine::Request {
+            criteria: vec![(d, "*".into())],
+            omit: false,
+        };
+        assert_eq!(engine::find(&db(&h), t, &[find]).is_ok(), seen);
+        // Calculations and scripts are not the layout's.
+        assert!(!db(&h).value(t, 0, d).is_empty());
+        h.state_mut().new_record();
+        h.state_mut().duplicate_record();
+        h.state_mut().delete_records(&[0]);
+        h.run_steps(3);
+        assert_eq!(db(&h).table(t).unwrap().records.len(), 1);
+        assert!(!db(&h).can_edit_field(t, 0, d));
+    }
+}
+
 /// What drawing keeps ([`crate::memo`]) for one account is not shown to the
 /// next, nor what a full-access script's step made to the account.
 #[test]

@@ -1160,6 +1160,7 @@ impl App {
         let value = match (self.table(), self.current_record(), field, &self.doc) {
             (Some(t), Some(r), Some(f), Some(d)) => {
                 d.db.table(t)
+                    .filter(|_| d.db.can_see(t, r, f))
                     .and_then(|x| x.records.get(r)?.values.get(&f).cloned())
                     .unwrap_or_default()
             }

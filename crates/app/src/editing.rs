@@ -70,6 +70,9 @@ pub struct State {
     /// ([`App::end_field_first`]), and its window ([`script::Window::id`]).
     /// Dropped when a trigger's False keeps the field.
     pub held: Option<(u32, Vec<egui::Event>)>,
+    /// The refused entry to go back to once its alert is gone: its editor
+    /// and where its text ends.
+    pub back: Option<(egui::Id, usize)>,
     /// APP-04 §2.3: the layout history kept over a trip to Browse mode
     /// (layout id, history).
     pub layout: Option<(u32, crate::design::LayoutUndo)>,

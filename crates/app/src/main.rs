@@ -4804,7 +4804,7 @@ fn draw_field(
                         }
                         if leaving.is_some() {
                             // A portal's row, to go back to (`keep_field`).
-                            let row = Some(rec).filter(|_| (t, record) != (c.table, c.record));
+                            let row = ((t, record) != (c.table, c.record)).then_some(rec);
                             // A modified field: OnObjectValidate (which can
                             // keep the focus in it), then OnObjectSave.
                             let m = egui::Id::NULL.with(("modified", t, rec, key));
@@ -5446,6 +5446,16 @@ impl App {
     /// text and the insertion point after it; Rétablir gives the field its
     /// value before the edit back and leaves it, nothing stored.
     fn refused_alert(&mut self, ctx: &egui::Context) {
+        // egui gives a field no focus while the alert is the top layer.
+        if let Some((edit, typed)) = self.edits.back
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+        {
+            self.edits.back = None;
+            if !ctx.memory(|m| m.has_focus(edit)) {
+                ctx.memory_mut(|m| m.request_focus(edit));
+                set_cursor(ctx, edit, typed);
+            }
+        }
         let Some(rf) = ctx.data(|d| d.get_temp::<Refused>(refused_id())) else {
             return;
         };
@@ -5469,6 +5479,8 @@ impl App {
             ctx.data_mut(|d| d.insert_temp(rf.edit.with("refocus"), true));
             ctx.memory_mut(|m| m.request_focus(rf.edit));
             set_cursor(ctx, rf.edit, rf.typed);
+            self.edits.back = Some((rf.edit, rf.typed));
+            ctx.request_repaint();
             return;
         }
         let (t, rec, key) = rf.at;

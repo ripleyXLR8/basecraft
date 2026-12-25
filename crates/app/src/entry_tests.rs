@@ -761,10 +761,7 @@ fn scrolling_does_not_leave_a_refused_entry() {
     assert!(sees(&h, "must be a valid timestamp"));
     h.get_by_label("OK").click();
     h.run_steps(4);
-    // The same row's field.
-    enter(&mut h, 112, 0);
-    h.key_press(Key::End);
-    h.run_steps(1);
+    // The insertion point is after the text, in the same row.
     typed(&mut h, " 10:00 AM");
     wheel(&mut h, at, -400.0);
     assert_eq!(values(&h, "Lines", "Quand")[0], "1/31/2024 10:00 AM");

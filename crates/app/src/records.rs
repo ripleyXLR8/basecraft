@@ -578,8 +578,10 @@ pub struct Dialogs {
     /// Portals scrolled: by layout, portal object and list row, the
     /// parent record, the rows scrolled past, and the rows to scroll to
     /// once the field being edited in it is left.
-    pub portal_scroll: BTreeMap<(u32, u64, usize), (Option<usize>, f32, Option<f32>)>,
+    pub portal_scroll: BTreeMap<(u32, u64, usize), Scrolled>,
 }
+
+type Scrolled = (Option<usize>, f32, Option<f32>);
 
 /// A related record of [`Dialogs::lines`]: its table, its id, and its
 /// values before the change (`None`: it was added).

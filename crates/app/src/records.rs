@@ -587,6 +587,9 @@ pub struct Dialogs {
     /// Related records changed or added since the layout's record was
     /// opened: they are committed and reverted with it.
     pub lines: Vec<Line>,
+    /// Related records deleted through a portal row since then, by table,
+    /// as they were before: Revert Record brings them back.
+    pub removed: Vec<(u32, engine::Record)>,
     /// Portals scrolled: by layout, portal object and list row, the
     /// parent record, the rows scrolled past, and the rows to scroll to
     /// once the field being edited in it is left.
@@ -787,8 +790,11 @@ impl App {
                 .map(|(i, r)| (r.id, i))
                 .collect();
             let f: Vec<usize> = list.iter().filter_map(|id| idx.get(id).copied()).collect();
+            // The current record stays, or the one after it is current.
             let pos = self.current.get(&t).copied().unwrap_or(0);
-            self.current.insert(t, pos.min(f.len().saturating_sub(1)));
+            let before = list.iter().take(pos).filter(|id| idx.contains_key(id));
+            let pos = before.count().min(f.len().saturating_sub(1));
+            self.current.insert(t, pos);
             self.found.insert(t, f);
         }
     }
@@ -869,6 +875,54 @@ impl App {
         }
         self.find_open(open);
         self.restore_found(ids);
+        self.put_back();
+    }
+
+    /// The related records of [`Dialogs::removed`] come back.
+    fn put_back(&mut self) {
+        let mut tables: BTreeMap<u32, Vec<engine::Record>> = BTreeMap::new();
+        for (t, r) in std::mem::take(&mut self.m8.removed) {
+            tables.entry(t).or_default().push(r);
+        }
+        let open = self.open_ids();
+        for (t, records) in tables {
+            let Some(d) = self.doc.as_mut() else { return };
+            let ids = |d: &engine::Database| -> Vec<u32> {
+                let t = d.table(t).map(|t| t.records.iter().map(|r| r.id));
+                t.into_iter().flatten().collect()
+            };
+            let was = ids(&d.db);
+            d.db.restore_records(t, records);
+            let m = script::Moved::new(&was, &ids(&d.db));
+            self.back_windows_moved(t, &m);
+            let sorted = self.sorted.get(&t) == Some(&true);
+            if let Some(f) = self.found.get_mut(&t) {
+                m.found_set(f, self.current.entry(t).or_default(), sorted);
+            }
+        }
+        self.find_open(open);
+    }
+
+    /// Delete Record on a portal row's record `r` of table `t`: part of the
+    /// edit of the layout's record, which Revert Record undoes (FileMaker
+    /// 26).
+    fn delete_row(&mut self, t: u32, r: usize) {
+        if self.editing.is_none() {
+            self.editing = self.layout_record();
+        }
+        let lines = self.m8.lines.clone();
+        for (t, rec) in self.remove_records(t, &[r]) {
+            match lines.iter().find(|l| (l.0, l.1) == (t, rec.id)) {
+                // Added in this edit: gone for good.
+                Some((.., None)) => {}
+                Some((.., Some(was))) => self.m8.removed.push((t, was.clone())),
+                None => self.m8.removed.push((t, rec)),
+            }
+        }
+        // A master-detail row's record was the layout's own.
+        if self.editing.is_none() {
+            self.m8.removed.clear();
+        }
     }
 
     /// Deletes records (indexes into the current table) and the related
@@ -897,7 +951,11 @@ impl App {
     /// takes them. An invalid one, with no record left to go back to for
     /// its alert, gets its values back.
     pub(crate) fn settle_lines(&mut self) {
-        if self.editing.is_some() || self.created.is_some() || self.m8.lines.is_empty() {
+        if self.editing.is_some() || self.created.is_some() {
+            return;
+        }
+        self.m8.removed.clear();
+        if self.m8.lines.is_empty() {
             return;
         }
         for (t, i, new) in self.open_lines() {
@@ -918,23 +976,31 @@ impl App {
     }
 
     /// Removes the records of `t` the account may delete; every window's
-    /// found sets keep the rest.
-    pub(crate) fn remove_records(&mut self, t: u32, records: &[usize]) {
+    /// found sets keep the rest. The records gone, by table.
+    pub(crate) fn remove_records(
+        &mut self,
+        t: u32,
+        records: &[usize],
+    ) -> Vec<(u32, engine::Record)> {
         let ids = self.found_ids();
         let open = self.open_ids();
         let may = self.deletable(t, records);
-        let Some(d) = self.doc.as_mut() else { return };
+        let Some(d) = self.doc.as_mut() else {
+            return Vec::new();
+        };
         if may.len() < records.len() {
             d.db.access.denied = Some(engine::RECORD_DENIED);
         }
-        let gone = d.db.remove_records(t, &may, true);
-        for (t, del) in script::by_table(&gone) {
+        let gone = d.db.take_records(t, &may, true);
+        let at: Vec<_> = gone.iter().map(|(t, r, x)| (*t, *r, x.id)).collect();
+        for (t, del) in script::by_table(&at) {
             self.back_windows_forget(t, &del);
         }
         self.find_open(open);
         self.restore_found(ids);
         self.settle_lines();
         self.dirty |= !gone.is_empty();
+        gone.into_iter().map(|(t, _, x)| (t, x)).collect()
     }
 
     /// Records › Delete Record…: asks first, as FileMaker does. With a
@@ -2153,7 +2219,7 @@ impl App {
             return;
         }
         if let Some((pt, r)) = row {
-            self.remove_records(pt, &[r]);
+            self.delete_row(pt, r);
             self.m8.portal_row = None;
             return;
         }

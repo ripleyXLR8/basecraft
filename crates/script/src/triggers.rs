@@ -139,7 +139,7 @@ impl Engine {
     /// The pre events of step `s`, in FileMaker's order (object, record,
     /// layout, mode, window).
     fn pre_events(&mut self, host: &mut dyn Host, frame: &mut Frame, s: &Step) -> Vec<Ev> {
-        let open = !self.open.is_empty();
+        let open = !(self.open.is_empty() && self.removed.is_empty());
         let obj = focus(host);
         let mode = host.window().mode;
         let leave = |v: &mut Vec<Ev>| {

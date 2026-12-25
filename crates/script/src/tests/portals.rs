@@ -170,3 +170,78 @@ fn set_field_creates_the_first_related_record() {
 fn e_err(s: &str) -> &str {
     s.split(' ').next().unwrap()
 }
+
+/// Notes, copied from Tasks: « a », « a », « b », deleted with the task of
+/// that Title.
+fn add_notes(h: &mut TestHost, tto: u32, [t, title]: [u32; 2]) -> [u32; 2] {
+    let mut notes = h.db.table(t).unwrap().clone();
+    (notes.id, notes.name) = (900, "Notes".into());
+    for (r, v) in notes.records.iter_mut().zip(["a", "a", "b"]) {
+        r.values.insert(title, v.into());
+    }
+    h.db.tables.push(notes);
+    let mut o =
+        h.db.occurrences
+            .iter()
+            .find(|o| o.id == tto)
+            .unwrap()
+            .clone();
+    (o.id, o.base_table, o.name) = (900, 900, "Notes".into());
+    h.db.occurrences.push(o);
+    let mut rel = h.db.relationships[0].clone();
+    (rel.id, rel.left, rel.right) = (900, tto, 900);
+    rel.predicates.truncate(1);
+    (rel.predicates[0].left_field, rel.predicates[0].right_field) = (title, title);
+    *rel.raw.last_mut().unwrap() = fmp12::graph::RIGHT_DELETE;
+    h.db.relationships.push(rel);
+    [900, title]
+}
+
+/// Delete Portal Row leaves the parent open: Revert Record undoes its edit
+/// and brings the row back, with the records deleted with it, each as it
+/// was; after Commit Records it stays deleted.
+#[test]
+fn revert_brings_a_deleted_portal_row_back() {
+    for (end, left) in [
+        (id::REVERT_RECORD, ["a", "b", "c"].as_slice()),
+        (id::COMMIT, &["b", "c"]),
+    ] {
+        let (mut h, mut e, title, name, tasks) = host();
+        let notes = add_notes(&mut h, title[0], tasks);
+        for s in [set_to(name[0], name[1], "\"Zoe\""), go_row(1), delete_row()] {
+            assert_eq!(e.run_step(&mut h, &s).last_error, 0);
+        }
+        assert_eq!(column(&h, tasks), ["b", "c"]);
+        assert_eq!(column(&h, notes), ["b"]);
+        assert!(log(&mut e, &mut h, plain(id::COMMENT)).contains(" 2/"));
+        assert_eq!(e.run_step(&mut h, &plain(end)).last_error, 0);
+        assert_eq!(column(&h, tasks), left);
+        let back = end == id::REVERT_RECORD;
+        assert_eq!(column(&h, notes).len(), if back { 3 } else { 1 });
+        let names = column(&h, [h.db.table_of(name[0]).unwrap().id, name[1]]);
+        assert_eq!(names[0], if back { "Ann" } else { "Zoe" });
+        // Nothing is left for a later Revert Record.
+        e.run_step(&mut h, &plain(id::REVERT_RECORD));
+        assert_eq!(column(&h, tasks), left);
+    }
+}
+
+/// The dialog's Delete is undone too; a row created in the same edit does
+/// not come back.
+#[test]
+fn revert_after_deleting_by_dialog_and_a_new_row() {
+    let (mut h, mut e, title, _, tasks) = host();
+    let mut ask = delete_row();
+    ask.options = 0;
+    h.answers.push_back(DialogAnswer {
+        button: 1,
+        inputs: vec![],
+    });
+    let set = set_to(title[0], title[1], "\"new\"");
+    for s in [go_row(1), ask, go_row(2), set, delete_row()] {
+        assert_eq!(e.run_step(&mut h, &s).last_error, 0);
+    }
+    assert_eq!(column(&h, tasks), ["b", "c"]);
+    e.run_step(&mut h, &plain(id::REVERT_RECORD));
+    assert_eq!(column(&h, tasks), ["a", "b", "c"]);
+}

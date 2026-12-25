@@ -1127,3 +1127,97 @@ fn a_refused_deletion_keeps_the_record_open() {
     assert_eq!(values(&h, "Bills", "Nom"), ["B1", "B2"]);
     assert_eq!(values(&h, "Lines", "Item"), ["L1"]);
 }
+
+/// Set Field [ Lines::Item ; `value` ], for scripts, and the layout as they
+/// read it.
+fn set_item(app: &mut App, value: &str) -> fmp12::scripts::Step {
+    use fmp12::scripts::{FieldRef, Step, StepParams, id};
+    let d = app.doc.as_mut().unwrap();
+    let shown = d.layouts[app.layout].clone();
+    let l = d.db.layouts.iter_mut().find(|l| l.id == shown.id).unwrap();
+    *l = shown;
+    let to = d.db.occurrences.iter().find(|o| o.name == "Lines").unwrap();
+    let lines = d.db.table(to.base_table).unwrap();
+    let names = script::text::Names {
+        db: &d.db,
+        scripts: &[],
+    };
+    let mut step = Step::new(id::SET_FIELD);
+    step.params = StepParams::SetField {
+        field: Some(FieldRef {
+            to: to.id,
+            field: lines.field_by_name("Item").unwrap().id,
+            repetition: 1,
+        }),
+        value: Some(names.compile(value).unwrap()),
+        repetition: None,
+    };
+    step
+}
+
+/// A script paused on a portal's creation row is still there when it goes
+/// on: its Set Field adds a line, the first one is not overwritten.
+#[test]
+fn a_paused_script_keeps_the_creation_row() {
+    use fmp12::scripts::{Script, Step, StepParams, id};
+    let mut app = bills(2, 2, 3);
+    let mut last = Step::new(id::GO_TO_PORTAL_ROW);
+    last.arg = 2;
+    let mut pause = Step::new(id::PAUSE_RESUME);
+    pause.params = StepParams::Pause(None);
+    let set = set_item(&mut app, "\"New\"");
+    app.engine.as_mut().unwrap().scripts = vec![Script {
+        id: 1,
+        name: "S".into(),
+        steps: vec![last, pause.clone(), set.clone(), pause, set],
+        ..Default::default()
+    }];
+    let mut h = run(app);
+    h.state_mut().start_run(false, |e, x| e.start(x, 1, None));
+    for _ in 0..2 {
+        h.run_steps(3);
+        assert!(h.state().active.is_some());
+        h.state_mut().answer(script::Answer::Continue, 0.0);
+    }
+    assert_eq!(values(&h, "Lines", "Item"), ["L1", "L2", "New"]);
+    assert_eq!(values(&h, "Lines", "BillId"), ["1", "1", "1"]);
+}
+
+/// Delete Record in a portal row is part of the bill's edit: Revert Record
+/// brings the line back as it was, with what was typed elsewhere undone;
+/// leaving the record keeps it deleted.
+#[test]
+fn a_line_deleted_comes_back_with_revert() {
+    let mut app = bills(2, 2, 3);
+    let l = &mut app.doc.as_mut().unwrap().layouts[app.layout];
+    let p = l.objects.iter_mut().find(|o| o.id == 110).unwrap();
+    p.portal_flags |= portal_flags::ALLOW_DELETE;
+    let mut h = run(app);
+    let delete = |h: &mut Harness<'_, App>| {
+        enter(h, 111, 0);
+        ctrl(h, Key::E);
+        assert!(sees(h, "related record"));
+        key(h, Key::Enter);
+    };
+    // Changed first, then deleted.
+    enter(&mut h, 111, 0);
+    retype(&mut h, "Bad");
+    delete(&mut h);
+    enter(&mut h, 100, 0);
+    retype(&mut h, "Bad");
+    assert_eq!(values(&h, "Lines", "Item"), ["L2"]);
+    h.state_mut().revert_record();
+    h.run_steps(3);
+    assert_eq!(values(&h, "Lines", "Item"), ["L1", "L2"]);
+    assert_eq!(values(&h, "Bills", "Nom"), ["B1", "B2"]);
+    // Nothing else edited.
+    delete(&mut h);
+    h.state_mut().revert_record();
+    h.run_steps(3);
+    assert_eq!(values(&h, "Lines", "Item"), ["L1", "L2"]);
+    delete(&mut h);
+    ctrl(&mut h, Key::ArrowDown);
+    assert_eq!(shown(&mut h).1, "B2");
+    h.state_mut().revert_record();
+    assert_eq!(values(&h, "Lines", "Item"), ["L2"]);
+}

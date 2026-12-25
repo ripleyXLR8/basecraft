@@ -200,7 +200,8 @@ fn a_cascade_in_the_layouts_table_keeps_the_place() {
 }
 
 /// Delete Portal Row and the Data API move the rows under a record being
-/// edited: it stays the open one, and Revert puts back its own values.
+/// edited: it stays the open one, and Revert puts back its own values, with
+/// the portal's records (FileMaker 26).
 #[test]
 fn a_deletion_keeps_the_record_being_edited() {
     for api in [false, true] {
@@ -248,8 +249,10 @@ fn a_deletion_keeps_the_record_being_edited() {
         assert_eq!(e.locks.holder(T, 4), None);
         let r = e.run_step(&mut h, &plain(id::REVERT_RECORD));
         assert_eq!(r.last_error, 0);
-        assert_eq!(names(&h, 0), ["n1", "n2", "n3"], "{api}");
-        assert_eq!(h.db.tables[0].records[1].values[&AGE], "");
+        let back: &[&str] = if api { &[] } else { &["c1", "c2", "p"] };
+        assert_eq!(names(&h, 0), [back, &["n1", "n2", "n3"]].concat(), "{api}");
+        assert_eq!(h.win.current, back.len() + 1, "{api}");
+        assert_eq!(h.db.tables[0].records[back.len() + 1].values[&AGE], "");
         // Refused, it says so and the record stays.
         if api {
             no_delete(&mut h);

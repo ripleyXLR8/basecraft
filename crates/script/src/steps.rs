@@ -478,12 +478,14 @@ impl Engine {
                 if dialog {
                     return Ok(confirm_delete(
                         "Permanently delete ALL records in this table?",
-                        table,
-                        all,
-                        false,
+                        Pending::Delete {
+                            table,
+                            records: all,
+                            cascade: false,
+                        },
                     ));
                 }
-                // 🔸 Whether FileMaker deletes the related records here.
+                // The related records stay (FileMaker 26).
                 self.delete_records(host, table, &all, false)?;
                 Ok(Flow::Next)
             })(),
@@ -596,6 +598,7 @@ impl Engine {
                 {
                     let w = self.windows.remove(i);
                     self.locks.close_window(w.id);
+                    self.removed.retain(|x| x.0 != w.id);
                     return Ok(Flow::Next);
                 }
                 self.commit(host)?;
@@ -1237,12 +1240,10 @@ impl Engine {
         if dialog {
             return Ok(confirm_delete(
                 "Permanently delete this related record?",
-                table,
-                vec![r],
-                true,
+                Pending::DeleteRow(table, r),
             ));
         }
-        self.delete_records(host, table, &[r], true)?;
+        self.delete_row(host, table, r)?;
         host.window().portal_row = 0;
         Ok(Flow::Next)
     }

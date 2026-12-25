@@ -2469,13 +2469,23 @@ impl Database {
         records: &[usize],
         cascade: bool,
     ) -> Vec<(u32, usize, u32)> {
-        let mut gone: Vec<(u32, usize, u32)> = Vec::new();
+        let gone = self.take_records(table, records, cascade);
+        gone.into_iter().map(|(t, r, x)| (t, r, x.id)).collect()
+    }
+
+    /// [`Self::remove_records`], giving the records themselves, for
+    /// [`Self::restore_records`].
+    pub fn take_records(
+        &mut self,
+        table: u32,
+        records: &[usize],
+        cascade: bool,
+    ) -> Vec<(u32, usize, Record)> {
+        let mut gone: Vec<(u32, usize)> = Vec::new();
         let mut at: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
-        let mut add = |gone: &mut Vec<(u32, usize, u32)>, t: &Table, r: usize| {
-            if let Some(rec) = t.records.get(r)
-                && at.entry(t.id).or_default().insert(r)
-            {
-                gone.push((t.id, r, rec.id));
+        let mut add = |gone: &mut Vec<(u32, usize)>, t: &Table, r: usize| {
+            if r < t.records.len() && at.entry(t.id).or_default().insert(r) {
+                gone.push((t.id, r));
             }
         };
         if let Some(t) = self.tables.iter().find(|t| t.id == table) {
@@ -2489,7 +2499,7 @@ impl Database {
         let mut done = 0;
         while cascade && done < gone.len() {
             let mut last: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-            for &(t, r, _) in &gone[done..] {
+            for &(t, r) in &gone[done..] {
                 last.entry(t).or_default().push(r);
             }
             done = gone.len();
@@ -2512,16 +2522,36 @@ impl Database {
                 }
             }
         }
+        let mut taken: BTreeMap<(u32, usize), Record> = BTreeMap::new();
         for t in self.tables.iter_mut() {
             if let Some(del) = at.get(&t.id) {
-                let mut n = 0;
-                t.records.retain(|_| {
+                let (id, mut n) = (t.id, 0);
+                t.records.retain_mut(|r| {
                     n += 1;
-                    !del.contains(&(n - 1))
+                    let goes = del.contains(&(n - 1));
+                    if goes {
+                        taken.insert((id, n - 1), std::mem::take(r));
+                    }
+                    !goes
                 });
             }
         }
-        gone
+        gone.into_iter()
+            .filter_map(|(t, r)| Some((t, r, taken.remove(&(t, r))?)))
+            .collect()
+    }
+
+    /// Puts records [`Self::take_records`] gave back into `table`, at their
+    /// place: a table's records are in the order of their ids. One whose id
+    /// is there is left as it is.
+    pub fn restore_records(&mut self, table: u32, records: Vec<Record>) {
+        let Some(t) = self.tables.iter_mut().find(|t| t.id == table) else {
+            return;
+        };
+        let there: BTreeSet<u32> = t.records.iter().map(|r| r.id).collect();
+        let back = records.into_iter().filter(|r| !there.contains(&r.id));
+        t.records.extend(back);
+        t.records.sort_by_key(|r| r.id);
     }
 
     /// REC-06 §2.1, with `fmstore`'s rule ([`fmstore::records::serials`]):

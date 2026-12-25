@@ -1338,6 +1338,7 @@ impl App {
         let mut all = self.open_lines();
         all.push((t, r, self.created.take() == Some((t, r))));
         self.m8.lines.clear();
+        self.m8.removed.clear();
         for &(at, i, new) in &all {
             let Some(d) = self.doc.as_mut() else {
                 return true;

@@ -957,6 +957,7 @@ fn date_entry_in_the_system_form_and_refusal() {
 #[test]
 fn table_view_refusal_alert() {
     let (app, t, [_, ts, _]) = dates_app();
+    i18n::set_french(Some(true));
     let mut h = harness_for(app);
     // The app's font: the alert's width follows its text (V76).
     crate::fonts::install_ui_font(&h.ctx);

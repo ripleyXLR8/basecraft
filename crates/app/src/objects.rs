@@ -33,6 +33,12 @@ pub fn focus_id() -> egui::Id {
     egui::Id::NULL.with("basecraft_tab_focus")
 }
 
+/// With [`focus_id`], the record of the portal row the field is in: Tab
+/// stays in its row. Without it, the first instance takes the focus.
+pub fn focus_row_id() -> egui::Id {
+    egui::Id::NULL.with("basecraft_tab_focus_row")
+}
+
 /// A match to select (APP-12 §2.3): (field object, record index, char
 /// range start, end), read by the field editor, which takes the keyboard.
 pub fn select_id() -> egui::Id {
@@ -512,8 +518,9 @@ pub fn segment_highlight(painter: &egui::Painter, l: &Layout, o: &LayoutObject, 
 }
 
 /// Tab / Shift+Tab: the next (previous) field of the tab order after the
-/// focused one, to focus this frame, skipping a field whose hide
-/// calculation is true (LAY-06 §2.2, `fmstore::runtime::Runtime::user_tab`).
+/// focused one, to focus this frame, skipping a field `hidden` (its hide
+/// calculation true, LAY-06 §2.2) or that cannot be entered, as
+/// `fmstore::runtime::Runtime::user_tab` does.
 /// LAY-02 v1.13 §2.11: only with the focused field's *Tabulation*; its
 /// *Retour* moves on with Return too, while it has the keyboard focus.
 /// egui has one Enter key: the keypad's *Entrée* (`FO_NEXT_ENTER`) is not
@@ -565,7 +572,25 @@ pub fn tab_navigation(
     } else {
         order[(i + 1) % n]
     };
-    ui.ctx().data_mut(|d| d.insert_temp(focus_id(), next));
+    // The next field of the same portal: in the same row.
+    let portal = |id| {
+        let mut o = by_id(l, id)?;
+        while o.kind != kind::PORTAL {
+            o = by_id(l, o.parent?)?;
+        }
+        Some(o.id)
+    };
+    let row = crate::toolbar::last_focus(ui.ctx())
+        .and_then(|f| f.record)
+        .filter(|_| portal(cur).is_some() && portal(cur) == portal(next))
+        .map(|r| r.1);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(focus_id(), next);
+        match row {
+            Some(r) => drop(d.insert_temp(focus_row_id(), r)),
+            None => drop(d.remove_temp::<usize>(focus_row_id())),
+        }
+    });
     // The tab order's, not egui's widget order: its own move to the
     // next widget (pending for the focused editor, drawn after) dropped.
     ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));

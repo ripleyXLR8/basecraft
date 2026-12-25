@@ -24,6 +24,14 @@ use fmp12::schema::{DataType, FieldKind};
 use fmp12::schema_edit::{CustomFunctionSpec, EditError, Editor, FieldSpec, RelationshipSpec};
 pub use fmstore::records::When;
 
+/// Why [`Database::entered_text`] refuses an entry, with the example of the
+/// form asked for (LAY-03 v1.12 §2.11.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Date(String),
+    Timestamp(String),
+}
+
 pub use find::Scope as FindScope;
 pub use find::{
     Found, Request, find, find_from, find_in, omit, quick_find, related_key, show_all,
@@ -1573,9 +1581,9 @@ impl Database {
     /// is refused. Under the system's settings the value is read in the
     /// system's form and written in the file's (V59). With date-order
     /// byte 6–255 a date stores nothing and a timestamp its time after a
-    /// space; under the file's settings both are refused (V62). `Err`:
-    /// FileMaker's message. Text that does not read is kept.
-    pub fn entered_text(&self, table: u32, key: u32, typed: &str) -> Result<String, String> {
+    /// space; under the file's settings both are refused (V62). Text that
+    /// does not read is kept.
+    pub fn entered_text(&self, table: u32, key: u32, typed: &str) -> Result<String, Refusal> {
         use cal15::text as ct;
         let kept = Ok(typed.to_string());
         let dt = self
@@ -1621,10 +1629,7 @@ impl Database {
             } else {
                 stored_text(&ts, loc)
             };
-            return Err(format!(
-                "La valeur de cette rubrique doit être un horodatage valable compris entre \
-                 1 et 4000 et inclure une heure correcte au format “{example}”."
-            ));
+            return Err(Refusal::Timestamp(example));
         }
         if system {
             return Ok(match parsed {
@@ -1641,11 +1646,7 @@ impl Database {
             return kept;
         }
         if dt == DataType::Date && loc.no_dates {
-            return Err(format!(
-                "La valeur de cette rubrique doit être une date valable comprise entre \
-                 l'an 1 et l'an 4000 au format “{}”.",
-                stored_text(&Value::Date(day), loc)
-            ));
+            return Err(Refusal::Date(stored_text(&Value::Date(day), loc)));
         }
         let groups: Vec<&str> = date
             .split(|c: char| !c.is_ascii_digit())
@@ -3924,19 +3925,11 @@ pub(crate) mod tests {
         calc::functions::set_use_system_formats(false);
         assert_eq!(
             db.entered_text(T, d, "6/12/2026"),
-            Err(
-                "La valeur de cette rubrique doit être une date valable comprise entre l'an 1 \
-                 et l'an 4000 au format “”."
-                    .into()
-            )
+            Err(Refusal::Date(String::new()))
         );
         assert_eq!(
             db.entered_text(T, ts, "1/31/2024 1:45 PM"),
-            Err(
-                "La valeur de cette rubrique doit être un horodatage valable compris entre 1 \
-                 et 4000 et inclure une heure correcte au format “ 11:09:03 PM”."
-                    .into()
-            )
+            Err(Refusal::Timestamp(" 11:09:03 PM".into()))
         );
         calc::functions::set_use_system_formats(true);
     }
@@ -3958,11 +3951,7 @@ pub(crate) mod tests {
         calc::functions::set_use_system_formats(true);
         assert_eq!(
             db.entered_text(T, ts, "31/01/2024"),
-            Err(
-                "La valeur de cette rubrique doit être un horodatage valable compris entre 1 \
-                 et 4000 et inclure une heure correcte au format “25/12/2013 23:09:03”."
-                    .into()
-            )
+            Err(Refusal::Timestamp("25/12/2013 23:09:03".into()))
         );
         // V65: out-of-range times kept as typed, read as durations; a
         // 3-digit year padded to four digits.

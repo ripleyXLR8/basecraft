@@ -88,15 +88,11 @@ impl App {
         if !self.commit() {
             return;
         }
-        let Some(t) = self.table() else { return };
-        let mut found = self.found(t).clone();
-        if let Some(d) = &self.doc {
-            engine::sort(&d.db, t, &mut found, &[(f, order)]);
-        }
-        self.last_sort = vec![(f, order)];
-        self.found.insert(t, found);
-        self.sorted.insert(t, true);
-        self.current.insert(t, 0);
+        let o = match order {
+            Order::Ascending => fmp12::scripts::SortOrder::Ascending,
+            Order::Descending => fmp12::scripts::SortOrder::Descending,
+        };
+        self.sort_records(vec![(f, o)], false);
         self.views.sorted_by = Some((f, order));
     }
 
@@ -340,11 +336,7 @@ impl App {
             action = Some(Box::new(|a: &mut App| a.open_manage_database()));
         }
         // Rows.
-        let sort_keys: Vec<u32> = if sorted {
-            self.last_sort.iter().map(|(f, _)| *f).collect()
-        } else {
-            Vec::new()
-        };
+        let sort_keys: Vec<u32> = self.current_sort().iter().map(|(f, _)| *f).collect();
         let Some(d) = self.doc.as_mut() else { return };
         let mut clicked_row = None;
         let mut dirty = false;
@@ -468,6 +460,9 @@ impl App {
                         x.remove_temp::<bool>(edit_id.with("refocus"));
                         x.insert_temp(edit_id.with("before"), s.clone());
                     });
+                }
+                if r.has_focus() {
+                    ui.data_mut(|x| x.insert_temp(crate::editing::cell_id(), edit_id));
                 }
                 if changed {
                     dirty = true;

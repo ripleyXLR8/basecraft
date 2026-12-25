@@ -564,7 +564,7 @@ pub struct Dialogs {
     odbc: Option<OdbcDialog>,
     export: Option<Export>,
     /// Omit Multiple's count; whether it was selected on opening.
-    omit: Option<(String, bool)>,
+    pub(crate) omit: Option<(String, bool)>,
     confirm: Option<Confirm>,
     picked: Picked,
     /// Field object that last had the focus (Current field, Replace Field Contents).
@@ -572,6 +572,43 @@ pub struct Dialogs {
     /// The portal row worked in: its portal's occurrence, table and
     /// record id; kept while the portal shows it.
     pub portal_row: Option<(u32, u32, u32)>,
+    /// Related records changed or added since the layout's record was
+    /// opened: they are committed and reverted with it.
+    pub lines: Vec<Line>,
+    /// Portals scrolled: by layout, portal object and list row, the
+    /// parent record and the rows scrolled past.
+    pub portal_scroll: BTreeMap<(u32, u64, usize), (Option<usize>, f32)>,
+}
+
+/// A related record of [`Dialogs::lines`]: its table, its id, and its
+/// values before the change (`None`: it was added).
+pub type Line = (u32, u32, Option<engine::Record>);
+
+fn lines_id() -> egui::Id {
+    egui::Id::NULL.with("bc_lines")
+}
+
+/// While drawing: related record `rec` of table `t` was added (`was`
+/// `None`) or changed; its first note is the one that counts.
+pub(crate) fn note_line(
+    ctx: &egui::Context,
+    d: &engine::Database,
+    line: (u32, usize),
+    was: Option<engine::Record>,
+) {
+    let Some(r) = d.table(line.0).and_then(|t| t.records.get(line.1)) else {
+        return;
+    };
+    let line = (line.0, r.id, was);
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<Line>>(lines_id())
+            .push(line);
+    });
+}
+
+/// The index of record `id` in table `t`.
+fn index_of(d: &engine::Database, t: u32, id: u32) -> Option<usize> {
+    d.table(t)?.records.iter().position(|r| r.id == id)
 }
 
 fn format_name(f: Format) -> &'static str {
@@ -734,6 +771,50 @@ impl App {
         }
     }
 
+    /// After drawing: the related records changed join [`Dialogs::lines`].
+    pub(crate) fn take_lines(&mut self, ctx: &egui::Context) {
+        let new: Vec<Line> = ctx.data_mut(|d| d.remove_temp(lines_id()).unwrap_or_default());
+        for l in new {
+            if !self.m8.lines.iter().any(|x| (x.0, x.1) == (l.0, l.1)) {
+                self.m8.lines.push(l);
+            }
+        }
+    }
+
+    /// The related records open with the layout's: table, index, added.
+    pub(crate) fn open_lines(&self) -> Vec<(u32, usize, bool)> {
+        let Some(d) = self.doc.as_ref() else {
+            return Vec::new();
+        };
+        let lines = self.m8.lines.iter();
+        lines
+            .filter_map(|(t, id, was)| Some((*t, index_of(&d.db, *t, *id)?, was.is_none())))
+            .collect()
+    }
+
+    /// Reverts the related records changed with the layout's record (the
+    /// added ones go) and, when `new` is a record just made, removes it:
+    /// SCR-14 §2. Serial numbers given stay used (REC-06 §2.1).
+    pub(crate) fn revert_lines(&mut self, new: Option<(u32, usize)>) {
+        let ids = self.found_ids();
+        let lines = std::mem::take(&mut self.m8.lines);
+        let Some(d) = self.doc.as_mut() else { return };
+        let new = new.and_then(|(t, r)| Some((t, d.db.table(t)?.records.get(r)?.id, None)));
+        for (t, id, was) in lines.into_iter().chain(new) {
+            let Some(i) = index_of(&d.db, t, id) else {
+                continue;
+            };
+            let Some(tb) = d.db.tables.iter_mut().find(|x| x.id == t) else {
+                continue;
+            };
+            match was {
+                Some(was) => tb.records[i] = was,
+                None => drop(tb.records.remove(i)),
+            }
+        }
+        self.restore_found(ids);
+    }
+
     /// Deletes records (indexes into the current table) and the related
     /// records their relationships delete; found sets keep the rest.
     fn delete_records(&mut self, records: &[usize]) {
@@ -757,6 +838,7 @@ impl App {
         }
         self.editing = None;
         self.created = None;
+        self.m8.lines.clear();
         self.restore_found(ids);
         self.dirty = true;
     }
@@ -813,17 +895,17 @@ impl App {
     }
 
     /// Records › Omit Multiple: omits `n` records from the current one.
-    fn omit_multiple(&mut self, n: usize) {
-        let Some(t) = self.table() else { return };
-        if !self.commit() {
-            return;
+    /// `Err(max)`: `n` is over the `max` records left, none is omitted
+    /// (FND-05 §2.2).
+    fn omit_multiple(&mut self, n: usize) -> Result<(), usize> {
+        let Some(t) = self.table() else { return Ok(()) };
+        if n == 0 || !self.commit() {
+            return Ok(());
         }
-        let pos = self.current.get(&t).copied().unwrap_or(0);
-        let f = self.found(t);
-        let end = (pos + n).min(f.len());
-        f.drain(pos.min(end)..end);
-        let n = f.len();
-        self.current.insert(t, pos.min(n.saturating_sub(1)));
+        let mut pos = self.current.get(&t).copied().unwrap_or(0);
+        engine::omit(self.found(t), &mut pos, n)?;
+        self.current.insert(t, pos);
+        Ok(())
     }
 
     /// Records › Modify Last Find: Find mode with the last find's requests.
@@ -1020,7 +1102,7 @@ impl App {
         };
         let to = (l.table_occurrence & 0xFFF) as u32;
         let layout = l.id;
-        let group = vec![false; self.last_sort.len()];
+        let group = vec![false; self.current_sort().len()];
         self.m8.export = Some(Export {
             format: Format::Csv,
             fields: Vec::new(),
@@ -1714,7 +1796,14 @@ impl App {
                     ),
                 ));
                 if imp.skipped_files > 0 {
-                    let msg = fmstore::folderimport::skipped_alert(imp.skipped_files, &imp.name);
+                    let (n, folder) = (imp.skipped_files, &imp.name);
+                    let msg = if i18n::french() {
+                        fmstore::folderimport::skipped_alert(n, folder)
+                    } else {
+                        format!(
+                            "{n} file(s) in “{folder}” could not be imported because they are not of the specified type."
+                        )
+                    };
                     self.messages.push((t("Import Records").to_string(), msg));
                 }
             }
@@ -1789,7 +1878,7 @@ impl App {
             })
             .collect();
         let group: Vec<u32> = self
-            .last_sort
+            .current_sort()
             .iter()
             .zip(&ex.group)
             .filter(|(_, g)| **g)
@@ -2035,7 +2124,18 @@ impl App {
         }
         match done {
             None => self.m8.omit = Some((s, selected)),
-            Some(true) => self.omit_multiple(s.trim().parse().unwrap_or(0)),
+            Some(true) => {
+                // Digits only: too many of them is more than any count.
+                let n = match s.trim() {
+                    "" => 0,
+                    s => s.parse().unwrap_or(usize::MAX),
+                };
+                match self.omit_multiple(n) {
+                    // The dialog stays, on the largest number accepted.
+                    Err(max) if max > 0 => self.m8.omit = Some((max.to_string(), false)),
+                    _ => {}
+                }
+            }
             Some(false) => {}
         }
     }
@@ -2148,10 +2248,6 @@ impl App {
                 {
                     act = Some(a);
                 }
-            }
-            // Enter = Find Next (the default button).
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                act = act.or(Some(0));
             }
         });
         st.shown = !shut && act != Some(9);
@@ -3049,7 +3145,7 @@ définitivement le contenu de la rubrique \"{name}\"?"
                 .is_some_and(|f| f.data_type != fmp12::schema::DataType::Container)
         });
         let sort_names: Vec<String> = self
-            .last_sort
+            .current_sort()
             .iter()
             .map(|(f, _)| label(ex.to, *f))
             .collect();
@@ -3137,11 +3233,24 @@ définitivement le contenu de la rubrique \"{name}\"?"
                 let w = wpf::styled_width(ui, s, [true, false]);
                 wpf::styled(ui, at(o, [329.0, 101.0, w, 15.0]), s, INK, [true, false]);
             }
-            for (i, n) in sort_names.iter().enumerate().take(3) {
-                if let Some(g) = ex.group.get_mut(i) {
-                    wpf::check(ui, o, 321.0, 101.0 + 18.0 * i as f32, n, g, true);
+            let list =
+                |ui: &mut egui::Ui, r: egui::Rect, id: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+                    let mut rows = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(1.0)));
+                    egui::ScrollArea::vertical()
+                        .id_salt(id)
+                        .auto_shrink(false)
+                        .show(&mut rows, |ui| {
+                            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                            add(ui);
+                        });
+                };
+            list(ui, gr, "exp_group", &mut |ui| {
+                for (n, g) in sort_names.iter().zip(&mut ex.group) {
+                    let size = egui::vec2(ui.available_width(), 18.0);
+                    let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    wpf::check(ui, r.min, 3.0, 3.0, n, g, true);
                 }
-            }
+            });
             // The export order: ⬍ handles drag a row up or down.
             wpf::text(ui, o, 317.0, 167.0, t("Field export order"), INK);
             let er = at(o, [317.0, 185.0, 255.0, 143.0]);
@@ -3149,25 +3258,30 @@ définitivement le contenu de la rubrique \"{name}\"?"
             crate::chrome::region(ui, er, "liste Ordre d'exportation");
             let mut remove = None;
             let mut moved = None;
-            for (i, &(to, f)) in ex.fields.iter().enumerate().take(7) {
-                let y = 187.0 + 20.0 * i as f32;
-                let r = at(o, [318.0, y, 253.0, 20.0]);
-                let hr = at(o, [320.0, y + 2.0, 16.0, 16.0]);
-                let h = ui.interact(hr, ui.scope_id().with(("exp_drag", i)), egui::Sense::drag());
-                wpf::handle(ui, hr, INK);
-                if h.drag_stopped()
-                    && let Some(p) = h.interact_pointer_pos()
-                {
-                    let j = ((p.y - er.top() - 2.0) / 20.0).floor().max(0.0) as usize;
-                    moved = Some((i, j.min(ex.fields.len() - 1)));
+            list(ui, er, "exp_order", &mut |ui| {
+                ui.add_space(1.0);
+                let top = ui.cursor().top();
+                for (i, &(to, f)) in ex.fields.iter().enumerate() {
+                    let size = egui::vec2(ui.available_width(), 20.0);
+                    let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    let hr = at(r.min, [2.0, 2.0, 16.0, 16.0]);
+                    let h =
+                        ui.interact(hr, ui.scope_id().with(("exp_drag", i)), egui::Sense::drag());
+                    wpf::handle(ui, hr, INK);
+                    if h.drag_stopped()
+                        && let Some(p) = h.interact_pointer_pos()
+                    {
+                        let j = ((p.y - top) / 20.0).floor().max(0.0) as usize;
+                        moved = Some((i, j.min(ex.fields.len() - 1)));
+                    }
+                    let s = label(to, f);
+                    let name = wpf::text(ui, r.min, 22.0, 2.0, &s, ROW_INK);
+                    // Double-click takes a field out, as in FileMaker.
+                    if wpf::row(ui, r, ("exp_row", i)).double_clicked() || name.double_clicked() {
+                        remove = Some(i);
+                    }
                 }
-                let s = label(to, f);
-                let name = wpf::text(ui, o, 340.0, y + 2.0, &s, ROW_INK);
-                // Double-click takes a field out, as in FileMaker.
-                if wpf::row(ui, r, ("exp_row", i)).double_clicked() || name.double_clicked() {
-                    remove = Some(i);
-                }
-            }
+            });
             if let Some((i, j)) = moved {
                 let k = ex.fields.remove(i);
                 ex.fields.insert(j, k);
@@ -3784,7 +3898,7 @@ mod tests {
         app.ask_omit_multiple();
         assert_eq!(app.m8.omit.as_ref().unwrap().0, "1");
         app.m8.omit = None;
-        app.omit_multiple(0);
+        assert_eq!(app.omit_multiple(0), Ok(()));
         assert_eq!(app.found(t).len(), all);
         app.show_omitted();
         assert_eq!(app.found(t).len(), 0);
@@ -3990,6 +4104,7 @@ mod tests {
     /// field n on field n, then the 700 alert.
     #[test]
     fn folder_import() {
+        i18n::set_french(Some(true));
         let mut app = crate::ui_tests::shop_app();
         let mut fs = fmstore::runtime::MemFs::default();
         for p in ["/imp/b.png", "/imp/a.png", "/imp/notes.txt"] {

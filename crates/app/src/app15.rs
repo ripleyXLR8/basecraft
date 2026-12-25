@@ -417,26 +417,23 @@ impl App {
             paths.extend(addresses.iter().map(|a| format!("fmnet:/{a}/{name}")));
         }
         let to = (l.table_occurrence & 0xFFF) as u32;
-        let sort = if self.sorted.get(&t).copied().unwrap_or(false) {
-            self.last_sort
-                .iter()
-                .filter_map(|(f, o)| {
-                    let occ = if f >> 16 == 0 { to } else { f >> 16 };
-                    let field = f & 0xFFFF;
-                    let name = d.db.table_of(occ)?.field(field)?.name.clone();
-                    let table = d.db.occurrences.iter().find(|o| o.id == occ)?.name.clone();
-                    Some(SortField {
-                        table_id: 0x104000 | u64::from(occ),
-                        table,
-                        id: field,
-                        name,
-                        descending: *o == engine::Order::Descending,
-                    })
+        let sort = self
+            .current_sort()
+            .iter()
+            .filter_map(|(f, o)| {
+                let occ = if f >> 16 == 0 { to } else { f >> 16 };
+                let field = f & 0xFFFF;
+                let name = d.db.table_of(occ)?.field(field)?.name.clone();
+                let table = d.db.occurrences.iter().find(|o| o.id == occ)?.name.clone();
+                Some(SortField {
+                    table_id: 0x104000 | u64::from(occ),
+                    table,
+                    id: field,
+                    name,
+                    descending: *o == engine::Order::Descending,
                 })
-                .collect()
-        } else {
-            Vec::new()
-        };
+            })
+            .collect();
         Some(Snapshot {
             paths,
             base_table: t,
@@ -564,7 +561,7 @@ impl App {
         self.found.insert(t, found);
         self.current.insert(t, pos);
         self.sorted.insert(t, !s.sort.is_empty());
-        self.last_sort = s
+        let keys = s
             .sort
             .iter()
             .map(|f| {
@@ -576,6 +573,7 @@ impl App {
                 (f.id, o)
             })
             .collect();
+        self.last_sort.insert(t, keys);
         self.set_view(match s.view.as_str() {
             "list" => View::List,
             "table" => View::Table,

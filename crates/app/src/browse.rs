@@ -137,7 +137,6 @@ pub struct SortDialog {
     /// The field list shows the current table's fields (else the layout's).
     table_fields: bool,
     /// « Par ordre croissant, trier les enregistrements vierges en dernier ».
-    /// ponytail: shown and kept by the dialog, not yet passed to the sort.
     blank_last: bool,
 }
 
@@ -245,13 +244,15 @@ pub struct Dialogs {
     /// The finds of the open file, read once per version of its bytes
     /// (the menu bar is built every frame).
     finds_cache: std::cell::RefCell<Option<((usize, usize), sf::Finds)>>,
-    /// Last sort (Sort Records dialog), re-applied when "keep records in
-    /// sorted order" is on.
+    /// Last sort (Sort Records dialog, a Table view header), re-applied
+    /// when "keep records in sorted order" is on; the table sorted;
+    /// « trier les enregistrements vierges en dernier ».
     sort_keys: Vec<Key>,
+    sort_table: Option<u32>,
+    blank_last: bool,
     keep_sorted: bool,
     /// Values of the current record before its first change (Revert).
     snapshot: Option<(u32, usize, engine::Record)>,
-    was_editing: bool,
     /// The Sort dialog a script opened was closed: OK or not.
     pub script_sort: Option<bool>,
     /// Last text the engine copied, given to the OS clipboard.
@@ -516,7 +517,9 @@ pub(crate) fn sort_body(
             return Some(SortEnd::Sort);
         }
     }
-    if wpf::button(ui, b(497.0), t("Cancel"), true, true).clicked() {
+    // VIS-08: the default button while the order is empty. 🔸 With one,
+    // FileMaker's default was not observed: Enter does nothing.
+    if wpf::button(ui, b(497.0), t("Cancel"), true, st.order.is_empty()).clicked() {
         return Some(SortEnd::Cancel);
     }
     None
@@ -862,12 +865,6 @@ impl App {
                 .and_then(|d| d.db.table(t)?.records.get(r).cloned());
             self.m5.snapshot = rec.map(|x| (t, r, x));
         }
-        // Keep records in sorted order: sorted again after each commit.
-        if self.m5.was_editing && !editing && self.m5.keep_sorted {
-            let keys = self.m5.sort_keys.clone();
-            self.apply_sort(&keys);
-        }
-        self.m5.was_editing = editing;
         // Cut / Copy steps: to the OS clipboard.
         if let Some(c) = self.engine.as_ref().and_then(|e| e.clipboard.clone())
             && self.m5.clip.as_ref() != Some(&c)
@@ -920,16 +917,23 @@ impl App {
         if !for_script && !self.commit() {
             return;
         }
+        // Another table's sort is not this one's previous sort.
+        let same = self.m5.sort_table.is_some() && self.m5.sort_table == self.table();
+        let order = if same {
+            self.m5.sort_keys.clone()
+        } else {
+            Vec::new()
+        };
         self.m5.sort = Some(SortDialog {
-            order: self.m5.sort_keys.clone(),
             pick: None,
             sel: None,
             kind: SortOrder::Ascending,
             // Checked until a sort says otherwise, as FileMaker opens it.
-            keep: self.m5.keep_sorted || self.m5.sort_keys.is_empty(),
+            keep: self.m5.keep_sorted || order.is_empty(),
             for_script,
             table_fields: false,
-            blank_last: false,
+            blank_last: same && self.m5.blank_last,
+            order,
         });
     }
 
@@ -942,11 +946,39 @@ impl App {
         self.found(tb).sort_unstable();
         self.sorted.insert(tb, false);
         self.current.insert(tb, 0);
-        self.last_sort.clear();
+        self.last_sort.remove(&tb);
     }
 
-    /// Sorts the found set by `keys` (fields of the current table).
-    pub fn apply_sort(&mut self, keys: &[Key]) {
+    /// Sorts by `keys`, which the kept sort and the dialog then use.
+    pub(crate) fn sort_records(&mut self, keys: Vec<Key>, blank_last: bool) {
+        self.m5.sort_table = self.table();
+        self.m5.blank_last = blank_last;
+        self.apply_sort(&keys);
+        self.m5.sort_keys = keys;
+    }
+
+    /// FND-04 §2.8 « Conserver l'ordre de tri »: after a commit the found
+    /// set is sorted again, while it still is the one that was sorted (not
+    /// after a find, Show All, a script's sort or in another table).
+    pub(crate) fn keep_sort(&mut self) {
+        let keys = &self.m5.sort_keys;
+        if self.m5.keep_sorted
+            && !keys.is_empty()
+            && self.m5.sort_table == self.table()
+            && self
+                .current_sort()
+                .iter()
+                .map(|k| k.0)
+                .eq(keys.iter().map(|k| k.0))
+        {
+            let keys = keys.clone();
+            self.apply_sort(&keys);
+        }
+    }
+
+    /// Sorts the found set by `keys` (fields of the current table); the
+    /// current record stays current (FND-04 §2.1).
+    fn apply_sort(&mut self, keys: &[Key]) {
         let Some(tb) = self.table() else { return };
         let Some(to) = self
             .doc
@@ -968,14 +1000,16 @@ impl App {
                 (r, *o)
             })
             .collect();
+        let current = self.current_record();
         let mut found = self.found(tb).clone();
         if let Some(d) = &self.doc {
-            script::sort(&d.db, to, &mut found, &refs);
+            script::sort(&d.db, to, &mut found, &refs, self.m5.blank_last);
         }
+        let at = found.iter().position(|r| Some(*r) == current);
         self.found.insert(tb, found);
         self.sorted.insert(tb, !keys.is_empty());
-        self.current.insert(tb, 0);
-        self.last_sort = keys
+        self.current.insert(tb, at.unwrap_or(0));
+        let last = keys
             .iter()
             .map(|(f, o)| {
                 let o = match o {
@@ -985,6 +1019,7 @@ impl App {
                 (*f, o)
             })
             .collect();
+        self.last_sort.insert(tb, last);
     }
 
     /// The Sort dialog (« Tri »), drawn as FileMaker's WPF dialog as
@@ -1096,8 +1131,7 @@ impl App {
         }
         if let Some(keys) = result {
             self.m5.keep_sorted = st.keep;
-            self.m5.sort_keys = keys.clone();
-            self.apply_sort(&keys);
+            self.sort_records(keys, st.blank_last);
         }
     }
 
@@ -1901,12 +1935,26 @@ recherche enregistrée ou en modifier les critères de recherche.",
 
     /// Puts back the values the record had before its first change.
     pub fn revert_record(&mut self) {
+        // SCR-14 §2: a new record is removed.
+        if let Some(new) = self.created {
+            if self.editing.is_some_and(|e| e != new) || !self.record_revert() {
+                return;
+            }
+            self.revert_lines(Some(new));
+            self.created = None;
+            self.editing = None;
+            self.edits.undo.clear();
+            self.dirty = true;
+            self.fire(fmp12::triggers::event::RECORD_LOAD);
+            return;
+        }
         let (Some((t, r)), Some((st, sr, rec))) = (self.editing, self.m5.snapshot.clone()) else {
             return;
         };
         if (t, r) != (st, sr) || !self.record_revert() {
             return;
         }
+        self.revert_lines(None);
         if let Some(tb) = self
             .doc
             .as_mut()

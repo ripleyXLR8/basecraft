@@ -131,7 +131,7 @@ pub struct Extras {
     req_was: Option<(usize, crate::FindRequest)>,
     tabs: BTreeMap<u64, u64>,
     page: usize,
-    last_sort: Vec<(u32, engine::Order)>,
+    last_sort: BTreeMap<u32, Vec<(u32, engine::Order)>>,
 }
 
 /// The windows of one open file.

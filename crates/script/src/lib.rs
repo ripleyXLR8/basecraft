@@ -3033,7 +3033,7 @@ impl Engine {
                 if !keys.is_empty() {
                     let (table, to, _) = Self::context(host);
                     let mut found = host.window().found.clone();
-                    sort(host.db(), to, &mut found, keys);
+                    sort(host.db(), to, &mut found, keys, false);
                     let fields = sort_fields(host.db(), table, keys.iter().map(|k| k.0));
                     let w = host.window();
                     w.found = found;
@@ -3601,8 +3601,15 @@ pub fn sort_fields(db: &Database, table: u32, keys: impl Iterator<Item = FieldRe
 /// Sorts a found set of the table of occurrence `from` (the layout's) by
 /// stored sort keys through [`engine::sort_from`]: fields of `from`, and
 /// fields of other occurrences as related fields followed from `from`
-/// (FND-04 §2.5). Custom orders follow the value list.
-pub fn sort(db: &Database, from: u32, found: &mut [usize], keys: &[(FieldRef, SortOrder)]) {
+/// (FND-04 §2.5). Custom orders follow the value list. `blanks_last`: empty
+/// values last in ascending order too (FND-04 §2.2).
+pub fn sort(
+    db: &Database,
+    from: u32,
+    found: &mut [usize],
+    keys: &[(FieldRef, SortOrder)],
+    blanks_last: bool,
+) {
     use engine::fmfind::sort::Order;
     let keys: Vec<(u32, Order)> = keys
         .iter()
@@ -3621,7 +3628,7 @@ pub fn sort(db: &Database, from: u32, found: &mut [usize], keys: &[(FieldRef, So
             (key, o)
         })
         .collect();
-    engine::sort_from(db, from, found, &keys);
+    engine::sort_from(db, from, found, &keys, blanks_last);
 }
 
 #[cfg(test)]

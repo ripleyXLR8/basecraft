@@ -91,6 +91,16 @@ fn dialog_with(
 ) -> bool {
     let id = egui::Id::NULL.with(key);
     let mut closed = false;
+    // Escape closes a modal dialog as its close box does.
+    let mut add = |ui: &mut Ui| {
+        // (Asked first: a menu open in it closes itself with the key.)
+        let front = in_front(ui);
+        add(ui);
+        close_box
+            && modal
+            && front
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    };
     // (The browser draws every dialog at its size, centred.)
     #[cfg(target_arch = "wasm32")]
     let _ = (resizable, centred);
@@ -123,7 +133,7 @@ fn dialog_with(
             closed = ui.input(|i| i.viewport().close_requested());
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(BG))
-                .show(ui, |ui| add(ui));
+                .show(ui, |ui| closed |= add(ui));
         });
         return closed;
     }
@@ -169,7 +179,7 @@ fn dialog_with(
         ui.ctx()
             .data_mut(|d| d.insert_temp(id.with("client"), client));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(client));
-        add(&mut child);
+        closed |= add(&mut child);
     };
     if !modal {
         egui::Area::new(id)
@@ -572,7 +582,21 @@ pub fn icon_button(
     resp
 }
 
+/// `ui` is the front dialog's, with no menu open over it: the keys are for
+/// it. (On the desktop a dialog is its own OS window.)
+fn in_front(ui: &Ui) -> bool {
+    let ctx = ui.ctx();
+    !ctx.any_popup_open()
+        && match ctx.memory(|m| m.top_modal_layer()) {
+            Some(l) => l == ui.layer_id(),
+            None => ctx.viewport_id() != egui::ViewportId::ROOT,
+        }
+}
+
 /// A button's fill and border; its response and caption colour.
+/// Enter presses the default one of the front dialog, unless a control has
+/// the keyboard (a multi-line box, or a button Enter presses itself; a
+/// one-line box gives it up on Enter).
 fn button_face(ui: &Ui, r: Rect, label: &str, enabled: bool, default: bool) -> (Response, Color32) {
     let sense = if enabled {
         Sense::click()
@@ -582,7 +606,16 @@ fn button_face(ui: &Ui, r: Rect, label: &str, enabled: bool, default: bool) -> (
     let id = ui
         .scope_id()
         .with(("wpf_button", label, r.min.x as i32, r.min.y as i32));
-    let resp = ui.interact(r, id, sense);
+    let mut resp = ui.interact(r, id, sense);
+    if default
+        && enabled
+        && ui.is_enabled()
+        && in_front(ui)
+        && ui.memory(|m| m.focused().is_none())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+    {
+        resp.flags |= egui::response::Flags::FAKE_PRIMARY_CLICKED;
+    }
     resp.widget_info(|| egui::WidgetInfo::labeled(Role::Button, enabled, label));
     note_face(ui.ctx(), resp.id);
     let hot = enabled && resp.hovered();

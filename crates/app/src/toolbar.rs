@@ -471,10 +471,17 @@ impl App {
         let Some(t) = self.table() else { return };
         let n = self.found(t).len();
         let cur = self.current.get(&t).copied().unwrap_or(0);
-        if n == 0 || pos == cur || !self.commit() {
+        if n == 0 || pos == cur {
             return;
         }
-        self.current.insert(t, pos.min(n - 1));
+        // The commit can sort the records again (FND-04 §2.8).
+        let pos = pos.min(n - 1);
+        let to = self.found(t)[pos];
+        if !self.commit() {
+            return;
+        }
+        let pos = self.found(t).iter().position(|r| *r == to).unwrap_or(pos);
+        self.current.insert(t, pos);
         self.fire(event::RECORD_LOAD);
     }
 
@@ -497,8 +504,16 @@ impl App {
                     self.page = self.page.saturating_sub(1);
                 }
             }
-            (true, _) => self.go_to(cur + 1),
-            (false, _) => self.go_to(cur.saturating_sub(1)),
+            // Next and previous of the record's place once committed.
+            (true, _) if self.commit() => {
+                let cur = self.current.get(&t).copied().unwrap_or(0);
+                self.go_to(cur + 1);
+            }
+            (false, _) if cur > 0 && self.commit() => {
+                let cur = self.current.get(&t).copied().unwrap_or(0);
+                self.go_to(cur.saturating_sub(1));
+            }
+            _ => {}
         }
     }
 
@@ -1747,7 +1762,7 @@ impl App {
         {
             Ok(f) => f,
             Err(engine::fmfind::FindError::NoRecords) => {
-                let msg = tx("No records match this find criteria.");
+                let msg = tx(NO_RECORDS);
                 self.messages.push((String::new(), msg.into()));
                 return None;
             }
@@ -1809,10 +1824,7 @@ impl App {
         let hits = match engine::quick_find(&d.db, l, text) {
             Ok(h) => h,
             Err(engine::fmfind::FindError::NoRecords) => {
-                self.messages.push((
-                    String::new(),
-                    tx("No records match this find criteria.").into(),
-                ));
+                self.messages.push((String::new(), tx(NO_RECORDS).into()));
                 return;
             }
             Err(_) => return,
@@ -1889,6 +1901,11 @@ impl App {
     }
 }
 
+/// FND-01 §2.8's alerts A and R.
+pub(crate) const NO_RECORDS: &str = "No records match this find criteria.";
+pub(crate) const EMPTY_REQUEST: &str =
+    "The provided find criteria are not valid. Enter a valid request before continuing.";
+
 /// A refused find's alert in the interface's language, the field named
 /// (fmfind's own text is French, with the field's id).
 fn find_alert(db: &engine::Database, table: u32, e: &engine::fmfind::FindError) -> String {
@@ -1904,12 +1921,7 @@ fn find_alert(db: &engine::Database, table: u32, e: &engine::fmfind::FindError) 
             .map_or_else(|| id.to_string(), |f| f.name.clone())
     };
     let (field, msg) = match e {
-        E::EmptyRequest => (
-            None,
-            tx(
-                "The provided find criteria are not valid. Enter a valid request before continuing.",
-            ),
-        ),
+        E::EmptyRequest => (None, tx(EMPTY_REQUEST)),
         E::InvalidDate { field } => (
             Some(field),
             tx("The value in this field must be a valid date between the years 1 and 4000."),
@@ -1922,7 +1934,7 @@ fn find_alert(db: &engine::Database, table: u32, e: &engine::fmfind::FindError) 
             Some(field),
             tx("This field contains a nonconforming find criterion."),
         ),
-        E::NoRecords => (None, tx("No records match this find criteria.")),
+        E::NoRecords => (None, tx(NO_RECORDS)),
         E::UnknownField(n) => return n.clone(),
     };
     match field {

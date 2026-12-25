@@ -297,21 +297,23 @@ pub fn sort(db: &Database, table: u32, found: &mut [usize], keys: &[(u32, Order)
         })
         .collect();
     let from = db.occurrences.iter().find(|o| o.base_table == table);
-    sort_in(db, table, from.map_or(0, |o| o.id), found, &keys);
+    sort_in(db, table, from.map_or(0, |o| o.id), found, &keys, false);
 }
 
 /// Sorts a found set of the table of occurrence `from` (a layout's) by
 /// its fields, or by related fields ([`related_key`]) followed from
 /// `from` (FND-04 §2.5), value-list orders included: a stable sort of the
-/// records in creation order. Unchanged when a field is unknown.
+/// records in creation order. `blanks_last`: empty values come last in
+/// ascending order too (§2.2). Unchanged when a field is unknown.
 pub fn sort_from(
     db: &Database,
     from: u32,
     found: &mut [usize],
     keys: &[(u32, fmfind::sort::Order)],
+    blanks_last: bool,
 ) {
     if let Some(t) = db.table_of(from) {
-        sort_in(db, t.id, from, found, keys);
+        sort_in(db, t.id, from, found, keys, blanks_last);
     }
 }
 
@@ -321,13 +323,14 @@ fn sort_in(
     from: u32,
     found: &mut [usize],
     keys: &[(u32, fmfind::sort::Order)],
+    blanks_last: bool,
 ) {
     let mut ctx = Related {
         db,
         from,
         occurrences: HashMap::new(),
     };
-    let spec = SortSpec::new(
+    let mut spec = SortSpec::new(
         keys.iter()
             .map(|(k, o)| {
                 let (to, f) = (k >> 16, k & 0xFFFF);
@@ -342,6 +345,7 @@ fn sort_in(
             })
             .collect(),
     );
+    spec.blanks_last = blanks_last;
     if let Ok(sorted) = fmfind::sort::sort(&Tbl { db, table }, &ctx, &ids(found), &spec) {
         for (r, s) in found.iter_mut().zip(sorted) {
             *r = s as usize;
@@ -430,9 +434,21 @@ mod tests {
         let db = sample();
         let pet = related_key(PETS, 2);
         let mut all: Vec<usize> = (0..5).collect();
-        sort_from(&db, T, &mut all, &[(pet, fmfind::sort::Order::Ascending)]);
+        sort_from(
+            &db,
+            T,
+            &mut all,
+            &[(pet, fmfind::sort::Order::Ascending)],
+            false,
+        );
         assert_eq!(all, [1, 3, 4, 0, 2]);
-        sort_from(&db, T, &mut all, &[(pet, fmfind::sort::Order::Descending)]);
+        sort_from(
+            &db,
+            T,
+            &mut all,
+            &[(pet, fmfind::sort::Order::Descending)],
+            false,
+        );
         assert_eq!(all, [2, 0, 1, 3, 4]);
     }
 

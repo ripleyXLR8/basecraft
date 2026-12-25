@@ -51,6 +51,7 @@ pub use sql::{SqlError, SqlTable};
 pub use style::{Format, Run};
 pub use text::serial_increment;
 pub use uuid::{uuid_bytes, uuid_number, uuid_text};
+pub use values::words;
 
 use std::collections::HashMap;
 use std::ops::Range;

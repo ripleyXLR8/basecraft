@@ -411,8 +411,19 @@ enum Mode {
 #[derive(Debug, Clone)]
 enum Term {
     Word(Vec<Elem>),
-    /// `"…"`, or `*"…"` (anywhere) when the flag is set.
-    Phrase(Vec<Vec<Elem>>, bool),
+    /// `"…"`, or `*"…"` (anywhere) when the flag is set; also what is typed
+    /// between two spaces when it holds punctuation that is not part of a
+    /// word (`a-b`, `-3`, `100%`).
+    Phrase(Phrase, bool),
+}
+
+/// Words in a row and what stands before, between and after them (keys,
+/// one more than the words), which the field holds too: `a-b` finds
+/// neither `a b` nor `a:b` (seen in FileMaker 26).
+#[derive(Debug, Clone)]
+struct Phrase {
+    words: Vec<Vec<Elem>>,
+    gaps: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -579,26 +590,26 @@ fn elem_class(e: &Elem) -> Class {
     }
 }
 
-/// The word ranges (REC-03a §2.4). *Unicode* splits on spaces only. The
-/// weighted languages keep letters and digits, plus `,` and `/` between
-/// digits (`1,5`, `15/01/2024`) and a `-` that starts a number (`-3`);
-/// every other character separates, and is dropped.
-/// ponytail: the full rule is 🔸 in REC-03a (UAX #29-like); this is the
-/// observed part.
+/// The word ranges (REC-03a §2.4). *Unicode* splits on spaces only. In the
+/// weighted languages a word is what `WordCount` counts
+/// (`cal01::words`), as FileMaker 26's indexes and finds show:
+/// letters and digits, `,` `:` `/` `-` between digits, `.` between letters,
+/// and, but in French, `.` between digits and an apostrophe between
+/// letters; every other character separates.
 fn word_ranges(classes: &[Class], lang: Language) -> Vec<std::ops::Range<usize>> {
     let word = |i: usize| match classes[i] {
         Class::Letter | Class::Digit => true,
         Class::Space => false,
         Class::Punct(_) if !lang.weighted() => true,
         Class::Punct(c) => {
+            use Class::{Digit, Letter};
             let prev = i.checked_sub(1).map(|j| classes[j]);
             let next = classes.get(i + 1).copied();
-            match c {
-                ',' | '/' => prev == Some(Class::Digit) && next == Some(Class::Digit),
-                '-' | '\u{2212}' => {
-                    next == Some(Class::Digit)
-                        && !matches!(prev, Some(Class::Letter | Class::Digit))
-                }
+            match (c, prev, next) {
+                (',' | ':' | '/' | '-', Some(Digit), Some(Digit)) => true,
+                ('.', Some(Letter), Some(Letter)) => true,
+                ('.', Some(Digit), Some(Digit))
+                | ('\'' | '\u{2019}', Some(Letter), Some(Letter)) => lang != Language::French,
                 _ => false,
             }
         }
@@ -633,17 +644,39 @@ fn chars_of(text: &str, lang: Language) -> Vec<char> {
     }
 }
 
+/// The keys of what `ranges` leave: before, between and after the words.
+fn gaps(
+    ranges: &[std::ops::Range<usize>],
+    len: usize,
+    text: impl Fn(std::ops::Range<usize>) -> String,
+    lang: Language,
+) -> Vec<Vec<u8>> {
+    let starts = ranges.iter().map(|r| r.start).chain([len]);
+    let ends = [0].into_iter().chain(ranges.iter().map(|r| r.end));
+    ends.zip(starts)
+        .map(|(a, b)| key(lang, &text(a..b)))
+        .collect()
+}
+
 fn field_words(text: &str, lang: Language) -> Vec<FWord> {
+    field_parts(text, lang).0
+}
+
+/// The field's words and its [`gaps`].
+fn field_parts(text: &str, lang: Language) -> (Vec<FWord>, Vec<Vec<u8>>) {
     let chars = chars_of(text, lang);
     let classes: Vec<Class> = chars.iter().map(|&c| class_of(c)).collect();
-    word_ranges(&classes, lang)
+    let ranges = word_ranges(&classes, lang);
+    let gaps = gaps(&ranges, chars.len(), |r| chars[r].iter().collect(), lang);
+    let words = ranges
         .into_iter()
         .map(|r| {
             let chars = chars[r].to_vec();
             let key = key(lang, &chars.iter().collect::<String>());
             FWord { chars, key }
         })
-        .collect()
+        .collect();
+    (words, gaps)
 }
 
 /// The index key without its `01` prefix; *Par défaut* keeps its primary
@@ -702,12 +735,14 @@ fn wild(p: &[Elem], w: &[char], lang: Language) -> bool {
 }
 
 /// Splits criterion elements into words with the field's rule.
-fn elem_words(run: &[Elem], lang: Language) -> Vec<Vec<Elem>> {
+fn elem_phrase(run: &[Elem], lang: Language) -> Phrase {
     let classes: Vec<Class> = run.iter().map(elem_class).collect();
-    word_ranges(&classes, lang)
-        .into_iter()
-        .map(|r| run[r].to_vec())
-        .collect()
+    let ranges = word_ranges(&classes, lang);
+    let text = |r| literal(&run[r]).unwrap_or_default();
+    Phrase {
+        gaps: gaps(&ranges, run.len(), text, lang),
+        words: ranges.into_iter().map(|r| run[r].to_vec()).collect(),
+    }
 }
 
 fn parse_text(r: &str, mode: Mode, lang: Language) -> TextCrit {
@@ -730,7 +765,14 @@ fn parse_text(r: &str, mode: Mode, lang: Language) -> TextCrit {
     let mut run: Vec<Elem> = Vec::new();
     let mut phrase: Option<(bool, Vec<Elem>)> = None;
     let flush = |run: &mut Vec<Elem>, terms: &mut Vec<Term>| {
-        terms.extend(elem_words(run, lang).into_iter().map(Term::Word));
+        let space = |e: &Elem| elem_class(e) == Class::Space;
+        for piece in run.split(space).filter(|p| !p.is_empty()) {
+            let mut p = elem_phrase(piece, lang);
+            terms.push(match p.words.len() {
+                1 if p.gaps.iter().all(Vec::is_empty) => Term::Word(p.words.remove(0)),
+                _ => Term::Phrase(p, false),
+            });
+        }
         run.clear();
     };
     let mut i = 0;
@@ -747,9 +789,9 @@ fn parse_text(r: &str, mode: Mode, lang: Language) -> TextCrit {
         } else if c == '"' {
             match phrase.take() {
                 Some((any, buf)) => {
-                    let words = elem_words(&buf, lang);
-                    if !words.is_empty() {
-                        terms.push(Term::Phrase(words, any));
+                    let p = elem_phrase(&buf, lang);
+                    if !p.words.is_empty() {
+                        terms.push(Term::Phrase(p, any));
                     }
                 }
                 None => {
@@ -768,6 +810,8 @@ fn parse_text(r: &str, mode: Mode, lang: Language) -> TextCrit {
             continue;
         } else {
             match c {
+                // Relaxed search: an operator, not text.
+                '~' => continue,
                 '*' => Elem::Star,
                 '@' => Elem::One,
                 '#' => Elem::Digit,
@@ -795,7 +839,8 @@ fn parse_text(r: &str, mode: Mode, lang: Language) -> TextCrit {
 }
 
 fn text_match(tc: &TextCrit, raw: &str, lang: Language) -> bool {
-    let words = &field_words(raw, lang)[..];
+    let (words, gaps) = field_parts(raw, lang);
+    let words = &words[..];
     if tc.mode == Mode::Field {
         // `==jean` finds `jean`, not `Jean Dupont` (V01): the value key.
         if let Some(lit) = tc.literal.as_deref() {
@@ -806,7 +851,7 @@ fn text_match(tc: &TextCrit, raw: &str, lang: Language) -> bool {
             .iter()
             .flat_map(|t| match t {
                 Term::Word(p) => std::slice::from_ref(p).iter(),
-                Term::Phrase(ws, _) => ws.iter(),
+                Term::Phrase(p, _) => p.words.iter(),
             })
             .collect();
         return cw.len() == words.len()
@@ -818,20 +863,41 @@ fn text_match(tc: &TextCrit, raw: &str, lang: Language) -> bool {
     let whole_last = tc.mode == Mode::Word;
     tc.terms.iter().all(|t| match t {
         Term::Word(p) => words.iter().any(|w| word_match(p, w, lang, whole_last)),
-        Term::Phrase(ws, any) => (0..words.len()).any(|i| {
-            i + ws.len() <= words.len()
-                && ws.iter().enumerate().all(|(j, p)| {
-                    let w = &words[i + j];
-                    let last = j + 1 == ws.len();
-                    if *any && j == 0 {
-                        // `*"pont"` ends at a word end: `Dupont`, not
-                        // `Dupontel` (T49).
-                        w.key.ends_with(&key(lang, &literal(p).unwrap_or_default()))
-                    } else {
-                        word_match(p, w, lang, *any || !last || whole_last)
-                    }
-                })
-        }),
+        // Punctuation only (`%`): in a gap, not inside a word.
+        Term::Phrase(p, _) if p.words.is_empty() => {
+            let k = &p.gaps[0];
+            !k.is_empty() && gaps.iter().any(|g| g.windows(k.len()).any(|w| w == k))
+        }
+        Term::Phrase(
+            Phrase {
+                words: ws,
+                gaps: gs,
+            },
+            any,
+        ) => {
+            let n = ws.len();
+            // With a wildcard, the last word is whole too (`*a-b`: not `a-bc`).
+            // ponytail: a wildcard matches letters and digits; FileMaker's also
+            // match punctuation next to it (`a-*` finds `a--b`).
+            let whole_last = whole_last || ws.iter().any(|w| literal(w).is_none());
+            (0..(words.len() + 1).saturating_sub(n)).any(|i| {
+                gaps[i].ends_with(&gs[0])
+                    && gaps[i + n].starts_with(&gs[n])
+                    && gaps[i + 1..i + n] == gs[1..n]
+                    && ws.iter().enumerate().all(|(j, p)| {
+                        let w = &words[i + j];
+                        let last = j + 1 == n;
+                        if *any && j == 0 {
+                            // `*"pont"` ends at a word end: `Dupont`, not
+                            // `Dupontel` (T49).
+                            w.key.ends_with(&key(lang, &literal(p).unwrap_or_default()))
+                        } else {
+                            let whole = *any || !last || whole_last || !gs[n].is_empty();
+                            word_match(p, w, lang, whole)
+                        }
+                    })
+            })
+        }
     })
 }
 

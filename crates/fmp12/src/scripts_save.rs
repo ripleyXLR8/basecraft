@@ -348,8 +348,10 @@ impl Step {
         // FileMaker 26 applies a stored sort order or stored requests only
         // with both bits (seen: with `RESTORE` alone the sort does nothing
         // and the finds give 400).
-        if matches!(self.id, id::SORT | id::ENTER_FIND_MODE | id::PERFORM_FIND | 126 | 127)
-            && self.options & opt::RESTORE != 0
+        if matches!(
+            self.id,
+            id::SORT | id::ENTER_FIND_MODE | id::PERFORM_FIND | 126 | 127
+        ) && self.options & opt::RESTORE != 0
         {
             self.options |= 0x8000;
         }

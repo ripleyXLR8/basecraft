@@ -2690,3 +2690,19 @@ pub fn add_steps(
     let all: Vec<Step> = s.steps.into_iter().chain(new).collect();
     replace_steps(file, id, &all, who, layout)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A damaged count of stored find requests makes no list of that size.
+    #[test]
+    fn damaged_request_count() {
+        let of = |n: u32| {
+            let at = vec![vec![1], vec![REQUESTS], vec![REQUESTS], vec![0]];
+            let m = Items::from([(ItemKey::value(at), id_value(n).unwrap_or_default())]);
+            requests_of(&m, &[vec![1]]).map(|r| r.len())
+        };
+        assert_eq!((of(2), of(4_000_000)), (Some(2), None));
+    }
+}

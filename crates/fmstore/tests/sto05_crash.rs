@@ -611,6 +611,15 @@ fn files_on_disk() {
     assert!(write_atomic(&path, b"new").is_err());
     assert_eq!(ok(std::fs::read(&path)), b);
     ok(std::fs::remove_dir(&tmp));
+    // Nor an external container's file: a partial one would count as saved.
+    let mut disk = fmstore::containers::DirDisk(dir.clone());
+    use fmstore::containers::Disk;
+    let tmp = dir.join("f/pic.png.basecraft-tmp");
+    ok(std::fs::create_dir_all(&tmp));
+    assert!(disk.write("f/pic.png", b"data").is_err());
+    assert!(!dir.join("f/pic.png").exists());
+    ok(std::fs::remove_dir(&tmp));
+    ok(disk.write("f/pic.png", b"data"));
     let mut perm = ok(std::fs::metadata(&path)).permissions();
     perm.set_readonly(true);
     ok(std::fs::set_permissions(&path, perm.clone()));

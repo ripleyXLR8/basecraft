@@ -79,7 +79,7 @@ impl FileIo {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+            let id = |m: &std::fs::Metadata| (m.dev(), m.ino());
             matches!((self.0.metadata(), std::fs::metadata(path)),
                 (Ok(a), Ok(b)) if id(a) == id(b))
         }

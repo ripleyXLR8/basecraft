@@ -132,3 +132,41 @@ fn creation_row_refused() {
     assert_ne!(e.run_step(&mut h, &set).last_error, 0);
     assert_eq!(column(&h, tasks), ["a", "b", "c"]);
 }
+
+/// Set Field on a related field with no related record creates it, also
+/// under a new parent not committed yet; the next one edits that record.
+/// Revert Record takes both away.
+#[test]
+fn set_field_creates_the_first_related_record() {
+    let (mut h, mut e, title, name, tasks) = host();
+    let set = |v: &str| set_to(title[0], title[1], v);
+    let mut go = |h: &mut TestHost, s: Step| log(&mut e, h, s);
+    go(&mut h, to_record(2));
+    assert_eq!(go(&mut h, set("\"b\"")), "0 0 0/1 Bob b b");
+    assert_eq!(go(&mut h, set("\"b2\"")), "0 0 0/1 Bob b2 b2");
+    assert_eq!(go(&mut h, plain(id::COMMIT)), "0 0 0/0 Bob b2 b2");
+    // A new parent, its key given by hand (no auto-enter here).
+    let id = h.db.table_of(name[0]).unwrap().field_by_name("Id").unwrap();
+    let id = id.id;
+    let who = h.db.table(tasks[0]).unwrap().field_by_name("Who").unwrap();
+    let who = who.id;
+    for end in [id::REVERT_RECORD, id::COMMIT] {
+        go(&mut h, plain(id::NEW_RECORD));
+        go(&mut h, set_to(name[0], name[1], "\"New\""));
+        // No match value yet: nothing to relate the record to.
+        assert_eq!(e_err(&go(&mut h, set("\"c\""))), "101");
+        go(&mut h, set_to(name[0], id, "7"));
+        go(&mut h, set("\"c1\""));
+        assert!(go(&mut h, set("\"c2\"")).ends_with(" New c2 c2"));
+        assert_eq!(column(&h, tasks), ["a", "b", "c", "b2", "c2"]);
+        go(&mut h, plain(end));
+    }
+    assert_eq!(column(&h, tasks), ["a", "b", "c", "b2", "c2"]);
+    assert_eq!(h.db.value(tasks[0], 4, who).to_text(), "7");
+    assert_eq!(h.db.table_of(name[0]).unwrap().records.len(), 3);
+}
+
+/// The error at the start of a [`log`].
+fn e_err(s: &str) -> &str {
+    s.split(' ').next().unwrap()
+}

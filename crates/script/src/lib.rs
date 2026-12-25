@@ -2273,6 +2273,12 @@ impl Engine {
                         match t {
                             // Shown empty and left so: not a change.
                             Target::Field(f) if v.is_empty() && !Self::sees(host, *f) => {}
+                            // Nor does it create a related record.
+                            Target::Field(f)
+                                if v.is_empty() && Self::field_record(host, *f).is_err() =>
+                            {
+                                err = error::RECORD_MISSING;
+                            }
                             Target::Field(f) => {
                                 if let Err(e) = self.set_field(host, *f, Value::text(v)) {
                                     err = e;
@@ -3942,17 +3948,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Set Field `f` on a portal's creation row: the related record it
-    /// makes, when the relationship allows it (else 101); the row is then
-    /// its record's. It is open with the layout's record, and reverted with
-    /// it.
+    /// Set Field `f` with no related record, or on a portal's creation
+    /// row: the related record it makes, when the relationship allows it
+    /// (else 101); the creation row is then its record's. It is open with
+    /// the layout's record, and reverted with it.
     fn create_related(&mut self, host: &mut dyn Host, f: FieldRef, key: u32) -> Result<usize, u32> {
         let (_, to, rec) = Self::context(host);
         let rec = rec.ok_or(error::RECORD_MISSING)?;
         let db = host.db();
-        if db.windows.portal_row != Some((f.to, engine::CREATION_ROW)) {
-            return Err(error::RECORD_MISSING);
-        }
         let t = db.table_of(f.to).ok_or(error::FIELD_MISSING)?;
         // A global needs no record.
         if t.is_global(key) || !db.related_keys_settable(to, f.to) {

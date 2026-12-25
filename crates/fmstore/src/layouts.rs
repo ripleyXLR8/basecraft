@@ -3697,10 +3697,12 @@ fn add_in(
         *slot = cr.encode();
     }
     write_object_bytes(m, e, &objs.block.encode())?;
-    // 1, 3. `05/00` = the last id; the object's node.
+    // 1, 3. `05/00` = the highest id ever given (objects may come out of
+    // order: FileMaker's Recover resets a layout whose `05/00` is lower);
+    // the object's node.
     let po = join(e, &[&[PER_OBJECT]]);
     marker(m, &po);
-    m.insert(ItemKey::value(join(&po, &[&[0]])), idv(new)?);
+    m.insert(ItemKey::value(join(&po, &[&[0]])), idv(new.max(last))?);
     let on = join(&po, &[&knum(new)?]);
     marker(m, &on);
     if let Some(s) = &obj.styled {

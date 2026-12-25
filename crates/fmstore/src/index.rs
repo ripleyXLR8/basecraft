@@ -142,44 +142,23 @@ fn key_of(text: &str, lang: Lang) -> Result<Option<IndexKey>, KeyError> {
     }))
 }
 
-/// A letter, a digit, or a character with no weight (a combining mark),
-/// which joins its neighbours.
-fn word_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(fmcollate::weights(Lang::French, c), Ok(None))
-}
-
 /// The words of `text` (§2.4).
 ///
 /// - [`Lang::Unicode`]: split on spaces (U+0020) only; 🔸 other white
 ///   space is not a separator.
-/// - Weighted languages, 🔸 the full rule is not established: a word is a
-///   run of letters, digits and combining marks; `,` and `/` between two
-///   digits stay inside (`123,45`, `15/01/2024`), as does a `-` that
-///   starts a word before a digit (`-3`). Every other character
-///   separates (spaces, and hyphens, apostrophes and full stops between
-///   letters), so a word of punctuation only never appears (`C++` → `C`).
+/// - Weighted languages: the words `WordCount` counts, French having its own
+///   rule (seen in the indexes FileMaker 26 wrote for fields in English and
+///   in French): `06-01`, `12:30`, `7,5` and `7/8` are one word, `a-b` two,
+///   `-3` is `3`; `1.5` and `l'eau` are one word in English, two in French.
+///   🔸 The other languages follow English.
 pub fn words(text: &str, lang: Lang) -> Vec<&str> {
     if !lang.weighted() {
         return text.split(' ').filter(|w| !w.is_empty()).collect();
     }
-    let cs: Vec<(usize, char)> = text.char_indices().collect();
-    let digit = |i: usize| cs.get(i).is_some_and(|&(_, c)| c.is_numeric());
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    for (i, &(b, c)) in cs.iter().enumerate() {
-        let inside = word_char(c)
-            || (matches!(c, ',' | '/') && start.is_some() && i > 0 && digit(i - 1) && digit(i + 1))
-            || (c == '-' && start.is_none() && digit(i + 1));
-        if inside {
-            start.get_or_insert(b);
-        } else if let Some(s) = start.take() {
-            out.push(&text[s..b]);
-        }
-    }
-    if let Some(s) = start {
-        out.push(&text[s..]);
-    }
-    out
+    cal01::words(text, lang == Lang::French)
+        .into_iter()
+        .map(|(a, b)| &text[a..b])
+        .collect()
 }
 
 /// The keys of `text` in sub-index `sub`, in order, repeats kept:

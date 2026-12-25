@@ -718,3 +718,40 @@ fn sto06_check_and_recover() {
     );
     t.report("STO-06");
 }
+
+/// What FileMaker 26 leaves in a sound file: an index entry kept as it was
+/// after its page's first item was deleted, and a last page marked free
+/// that no list names (its check notes 8432 and ends without a problem).
+#[test]
+fn stale_index_entries_and_free_pages_are_sound() {
+    let mut f = base();
+    let (p, cut) = chain(&f, KIND_LEAF)
+        .find_map(|p| {
+            let v = ok(decode(p.data()));
+            let i = v
+                .iter()
+                .position(|i| matches!(i.event, Event::Value { .. } | Event::Marker))?;
+            let two = matches!(v[i].event, Event::Value { .. })
+                && matches!(v.get(i + 1)?.event, Event::Value { .. })
+                && v[i].path == v[i + 1].path;
+            (two && p.number() != 2).then(|| (p.number(), v[i].offset..v[i + 1].offset))
+        })
+        .unwrap_or_else(|| panic!("no page"));
+    let o = p as usize * PAGE_SIZE;
+    let free = page(&f, p).free() + cut.len() as u16;
+    let data = o + 0x14;
+    f.copy_within(data + cut.end..o + PAGE_SIZE, data + cut.start);
+    f[o + PAGE_SIZE - cut.len()..o + PAGE_SIZE].fill(0);
+    f[o + 0x0E..o + 0x10].copy_from_slice(&free.to_be_bytes());
+    let last = page_count(&f) as u32;
+    set_u32(&mut f, 1, 8, last);
+    let mut freed = vec![0; PAGE_SIZE];
+    freed[0x0C..0x10].copy_from_slice(&[0xFF, 0xFF, 0x0F, 0xEC]);
+    f.extend(freed);
+    let r = check(&f);
+    assert!(r.ok(), "{r:?}");
+    // A free page with something in it is damaged.
+    let at = f.len() - 1;
+    f[at] = 1;
+    assert_eq!(check(&f).codes(), [8440]);
+}

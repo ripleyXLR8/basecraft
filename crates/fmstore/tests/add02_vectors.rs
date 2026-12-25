@@ -12,10 +12,10 @@ use fmstore::header::Header;
 use fmstore::layouts::{
     Bounds, DISPLAY_EDIT, NewKind, Place, add_object, create_layout, field_record, read_layouts,
 };
-use fmstore::menus::name_key;
 use fmstore::scripts::FieldRef;
 use fmstore::stream::FullKey;
 use fmstore::tables::Author;
+use fmstore::tables::collation_key;
 use fmstore::themes::{
     ThemeDialog, import_themes, importable_themes, read_theme_catalogue, save_style_to_theme,
     set_local_bold,
@@ -203,7 +203,7 @@ fn name_index() -> R {
     let t = e(read_theme_catalogue(&tgt))?
         .remove(&2)
         .ok_or("no theme")?;
-    let nk = name_key(&t.internal_id);
+    let nk = collation_key(&t.internal_id).0;
     let idx = val(&tgt, &[&[6], &[1], &[1], &nk])?;
     check(idx == Some(vec![1, 2]), || format!("index {idx:?}"))?;
     let last = val(&tgt, &[&[6], &[1], &[4]])?;

@@ -491,6 +491,53 @@ fn go_to_related_record() {
     assert_eq!(o.last_error, 0);
     assert_eq!(e.windows.len(), 1);
     assert_eq!(e.windows[0].layout, invoices);
+    // As FileMaker 26 does (observed): without « show only », a client
+    // outside the found set there shows all the clients.
+    let clients_window = |h: &mut TestHost| {
+        let mut w = Window::new(&h.db, clients);
+        w.found = vec![1].into();
+        w.current = 0;
+        h.win = w;
+    };
+    clients_window(&mut h);
+    go(
+        &mut h,
+        vec![
+            step(
+                id::GO_TO_LAYOUT,
+                StepParams::GoToLayout {
+                    dest: LayoutDest::Layout(invoices),
+                    animation: 0,
+                },
+            ),
+            gtrr(0),
+        ],
+    );
+    assert_eq!(h.win.layout, clients);
+    assert_eq!(*h.win.found, vec![0, 1]);
+    assert_eq!(h.win.current, 0);
+    // The layout's own occurrence: found set and record stay.
+    let own = {
+        let mut s = gtrr(0x200_0000);
+        s.arg = 1;
+        s
+    };
+    clients_window(&mut h);
+    h.win.found = vec![0, 1].into();
+    h.win.current = 1;
+    let (_, o) = go(&mut h, vec![own]);
+    assert_eq!(o.last_error, 0);
+    assert_eq!(*h.win.found, vec![0, 1]);
+    assert_eq!(h.win.current, 1);
+    // Bob has no invoice: 101, before the layout's 414.
+    let mut wrong = gtrr(0x200_0000);
+    let lo = (ito - 128) as u16;
+    wrong
+        .raw_params
+        .kv
+        .insert((vec![128], 17), vec![3, 0xD0, (lo >> 8) as u8, lo as u8]);
+    let (_, o) = go(&mut h, vec![wrong]);
+    assert_eq!(o.last_error, 101);
     let _ = inv;
 }
 

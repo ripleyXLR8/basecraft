@@ -61,4 +61,23 @@ fn keys_match_filemaker() {
         words("x1,yE+12y ABC-12 Café — crème", Lang::French),
         ["x1", "yE", "12y", "ABC", "12", "Café", "crème"]
     );
+    // Read from the indexes FileMaker wrote, in English and in French.
+    let w = |s| (words(s, Lang::English), words(s, Lang::French));
+    for (s, en, fr) in [
+        (
+            "06-01-22-33-44",
+            &["06-01-22-33-44"][..],
+            &["06-01-22-33-44"][..],
+        ),
+        ("BE11-77E", &["BE11-77E"], &["BE11-77E"]),
+        ("a.b.c", &["a.b.c"], &["a.b.c"]),
+        ("12:30", &["12:30"], &["12:30"]),
+        ("-3", &["3"], &["3"]),
+        ("33-AE", &["33", "AE"], &["33", "AE"]),
+        ("9.x", &["9", "x"], &["9", "x"]),
+        ("v1.5", &["v1.5"], &["v1", "5"]),
+        ("l'eau", &["l'eau"], &["l", "eau"]),
+    ] {
+        assert_eq!(w(s), (en.to_vec(), fr.to_vec()), "{s}");
+    }
 }

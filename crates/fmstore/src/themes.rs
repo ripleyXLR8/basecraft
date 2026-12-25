@@ -34,8 +34,9 @@
 //!   [`crate::layouts::set_layout_theme`] (key `0B` = `01` + id).
 //!
 //! Choices, each 🔸 or silent in the spec:
-//! - header `06/01`: `01/<sort key of 10>` = the id value (SCH-08's
-//!   [`name_key`]); v1.3 §2.8: `00` = the last id (an id value, never
+//! - header `06/01`: `01/<sort key of 10>` = the id value
+//!   ([`collation_key`], as in FileMaker 26's own files), `07/<id>` = every
+//!   id ([`put_ids`]; fonts too); v1.3 §2.8: `00` = the last id (an id value, never
 //!   lowered), `04` = the count (4 bytes), `18` = the default theme
 //!   ([`set_default_theme`]); a theme also gets `D8`
 //!   and its metadata; a new internal id adds its index key, the old one
@@ -61,13 +62,12 @@ use crate::layouts::{
     OBJ_PORTAL, OBJ_RECTANGLE, OBJ_SLIDE_CONTROL, OBJ_SLIDE_PANEL, OBJ_TAB_CONTROL, OBJ_TAB_PANEL,
     OBJ_TEXT, OBJ_WEB_VIEWER, Object, Prop, Value,
 };
-use crate::menus::name_key;
 use crate::scripts::{ScriptError, read_cut};
 use crate::stream::{FullKey, Key};
 use crate::tables::{
-    Author, ENTRIES, HEADER, Items, NAME, NAME_INDEX, TableError, commit, get, get_text, id_value,
-    items, join, key_number, marker, new_uid, parse_id_value, parse_key_number, remove_under,
-    set_text, touch,
+    Author, ENTRIES, HEADER, Items, NAME, NAME_INDEX, TableError, collation_key, commit, get,
+    get_text, id_value, items, join, key_number, marker, new_uid, parse_id_value, parse_key_number,
+    remove_under, set_text, touch,
 };
 use crate::tree::ItemKey;
 use crate::update::Layout as Storage;
@@ -88,6 +88,7 @@ const META: u8 = 0x17;
 const PREVIOUS: u8 = 0x18;
 const K19: u8 = 0x19;
 const LAST: u8 = 0x04;
+const IDS: u8 = 0x07;
 const UID: u8 = 0xD8;
 const FACE: u8 = 0x03;
 const FONT_KIND: u8 = 0x02;
@@ -722,7 +723,7 @@ fn put_theme(m: &mut Items, t: &Theme, who: Author<'_>) -> Result<(), ScriptErro
     marker(m, &join(&h, &[&[NAME_INDEX]]));
     let idv = id_value(t.id).ok_or(TableError::NoId)?;
     m.insert(
-        ItemKey::value(join(&h, &[&[NAME_INDEX], &name_key(&t.internal_id)])),
+        ItemKey::value(join(&h, &[&[NAME_INDEX], &collation_key(&t.internal_id).0])),
         idv,
     );
     marker(m, &join(&theme_base(), &[&[ENTRIES]]));
@@ -789,10 +790,31 @@ fn next_theme_id(m: &Items) -> Result<u32, ScriptError> {
     Ok(last_theme_id(m)? + 1)
 }
 
+/// `01/07` of the catalogue at `base`: one empty value per entry. With a
+/// theme missing there, FileMaker 26 crashes in Save a Copy as XML.
+fn put_ids(m: &mut Items, base: &[Key]) {
+    let at = join(base, &[&[HEADER], &[IDS]]);
+    remove_under(m, &at);
+    marker(m, &at);
+    for k in entry_keys(m, base) {
+        m.insert(ItemKey::value(join(&at, &[&k])), Vec::new());
+    }
+}
+
+/// Removes theme `id` from the name index, whatever its key (BaseCraft
+/// wrote another one before).
+fn unindex(m: &mut Items, id: u32) -> Result<(), ScriptError> {
+    let at = join(&theme_base(), &[&[HEADER], &[NAME_INDEX]]);
+    let idv = id_value(id).ok_or(TableError::NoId)?;
+    m.retain(|k, v| *v != idv || !k.full.starts_with(&at));
+    Ok(())
+}
+
 /// v1.3 §2.8: header `06/01/00` = the last id given, as an [`id_value`]
 /// (`0102`, `0103`; it never goes down), `04` = the number of themes, 4
 /// bytes (`00000003`).
 fn put_header(m: &mut Items) -> Result<(), ScriptError> {
+    put_ids(m, &theme_base());
     let n = u32::try_from(entry_keys(m, &theme_base()).len()).map_err(|_| TableError::NoId)?;
     let last = id_value(last_theme_id(m)?).ok_or(TableError::NoId)?;
     m.insert(ItemKey::value(header_key(0)), last);
@@ -909,7 +931,7 @@ pub fn import_themes(
         marker(&mut m, &h);
         marker(&mut m, &join(&h, &[&[NAME_INDEX]]));
         m.insert(
-            ItemKey::value(join(&h, &[&[NAME_INDEX], &name_key(&t.internal_id)])),
+            ItemKey::value(join(&h, &[&[NAME_INDEX], &collation_key(&t.internal_id).0])),
             id_value(id).ok_or(TableError::NoId)?,
         );
         put_header(&mut m)?;
@@ -1050,7 +1072,10 @@ pub(crate) fn ensure_font_in(
     marker(m, &join(&h, &[&[NAME_INDEX]]));
     let key = id.to_be_bytes();
     m.insert(
-        ItemKey::value(join(&h, &[&[NAME_INDEX], &name_key(face.unwrap_or(name))])),
+        ItemKey::value(join(
+            &h,
+            &[&[NAME_INDEX], &collation_key(face.unwrap_or(name)).0],
+        )),
         [&[2u8][..], &key].concat(),
     );
     m.insert(
@@ -1065,6 +1090,7 @@ pub(crate) fn ensure_font_in(
         set_text(m, &join(&e, &[&[FACE]]), f).map_err(TableError::from)?;
     }
     m.insert(ItemKey::value(join(&e, &[&[FONT_KIND]])), vec![1, 0]);
+    put_ids(m, &base);
     Ok(id)
 }
 
@@ -1293,17 +1319,14 @@ pub fn delete_theme(
     }
     let before = items(file)?;
     let mut m = before.clone();
-    let t = themes_of(&m)?.remove(&id).ok_or(TableError::NotFound(id))?;
+    if !themes_of(&m)?.contains_key(&id) {
+        return Err(TableError::NotFound(id).into());
+    }
     let last = last_theme_id(&m)?;
     remove_under(&mut m, &theme_entry(id)?);
     let idv = id_value(id).ok_or(TableError::NoId)?;
-    let index = ItemKey::value(join(
-        &theme_base(),
-        &[&[HEADER], &[NAME_INDEX], &name_key(&t.internal_id)],
-    ));
-    if m.get(&index) == Some(&idv) {
-        m.remove(&index);
-    }
+    unindex(&mut m, id)?;
+    put_ids(&mut m, &theme_base());
     let n = u32::try_from(entry_keys(&m, &theme_base()).len()).map_err(|_| TableError::NoId)?;
     m.insert(
         ItemKey::value(header_key(0)),
@@ -1390,10 +1413,7 @@ pub fn save_theme_changes(
         if !t.personal() {
             let old =
                 std::mem::replace(&mut t.internal_id, format!("{CUSTOM_ID_PREFIX}{}", guid()));
-            m.remove(&ItemKey::value(join(
-                &theme_base(),
-                &[&[HEADER], &[NAME_INDEX], &name_key(&old)],
-            )));
+            unindex(m, t.id)?;
             t.previous_id = Some(old);
             t.k19 = Some(vec![0, 0, 0, 1]);
             t.family = CUSTOM_FAMILY.into();
@@ -1487,10 +1507,28 @@ mod tests {
         let m = items(&f).unwrap();
         assert_eq!(get(&m, pending), Some(&Vec::new()));
         let index = |n: &str| {
-            let k = join(&theme_base(), &[&[HEADER], &[NAME_INDEX], &name_key(n)]);
+            let k = join(
+                &theme_base(),
+                &[&[HEADER], &[NAME_INDEX], &collation_key(n).0],
+            );
             get(&m, k).cloned()
         };
         assert_eq!(index(&before.internal_id), None);
         assert_eq!(index(&after.internal_id), id_value(id));
+        // `06/01/07` lists the themes, `19/01/07` the fonts.
+        let mut m = m;
+        let new = add_theme_in(&mut m, &basecraft_theme(), WHO).unwrap();
+        ensure_font_in(&mut m, "A new font", None).unwrap();
+        for base in [theme_base(), vec![vec![FONTS]]] {
+            let ids = join(&base, &[&[HEADER], &[IDS]]);
+            let listed: Vec<Key> = m
+                .keys()
+                .filter(|k| k.full.len() == 4 && k.full.starts_with(&ids))
+                .map(|k| k.full[3].clone())
+                .collect();
+            assert_eq!(listed, entry_keys(&m, &base));
+            assert!(listed.len() > 1 || base != theme_base());
+        }
+        assert!(new > id);
     }
 }

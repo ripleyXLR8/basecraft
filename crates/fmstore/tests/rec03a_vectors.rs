@@ -321,7 +321,8 @@ fn rec03a_key_vectors() {
         ("1.5", vec!["1", "5"], vec!["1.5"]),
         ("123,45", vec!["123,45"], vec!["123,45"]),
         ("15/01/2024", vec!["15/01/2024"], vec!["15/01/2024"]),
-        ("-3", vec!["-3"], vec!["-3"]),
+        // Was `-3` in the spec; the index FileMaker 26 wrote holds `3`.
+        ("-3", vec!["3"], vec!["-3"]),
         (
             "e\u{301}t\u{301}",
             vec!["e\u{301}t\u{301}"],
@@ -339,7 +340,7 @@ fn rec03a_key_vectors() {
             && one("C++", French) == hex("01 123D 0550 0550")
             && one("AB  CD", French) == hex("01 120F 1225 020A 020A 123D 1250")
             && one("1.5", French) == hex("01 1206 0281 120A")
-            && keys("-3", French, Sub::Words) == hexs(&["01 0223 1208"])
+            && keys("-3", French, Sub::Words) == hexs(&["01 1208"])
             && keys("123,45", French, Sub::Words).len() == 1,
         || format!("{bad:?}"),
     );

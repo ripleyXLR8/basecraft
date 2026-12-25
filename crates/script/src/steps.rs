@@ -1521,12 +1521,11 @@ impl Engine {
             Some(l) => l,
             None => host.window().layout,
         };
-        // SCR-11 v1.2 §2.5: a layout of another table is 414, before
-        // anything changes.
+        // SCR-11 v1.2 §2.5: a layout of another table is 414.
         let db = host.db();
         let tt = db.table_of(target).ok_or(err::TABLE_MISSING)?.id;
         let lt = layout_table(db, layout).map(|(_, t)| t.id);
-        navsteps::related_layout(lt, Some(tt)).map_err(u32::from)?;
+        let fits = navsteps::related_layout(lt, Some(tt)).map_err(u32::from);
         self.commit(host)?;
         let (_, to, rec) = Self::context(host);
         let w = host.window().clone();
@@ -1551,11 +1550,26 @@ impl Engine {
         let Some(chosen) = chosen.or(related.first().copied()) else {
             return Err(error::RECORD_MISSING);
         };
+        // FileMaker 26: no related record (101) comes first, and the
+        // layout of another table is shown all the same.
+        if fits.is_err() {
+            self.go_to_layout(host, layout)?;
+            fits?;
+        }
         if s.options & bit::NEW_WINDOW != 0 {
             self.new_window(host, frame, s, None)?;
         }
         self.go_to_layout(host, layout)?;
+        // The layout's own occurrence: only the layout changes.
+        if target == to {
+            return Ok(Flow::Next);
+        }
         let show_only = s.options & bit::ONLY_RELATED != 0;
+        // Without « show only », a record outside the found set there
+        // shows all records.
+        if !show_only && !host.window().found.contains(&chosen) {
+            related = engine::show_all(host.db(), tt, &[], 0).0;
+        }
         let w = host.window();
         if let Some(set) = navsteps::related_set(&w.found, related, &chosen, show_only) {
             w.found = set.into();

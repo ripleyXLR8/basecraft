@@ -273,6 +273,33 @@ fn add_move_resize_delete_on_fixtures() {
     }
 }
 
+/// Objects written out of id order (what a new container holds comes after
+/// the other new objects) keep `05/00` at the highest id: with a
+/// lower one FileMaker 26's Recover resets the layout and warns not to use
+/// the recovered file, and its next new object would take an id in use.
+#[test]
+fn last_object_id_is_the_highest() {
+    let (name, bytes) = FIXTURES[0];
+    let file = fmp12::File::from_bytes(bytes.to_vec()).unwrap();
+    let mut ls = fmp12::layouts::layouts(&file).unwrap();
+    let i = pick(&ls).unwrap();
+    let x = edit(&mut ls[i]);
+    let (to, portal) = (ls[i].table_occurrence, x.text + 1);
+    let o = ls[i].objects.iter_mut().find(|o| o.id == x.field).unwrap();
+    o.parent = Some(portal);
+    let bounds = at(o.bounds.top - 2.0, o.bounds.left - 2.0, 60.0, 200.0);
+    ls[i].objects.push(LayoutObject {
+        id: portal,
+        kind: fmp12::layouts::kind::PORTAL,
+        portal: Some((to, 1, 1)),
+        bounds,
+        ..Default::default()
+    });
+    let out = fmp12::save::save_layouts(&file, &ls).unwrap();
+    let o = read_objects(&out, x.layout).unwrap();
+    assert_eq!(o.last_id, o.objects.iter().map(|o| o.id).max(), "{name}");
+}
+
 fn template_files() -> Vec<PathBuf> {
     let dir = std::env::var_os("FMP12_TEMPLATES")
         .map(PathBuf::from)

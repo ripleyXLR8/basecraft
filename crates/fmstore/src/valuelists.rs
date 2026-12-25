@@ -425,7 +425,8 @@ pub fn create_value_list(
         ItemKey::value(join(&h, &[&[BY_SOURCE], &source_key(def.kind, &name.name)])),
         idv,
     );
-    m.insert(ItemKey::value(join(&h, &[&[PRESENT], &id4])), Vec::new());
+    let key = key_number(id).ok_or(TableError::NoId)?;
+    m.insert(ItemKey::value(join(&h, &[&[PRESENT], &key])), Vec::new());
     m.entry(ItemKey::value(join(&h, &[&[FLAG]])))
         .or_insert_with(|| vec![1]);
     m.insert(ItemKey::value(join(&e, &[&[DEF]])), def_bytes);

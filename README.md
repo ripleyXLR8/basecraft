@@ -579,8 +579,10 @@ This is an early test version: open copies of your files, never the originals.
 
 Every package holds the app (`basecraft`) and the command line (`basecraft-cli`).
 The builds are not signed: Windows SmartScreen and macOS Gatekeeper warn on first
-launch (on macOS, Control-click the app › Open). On Linux the AppImage and the
-tar.gz need WebKitGTK 4.1 installed (see [Web viewers](#web-viewers)). The web
+launch: on Windows, More info › Run anyway; on macOS, System Settings › Privacy &
+Security › Open Anyway. The Linux builds need Ubuntu 24.04 or as recent a system
+(glibc 2.39); the AppImage and the tar.gz also need WebKitGTK 4.1 (see
+[Web viewers](#web-viewers)) and `libxkbcommon-x11`. The web
 version needs no install.
 
 ## Try it

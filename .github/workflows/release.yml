@@ -76,6 +76,9 @@ jobs:
           - target: aarch64-pc-windows-msvc
             arch: arm64
     runs-on: windows-latest
+    env:
+      # No Visual C++ runtime to install first.
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
         with:
@@ -138,6 +141,8 @@ jobs:
             cp assets/icon/basecraft-$((s*2)).png $I/icon_${s}x${s}@2x.png 2>/dev/null || true
           done
           iconutil -c icns $I -o $APP/Contents/Resources/basecraft.icns
+          # Ad hoc: without a seal over the bundle, macOS calls a downloaded app damaged.
+          codesign --force --deep --sign - $APP && codesign --verify --deep --strict $APP
           ln -s /Applications stage/Applications
           hdiutil create -volname BaseCraft -srcfolder stage -ov -format UDZO "dist/$N.dmg"
       - uses: actions/upload-artifact@v4

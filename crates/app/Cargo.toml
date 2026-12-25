@@ -14,6 +14,8 @@ copyright = "BaseCraft contributors"
 license-file = ["../../LICENSE", "0"]
 section = "database"
 priority = "optional"
+# libxkbcommon-x11 is loaded at run time: the app stops without it under X11.
+depends = "$auto, libxkbcommon-x11-0"
 assets = [
     ["target/release/basecraft", "usr/bin/", "755"],
     ["target/release/basecraft-cli", "usr/bin/", "755"],

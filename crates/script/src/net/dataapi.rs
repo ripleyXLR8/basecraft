@@ -75,8 +75,13 @@ fn arr(items: impl IntoIterator<Item = String>) -> String {
 }
 
 /// Runs a request; returns the error code, the reply text and the message.
-pub fn execute(host: &mut dyn Host, file: &str, request: &str) -> (u32, String, String) {
-    let (code, response, msg) = match run(host, file, request) {
+pub(crate) fn execute(
+    e: &mut Engine,
+    host: &mut dyn Host,
+    file: &str,
+    request: &str,
+) -> (u32, String, String) {
+    let (code, response, msg) = match run(e, host, file, request) {
         Ok(r) => (0, r, None),
         Err(Fail(c, m)) => (c, "{}".to_string(), m),
     };
@@ -260,7 +265,12 @@ fn json_error(request: &str, e: &serde_json::Error) -> Fail {
     Fail(BAD_JSON, Some(format!("Invalid value at offset {offset}")))
 }
 
-fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
+fn run(
+    engine: &mut Engine,
+    host: &mut dyn Host,
+    file: &str,
+    request: &str,
+) -> Result<String, Fail> {
     let req: Json = serde_json::from_str(request).map_err(|e| json_error(request, &e))?;
     if !req.is_object() {
         return Err(Fail(BAD_JSON, Some("Invalid value at offset 0".into())));
@@ -337,7 +347,7 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
                 let sh = shape(host.db(), l);
                 if pd.keys().any(|k| !sh.portals.iter().any(|p| p.0 == *k)) {
                     if created {
-                        delete_records(host, table, &[r]);
+                        engine.remove_records(host, table, &[r], false);
                     }
                     return Err(error::FIELD_MISSING.into());
                 }
@@ -353,7 +363,7 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
                 let bad = db.validate(table, r).first().map(|b| b.rule.code());
                 if let Some(code) = bad {
                     if created {
-                        delete_records(host, table, &[r]);
+                        engine.remove_records(host, table, &[r], false);
                     } else if let (Some(t), Some(old)) =
                         (host.db().tables.iter_mut().find(|t| t.id == table), old)
                     {
@@ -384,7 +394,7 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
         }
         _ => {
             let r = by_id(db)?;
-            delete_records(host, table, &[r]);
+            engine.delete_records(host, table, &[r], true)?;
             Ok("{}".into())
         }
     }

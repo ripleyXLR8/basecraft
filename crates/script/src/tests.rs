@@ -1525,6 +1525,7 @@ fn perf_script_loop() {
 }
 
 mod datafiles;
+mod foundsets;
 mod front;
 #[cfg(not(target_arch = "wasm32"))]
 mod net;
@@ -1568,7 +1569,7 @@ fn insert_text_where() {
     assert_eq!(h.db.value(T, 0, NAME).to_text(), "ZnnXX");
     e.run_step(&mut h, &ins("W", true));
     assert_eq!(h.db.value(T, 0, NAME).to_text(), "W");
-    assert!(e.open.is_some(), "not committed");
+    assert!(!e.open.is_empty(), "not committed");
 }
 
 /// SCR-12 v1.2 §2.5, §2.5.1 (F01–F05): with no field, Copy is 3 unless
@@ -1639,12 +1640,12 @@ fn v13_layout_cases() {
     assert_eq!(e.clipboard.as_deref(), Some("34\tParis\tAnn"));
     // F11: Clear in the active field, insertion point at the end.
     assert_eq!(e.run_step(&mut h, &gtf(field(NAME))).last_error, 0);
-    assert!(e.open.is_none());
+    assert!(e.open.is_empty());
     let mut clear = raw_step(sid::CLEAR, T, NAME, &[], 0);
     clear.raw[6..20].fill(0);
     assert_eq!(e.run_step(&mut h, &clear).last_error, 0);
     assert_eq!(h.db.value(T, 0, NAME).to_text(), "Ann");
-    assert!(e.open.is_some(), "the record is modified");
+    assert!(!e.open.is_empty(), "the record is modified");
     // V13: City no longer on the layout.
     h.db.layouts[0].objects.pop();
     let ins = step(

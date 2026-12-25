@@ -719,6 +719,9 @@ impl App {
 
     pub(crate) fn restore_found(&mut self, ids: BTreeMap<u32, Vec<u32>>) {
         let Some(d) = self.doc.as_ref() else { return };
+        // Other files' records move without [`App::back_windows_forget`].
+        let own = |t: u32| fmp12::graph::external_source(t).is_none();
+        self.win.saved.retain(|_, s| own(s.table));
         for (t, list) in ids {
             let Some(tbl) = d.db.table(t) else { continue };
             let idx: BTreeMap<u32, usize> = tbl
@@ -738,25 +741,30 @@ impl App {
     /// records their relationships delete; found sets keep the rest.
     fn delete_records(&mut self, records: &[usize]) {
         let Some(t) = self.table() else { return };
-        let ids = self.found_ids();
         // OnWindowTransaction reads the records before they go.
         self.window_transaction("Deleted", t, records);
-        let Some(d) = self.doc.as_mut() else { return };
-        let Some(tbl) = d.db.table(t) else { return };
-        let rids: Vec<u32> = records
-            .iter()
-            .filter_map(|&r| tbl.records.get(r).map(|x| x.id))
-            .collect();
-        for id in rids {
-            if let Some(i) =
-                d.db.table(t)
-                    .and_then(|x| x.records.iter().position(|r| r.id == id))
-            {
-                d.db.delete_record(t, i);
-            }
-        }
         self.editing = None;
         self.created = None;
+        self.remove_records(t, records);
+    }
+
+    /// Removes the records of `t` the account may delete; every window's
+    /// found sets keep the rest.
+    fn remove_records(&mut self, t: u32, records: &[usize]) {
+        let ids = self.found_ids();
+        let Some(d) = self.doc.as_mut() else { return };
+        let may: Vec<usize> = records
+            .iter()
+            .copied()
+            .filter(|&r| d.db.can(engine::Action::Delete, t, Some(r)))
+            .collect();
+        if may.len() < records.len() {
+            d.db.access.denied = Some(engine::RECORD_DENIED);
+        }
+        let gone = d.db.remove_records(t, &may, true);
+        for (t, del) in script::by_table(&gone) {
+            self.back_windows_forget(t, &del);
+        }
         self.restore_found(ids);
         self.dirty = true;
     }
@@ -1957,13 +1965,8 @@ impl App {
             return;
         }
         if let Some((pt, r)) = row {
-            let ids = self.found_ids();
-            if let Some(d) = self.doc.as_mut() {
-                d.db.delete_record(pt, r);
-            }
-            self.restore_found(ids);
+            self.remove_records(pt, &[r]);
             self.m8.portal_row = None;
-            self.dirty = true;
             return;
         }
         let Some(tb) = self.table() else { return };

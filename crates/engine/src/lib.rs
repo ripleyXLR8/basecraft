@@ -2245,13 +2245,9 @@ impl Database {
     /// records related through relationships set to delete them (and so
     /// on). Returns the deleted records as (table, record id).
     pub fn delete_record(&mut self, table: u32, record: usize) -> Vec<(u32, u32)> {
-        let Some(id) = self
-            .table(table)
-            .and_then(|t| t.records.get(record))
-            .map(|r| r.id)
-        else {
+        if self.table(table).is_none_or(|t| record >= t.records.len()) {
             return Vec::new();
-        };
+        }
         if !self.can(Action::Delete, table, Some(record)) {
             self.access.denied = Some(RECORD_DENIED);
             return Vec::new();
@@ -2277,39 +2273,73 @@ impl Database {
             }
             return self.delete_foreign(table, record);
         }
-        let mut gone: Vec<(u32, u32)> = vec![(table, id)];
-        let mut i = 0;
-        while let Some(&(t, rid)) = gone.get(i) {
-            i += 1;
-            let Some(idx) = self
-                .table(t)
-                .and_then(|x| x.records.iter().position(|r| r.id == rid))
-            else {
-                continue;
-            };
+        self.remove_records(table, &[record], true)
+            .into_iter()
+            .map(|(t, _, id)| (t, id))
+            .collect()
+    }
+
+    /// Removes `records` (indexes) of `table`, with `cascade` also the
+    /// records their relationships delete, and so on; the account's
+    /// privileges are the caller's to check. Returns each record removed
+    /// as (table, index it had, record id).
+    pub fn remove_records(
+        &mut self,
+        table: u32,
+        records: &[usize],
+        cascade: bool,
+    ) -> Vec<(u32, usize, u32)> {
+        let mut gone: Vec<(u32, usize, u32)> = Vec::new();
+        let mut at: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        let mut add = |gone: &mut Vec<(u32, usize, u32)>, t: &Table, r: usize| {
+            if let Some(rec) = t.records.get(r)
+                && at.entry(t.id).or_default().insert(r)
+            {
+                gone.push((t.id, r, rec.id));
+            }
+        };
+        if let Some(t) = self.tables.iter().find(|t| t.id == table) {
+            for &r in records {
+                add(&mut gone, t, r);
+            }
+        }
+        // Nothing moves until the end: indexes stay good while following.
+        // The records found last are followed together, one pass over a
+        // related table for all of them.
+        let mut done = 0;
+        while cascade && done < gone.len() {
+            let mut last: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+            for &(t, r, _) in &gone[done..] {
+                last.entry(t).or_default().push(r);
+            }
+            done = gone.len();
             for rel in &self.relationships {
                 for (a, b, delete) in [
                     (rel.left, rel.right, rel.right_cascade_delete()),
                     (rel.right, rel.left, rel.left_cascade_delete()),
                 ] {
-                    if !delete || self.table_of(a).map(|x| x.id) != Some(t) {
+                    let from = self.table_of(a).and_then(|x| last.get(&x.id));
+                    let Some(from) = from.filter(|_| delete) else {
                         continue;
-                    }
+                    };
                     // Another file's records stay (docs/GAPS.md).
                     let Some(tb) = self.table_of(b).filter(|t| self.foreign(t.id).is_none()) else {
                         continue;
                     };
-                    for j in self.hop(a, &[idx], b, rel) {
-                        let k = (tb.id, tb.records[j].id);
-                        if !gone.contains(&k) {
-                            gone.push(k);
-                        }
+                    for j in self.hop(a, from, b, rel) {
+                        add(&mut gone, tb, j);
                     }
                 }
             }
         }
         for t in self.tables.iter_mut() {
-            t.records.retain(|r| !gone.contains(&(t.id, r.id)));
+            if let Some(del) = at.get(&t.id) {
+                let mut n = 0;
+                t.records.retain(|_| {
+                    n += 1;
+                    !del.contains(&(n - 1))
+                });
+            }
         }
         gone
     }
@@ -2796,11 +2826,43 @@ impl Database {
         if sources.is_empty() {
             return Vec::new();
         }
+        // From many records, the keys of an « = » in order: a candidate is
+        // looked up, not compared with each. Only keys that compare alike.
+        let equal = |p: &fmp12::graph::Predicate| p.op == fmp12::graph::JoinOp::Equal && !always(p);
+        let k = rel.predicates.iter().position(equal);
+        let index = k.filter(|_| sources.len() > 1).and_then(|k| {
+            let keys = sources.iter().enumerate();
+            let mut keys: Vec<(Value, usize)> = keys
+                .flat_map(|(i, vals)| key_lines(&vals[k]).into_iter().map(move |l| (l, i)))
+                .collect();
+            let text = keys.iter().all(|(v, _)| textual(v));
+            if !text && !keys.iter().all(|(v, _)| numeric(v)) {
+                return None;
+            }
+            keys.sort_by(|a, b| calc::eval::compare(&a.0, &b.0));
+            Some((k, text, keys))
+        });
         (0..tb.records.len())
             .filter(|&j| {
                 // The other side's values once per candidate.
                 let mut theirs: Vec<Option<Value>> = vec![None; rel.predicates.len()];
-                sources.iter().any(|vals| {
+                let mut some: Option<Vec<usize>> = None;
+                if let Some((k, text, keys)) = &index {
+                    let v = self.value(tb.id, j, fields(&rel.predicates[*k]).1);
+                    let mut ls = key_lines(&v);
+                    ls.retain(|l| !l.is_empty());
+                    if *text || ls.iter().all(numeric) {
+                        let of = |l: &Value| {
+                            let at = keys.partition_point(|s| calc::eval::compare(&s.0, l).is_lt());
+                            let n = keys[at..]
+                                .partition_point(|s| calc::eval::compare(&s.0, l).is_eq());
+                            &keys[at..at + n]
+                        };
+                        some = Some(ls.iter().flat_map(of).map(|s| s.1).collect());
+                    }
+                    theirs[*k] = Some(v);
+                }
+                let mut holds = |vals: &Vec<Value>| {
                     rel.predicates.iter().enumerate().all(|(k, p)| {
                         if always(p) {
                             return true;
@@ -2814,7 +2876,11 @@ impl Database {
                         };
                         joins(p.op, l, r)
                     })
-                })
+                };
+                match some {
+                    Some(s) => s.into_iter().any(|i| holds(&sources[i])),
+                    None => sources.iter().any(holds),
+                }
             })
             .collect()
     }
@@ -2830,21 +2896,34 @@ fn joins(op: fmp12::graph::JoinOp, left: &Value, right: &Value) -> bool {
     if op == fmp12::graph::JoinOp::Cartesian {
         return true;
     }
-    let lines = |v: &Value| -> Vec<Value> {
-        let t = v.to_text();
-        if t.contains(['\r', '\n']) {
-            t.split(['\r', '\n'])
-                .filter(|l| !l.is_empty())
-                .map(Value::text)
-                .collect()
-        } else {
-            vec![v.clone()]
-        }
-    };
-    let rights = lines(right);
-    lines(left)
+    let rights = key_lines(right);
+    key_lines(left)
         .iter()
         .any(|l| rights.iter().any(|r| joins_key(op, l, r)))
+}
+
+/// The keys of a field value: its lines, or itself.
+fn key_lines(v: &Value) -> Vec<Value> {
+    let t = v.to_text();
+    if t.contains(['\r', '\n']) {
+        t.split(['\r', '\n'])
+            .filter(|l| !l.is_empty())
+            .map(Value::text)
+            .collect()
+    } else {
+        vec![v.clone()]
+    }
+}
+
+fn textual(v: &Value) -> bool {
+    matches!(
+        v.plain_ref(),
+        Value::Text(_) | Value::Json { .. } | Value::Styled { .. }
+    )
+}
+
+fn numeric(v: &Value) -> bool {
+    matches!(v.plain_ref(), Value::Number(_))
 }
 
 fn joins_key(op: fmp12::graph::JoinOp, left: &Value, right: &Value) -> bool {
@@ -4073,6 +4152,73 @@ pub(crate) mod tests {
             "1/31/2024 1:45 PM"
         );
         calc::functions::set_use_system_formats(true);
+    }
+
+    /// Many records followed at once relate to what each relates to alone
+    /// (one is compared, many are looked up): numbers, texts, both, several
+    /// lines, empty.
+    #[test]
+    fn hop_from_many_records() {
+        use fmp12::graph::JoinOp;
+        let numbers = ["1", "2", "2", "", "10", "3"];
+        let mixed = ["1", "b", "2\r10", "B", "", "é"];
+        let texts = ["a", "b", "2\r10", "B", "1", "e"];
+        for (l, r) in [
+            (numbers, numbers),
+            (numbers, mixed),
+            (texts, numbers),
+            (mixed, texts),
+            (texts, texts),
+        ] {
+            let mut db = sample();
+            let (mut a, mut b) = (db.tables[0].clone(), db.tables[0].clone());
+            (a.id, b.id) = (901, 902);
+            let mut n = 0;
+            for (t, vals) in [(&mut a, l), (&mut b, r)] {
+                let number = vals == numbers;
+                let f = t.fields.iter_mut().find(|f| f.id == CITY).unwrap();
+                f.data_type = if number {
+                    DataType::Number
+                } else {
+                    DataType::Text
+                };
+                t.records.clear();
+                for v in vals {
+                    n += 1;
+                    let mut rec = Record {
+                        id: n,
+                        ..Default::default()
+                    };
+                    rec.values.insert(CITY, v.into());
+                    t.records.push(rec);
+                }
+            }
+            let mut rel = fmp12::graph::Relationship {
+                left: 901,
+                right: 902,
+                ..Default::default()
+            };
+            rel.predicates = vec![fmp12::graph::Predicate {
+                left_field: CITY,
+                right_field: CITY,
+                op: JoinOp::Equal,
+            }];
+            for t in [&a, &b] {
+                let mut o = db.occurrences[0].clone();
+                (o.id, o.base_table) = (t.id, t.id);
+                db.occurrences.push(o);
+            }
+            db.tables.extend([a, b]);
+            let all: Vec<usize> = (0..6).collect();
+            let mut each: Vec<usize> = all
+                .iter()
+                .flat_map(|&i| db.hop(901, &[i], 902, &rel))
+                .collect();
+            each.sort_unstable();
+            each.dedup();
+            assert!(!each.is_empty());
+            assert_eq!(db.hop(901, &all, 902, &rel), each, "{l:?} {r:?}");
+        }
     }
 
     #[test]

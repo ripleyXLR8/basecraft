@@ -347,6 +347,18 @@ impl Locks {
         }
     }
 
+    /// Records of `table` were removed or renumbered (a store that names
+    /// them by position): `f` gives each its new id, `None` when it is gone.
+    pub fn renumber(&mut self, table: u32, f: impl Fn(u32) -> Option<u32>) {
+        self.held = std::mem::take(&mut self.held)
+            .into_iter()
+            .filter_map(|((t, id), w)| {
+                let id = if t == table { f(id)? } else { id };
+                Some(((t, id), w))
+            })
+            .collect();
+    }
+
     /// `window` is closed: every lock it holds goes.
     pub fn close_window(&mut self, window: u32) {
         self.held.retain(|_, w| *w != window);

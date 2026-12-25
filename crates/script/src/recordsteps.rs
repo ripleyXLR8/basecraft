@@ -7,11 +7,24 @@ use fmstore::privileges::RecordOp;
 use fmstore::records::RecordError;
 use fmstore::runtime::recordsteps::Records;
 
-use crate::{Engine, Host, delete_records, error};
+use crate::{Engine, Host, error};
 
 pub(crate) struct Recs<'a> {
     pub e: &'a mut Engine,
     pub host: &'a mut dyn Host,
+    /// Revert Record: a new record goes as if never made, its related
+    /// records stay.
+    pub reverting: bool,
+}
+
+impl<'a> Recs<'a> {
+    pub fn new(e: &'a mut Engine, host: &'a mut dyn Host) -> Recs<'a> {
+        Recs {
+            e,
+            host,
+            reverting: false,
+        }
+    }
 }
 
 impl Recs<'_> {
@@ -60,10 +73,12 @@ impl Records for Recs<'_> {
     /// The app's own open record counts as existing: a script's Revert
     /// leaves it to the app.
     fn open_state(&mut self) -> u8 {
-        match &self.e.open {
-            None => 0,
+        let (table, _, rec) = Engine::context(self.host);
+        let open = self.e.opened(self.host.window().id);
+        match open.iter().find(|o| (o.0, Some(o.1)) == (table, rec)) {
             Some((_, _, None)) => 1,
-            Some(_) => 2,
+            _ if open.is_empty() => 0,
+            _ => 2,
         }
     }
 
@@ -90,7 +105,7 @@ impl Records for Recs<'_> {
         let Some(r) = rec else {
             return Ok(error::RECORD_MISSING as u16);
         };
-        if !matches!(&self.e.open, Some((t, x, _)) if (*t, *x) == (table, r)) {
+        if !self.e.is_open(table, r) {
             let c = self.commit()?;
             if c != 0 {
                 return Ok(c);
@@ -101,7 +116,7 @@ impl Records for Recs<'_> {
                 .table(table)
                 .and_then(|t| t.records.get(r))
                 .cloned();
-            self.e.open = Some((table, r, old));
+            self.e.open.push((table, r, old));
         }
         Ok(0)
     }
@@ -128,24 +143,29 @@ impl Records for Recs<'_> {
             w.found.push(r);
             w.current = w.found.len() - 1;
         }
-        self.e.open = Some((table, r, None));
+        self.e.open.push((table, r, None));
         Ok(0)
     }
 
     fn discard(&mut self) {
-        let open = self.e.open.clone();
-        self.e.close_open();
+        let me = self.host.window().id;
+        let open = self.e.opened(me);
+        self.e.close_open(me);
         self.host.db().undo_foreign();
         // A new record of another file is gone with it: [`Self::delete`]
-        // takes it out of the found set, here when it is not the open one.
-        if !matches!(open, Some((_, _, None))) {
+        // takes it out of the found set, here when it is not the current one.
+        let (table, _, rec) = Engine::context(self.host);
+        let new = |o: &crate::Opened| o.2.is_none() && (o.0, Some(o.1)) == (table, rec);
+        if !open.iter().any(new) {
             self.drop_missing();
         }
-        if let Some((table, r, Some(rec))) = open
-            && let Some(t) = self.host.db().tables.iter_mut().find(|t| t.id == table)
-            && let Some(x) = t.records.get_mut(r)
-        {
-            *x = rec;
+        for (table, r, rec) in open {
+            if let Some(rec) = rec
+                && let Some(t) = self.host.db().tables.iter_mut().find(|t| t.id == table)
+                && let Some(x) = t.records.get_mut(r)
+            {
+                *x = rec;
+            }
         }
     }
 
@@ -155,7 +175,9 @@ impl Records for Recs<'_> {
         };
         let db = self.host.db();
         let Some(t) = db.foreign(table).and_then(|d| d.table(table)) else {
-            delete_records(self.host, table, &[r]);
+            // The step checked the privilege; a revert needs none.
+            let cascade = !self.reverting;
+            self.e.remove_records(self.host, table, &[r], cascade);
             return Ok(());
         };
         if r >= t.records.len() {

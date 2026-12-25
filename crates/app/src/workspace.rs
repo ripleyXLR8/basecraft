@@ -3623,10 +3623,10 @@ fn shape(step: u16) -> Option<Shape> {
             related: true,
             layout: true,
             flags: &[
-                (0x100, "Show only related records", false),
+                (0x200_0000, "Show only related records", false),
                 (0x200, "Match all records in current found set", false),
                 (0x2_0000, "Show in new window", false),
-                (0x200_0000, "Use external table's layouts", false),
+                (0x100, "Use external table's layouts", false),
             ],
             calcs: GEOMETRY,
             note: Some("The new window's style is kept as stored."),
@@ -4804,7 +4804,7 @@ mod kittests {
             assert_eq!(st[0].id, 74);
             let key = st[0].raw_params.get(&[128], 17);
             assert_eq!(key.as_deref().and_then(fmp12::graph::to_ref), Some(to));
-            assert_eq!(st[0].options & 0x2_0100, 0x2_0100);
+            assert_eq!(st[0].options & 0x202_0100, 0x202_0000);
             assert_eq!(
                 calc_text(h, st[0].raw_params.calc(0).as_ref()),
                 "\"Related\""

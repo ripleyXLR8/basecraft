@@ -586,7 +586,7 @@ pub fn icon_button(
 /// it. (On the desktop a dialog is its own OS window.)
 fn in_front(ui: &Ui) -> bool {
     let ctx = ui.ctx();
-    !ctx.any_popup_open()
+    !egui::Popup::is_any_open(ctx)
         && match ctx.memory(|m| m.top_modal_layer()) {
             Some(l) => l == ui.layer_id(),
             None => ctx.viewport_id() != egui::ViewportId::ROOT,

@@ -1305,8 +1305,6 @@ impl J {
             self.click("Don't import first record (contains field names)"),
             "the field-names check"
         );
-        self.h.key_press(egui::Key::Escape);
-        self.run(2);
         assert!(self.click("Arrange by list"), "Arrange by");
         assert!(self.click("Matching names"), "Matching names");
         if let Some(key) = update {
@@ -1316,8 +1314,6 @@ impl J {
                 let d = self.dump();
                 d[d.len().saturating_sub(1500)..].to_string()
             });
-            self.h.key_press(egui::Key::Escape);
-            self.run(2);
             assert!(
                 self.text_rect("Add").is_none(),
                 "the action is not Update: {}",
@@ -1524,8 +1520,6 @@ fn journey_import_new_table() {
     j.import_as_new(&csv, "clients");
     assert!(j.click("Data list"));
     assert!(j.click("Don't import first record (contains field names)"));
-    j.h.key_press(egui::Key::Escape);
-    j.run(2);
     assert!(j.run_mapping().contains("updated: 2"));
     let fields = |j: &J, t: &str| -> Vec<String> {
         let t = j.table(t).unwrap_or_else(|| panic!("no table {t}"));

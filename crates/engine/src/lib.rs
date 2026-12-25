@@ -3897,11 +3897,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             typed(ts, "1/31/2024"),
-            Err(
-                "La valeur de cette rubrique doit être un horodatage valable compris entre 1 \
-                 et 4000 et inclure une heure correcte au format “12/25/2013 11:09:03 PM”."
-                    .into()
-            )
+            Err(Refusal::Timestamp("12/25/2013 11:09:03 PM".into()))
         );
         // V59: typed under the system's settings (French: D-M-Y, 24 hours).
         calc::functions::set_use_system_formats(true);

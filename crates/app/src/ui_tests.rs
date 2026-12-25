@@ -1273,8 +1273,6 @@ fn records_menu_and_m8_dialogs() {
     h.get_by_label(t("Don't import first record (contains field names)"))
         .click();
     h.run_steps(2);
-    h.key_press(egui::Key::Escape);
-    h.run_steps(2);
     h.get_by_label("Arrange by list").click();
     h.run_steps(2);
     h.get_by_label(t("Matching names")).click();

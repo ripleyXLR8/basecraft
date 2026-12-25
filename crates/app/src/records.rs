@@ -4104,8 +4104,8 @@ mod tests {
     /// field n on field n, then the 700 alert.
     #[test]
     fn folder_import() {
-        i18n::set_french(Some(true));
         let mut app = crate::ui_tests::shop_app();
+        i18n::set_french(Some(true));
         let mut fs = fmstore::runtime::MemFs::default();
         for p in ["/imp/b.png", "/imp/a.png", "/imp/notes.txt"] {
             fs.files.insert(p.into(), b"\x89PNG\r\n\x1a\n".to_vec());

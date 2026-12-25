@@ -622,19 +622,37 @@ fn omit_multiple_refuses_too_many() {
 /// taken out.
 #[test]
 fn export_order_list_scrolls() {
-    let mut h = run(bills(2, 0, 1));
+    // On the layout too: the list has its fields, sorted by name.
+    let mut app = bills(2, 0, 1);
+    let li = app.layout;
+    let d = app.doc.as_mut().unwrap();
+    let t = d.db.tables.iter().find(|t| t.name == "Bills").unwrap();
+    let f = ["F1", "F2", "F3", "F4"].map(|n| u64::from(t.field_by_name(n).unwrap().id));
+    let l = &mut d.layouts[li];
+    for (i, f) in (300..).zip(f) {
+        let mut o = l.objects.iter().find(|o| o.id == 100).unwrap().clone();
+        o.id = i;
+        o.field.as_mut().unwrap().1 = f;
+        l.objects.push(o);
+    }
+    i18n::set_french(Some(false));
+    // Short frames: a double click is within 0.3 s.
+    let mut h = crate::ui_tests::harness_dt(app, 0.02);
     h.state_mut().open_export();
     h.run_steps(3);
     h.get_by_label(browse::t("Move All")).click();
     h.run_steps(3);
     let list = h.get_by_label("liste Ordre d'exportation").rect();
-    // F4's row in it, when in sight.
+    // The last one's row in it, when in sight.
     let row = |h: &Harness<'_, App>| {
-        let all = h.query_all_by_label("F4").map(|n| n.rect().center());
+        let all = h
+            .query_all_by_label("Lines::Qty")
+            .map(|n| n.rect().center());
         all.into_iter().find(|p| list.contains(*p))
     };
     assert!(row(&h).is_none(), "below the list");
     wheel(&mut h, list.center(), -400.0);
+    h.run_steps(40);
     let at = row(&h).expect("scrolled into it");
     press(&mut h, at);
     press(&mut h, at);

@@ -1396,8 +1396,11 @@ fixture `crates/fmp12/tests/fixtures/charts.fmp12`, 14 charts).
 * Calculations in `[4].[5].[L].[5].[obj].[K].[5]` (keys 4, 5, 6 as for
   button labels): K = 128 chart title, 129 X axis title, 130 Y axis title,
   131 X data, 133 + 2*i data of Y series *i*, 134 + 2*i its name. A bubble
-  chart's size (XML `WSeriesList`) follows the last series: key 137 with
-  two series. 🔸 one-series bubbles not seen.
+  chart with n series then has, for its series i (from 0), X data at
+  133 + 2n + 2i, radius at 133 + 4n + 2i, labels at 134 + 4n + 2i (CHT-01
+  v1.1 §2.4). 🔸 The fixture's pasted bubble chart holds its XML
+  `WSeriesList` at 137, which the dialog's numbering gives to the first
+  series' X data; BaseCraft reads it so.
 * Settings record `[4].[5].[L].[5].[obj].[139].[138]` (spelled `.[8B].[00 0A]`; the
   calculation slots are `.[00 i]`, so slot 139, a fourth series' value, is `.[00 0B]`): key 0 = length
   (u32 BE), keys 1… = 1000-byte chunks of a record of big-endian u32 words
@@ -1449,7 +1452,10 @@ fixture `crates/fmp12/tests/fixtures/charts.fmp12`, 14 charts).
   6F7349 847566`), several series one colour each; positive/negative
   charts show the first series over a blue (positive) and pink (negative)
   background; delimited data are return-separated lists of the current
-  record.
+  record. The block's background, legend, grid, label angle, style and pie
+  options are drawn from CHT-02's bytes; byte 27 = 2 is transparent with
+  byte 35 = 0 (dialog) or 1 (pasted charts). Layout mode draws the same
+  with sample data.
 
 ### Writing (`fmp12::save::save_layouts`, `schema_edit`) ✅
 

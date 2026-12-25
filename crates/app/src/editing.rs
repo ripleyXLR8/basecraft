@@ -153,17 +153,12 @@ impl App {
         let (t, rec, key) = e.key;
         let (text, (a, n)) = if redo { &e.after } else { &e.before }.clone();
         let Some(d) = self.doc.as_mut() else { return };
-        let Some(s) =
-            d.db.tables
-                .iter_mut()
-                .find(|x| x.id == t)
-                .and_then(|x| x.raw_mut(rec, key))
-        else {
+        let Some(s) = d.db.table_mut(t, rec).and_then(|x| x.raw_mut(rec, key)) else {
             return;
         };
         *s = text;
         d.db.touch(t, rec);
-        self.dirty = true;
+        self.changed(t);
         self.editing = Some((t, rec));
         if let Some(f) = last_focus(ctx).filter(|f| f.record == Some((t, rec, key))) {
             use egui::text::{CCursor, CCursorRange};
@@ -194,7 +189,7 @@ impl App {
         if !d.db.can_edit_field(t, rec, engine::split_rep_key(key).0) {
             return;
         }
-        let Some(tbl) = d.db.tables.iter_mut().find(|x| x.id == t) else {
+        let Some(tbl) = d.db.table_mut(t, rec) else {
             return;
         };
         let Some(s) = tbl.raw_mut(rec, key) else {
@@ -204,7 +199,7 @@ impl App {
         insert_at_cursor(ctx, f.id, s, text);
         let after = (s.clone(), selection(ctx, f.id));
         d.db.touch(t, rec);
-        self.dirty = true;
+        self.changed(t);
         self.editing = Some((t, rec));
         record(ctx, (t, rec, key), before, after);
     }

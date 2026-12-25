@@ -420,6 +420,16 @@ pub trait Host {
         None
     }
     fn refresh(&mut self) {}
+    /// A commit changed records of other files
+    /// ([`engine::Database::foreign_pending`]): writes those files, all
+    /// changes left pending in one that cannot be. A host that writes none
+    /// (the default) refuses. The error, and why in words.
+    fn save_external(&mut self) -> Result<(), (u32, String)> {
+        match self.db().foreign_pending() {
+            true => Err((engine::FIELD_DENIED, String::new())),
+            false => Ok(()),
+        }
+    }
     /// Perform Find found `found` records with `requests` on occurrence
     /// `to`: FND-08 records it in the recent finds (the host's file).
     fn find_performed(&mut self, to: u32, requests: &[Request], found: usize) {
@@ -1789,6 +1799,9 @@ impl Engine {
         // The front window's open records go; another window's stay open
         // there (X16).
         self.close_open(host.window().id);
+        let foreign = foreign_ids(host.db());
+        host.db().revert_foreign();
+        self.moved_foreign(host, &foreign);
         for (id, records) in t.records {
             let Some(x) = host.db().tables.iter_mut().find(|x| x.id == id) else {
                 continue;
@@ -1824,6 +1837,16 @@ impl Engine {
         self.open.iter().any(|o| (o.0, o.1) == (table, r))
     }
 
+    /// Record `r` of `table`, whose values are `was`, is open and the last
+    /// one written to.
+    fn reopen(&mut self, table: u32, r: usize, was: engine::Record) {
+        let o = match self.open.iter().position(|o| (o.0, o.1) == (table, r)) {
+            Some(i) => self.open.remove(i),
+            None => (table, r, Some(was)),
+        };
+        self.open.push(o);
+    }
+
     /// The records window `me` is editing: another window's are committed
     /// there (REC-07 §2.5).
     fn opened(&self, me: u32) -> Vec<Opened> {
@@ -1834,9 +1857,23 @@ impl Engine {
     /// Window `me`'s open records are committed or dropped: their locks go.
     fn close_open(&mut self, me: u32) {
         for (table, r, _) in self.opened(me) {
-            self.locks.release(me, table, r as u32);
-            self.open.retain(|o| (o.0, o.1) != (table, r));
-            self.written.retain(|w| (w.0, w.1) != (table, r));
+            self.close_record(me, table, r);
+        }
+    }
+
+    fn close_record(&mut self, me: u32, table: u32, r: usize) {
+        self.locks.release(me, table, r as u32);
+        self.open.retain(|o| (o.0, o.1) != (table, r));
+        self.written.retain(|w| (w.0, w.1) != (table, r));
+    }
+
+    /// The other files' records moved since `before` ([`foreign_ids`]).
+    fn moved_foreign(&mut self, host: &mut dyn Host, before: &[(u32, Vec<u32>)]) {
+        for ((id, was), (_, now)) in before.iter().zip(foreign_ids(host.db())) {
+            if *was != now {
+                let at: HashMap<u32, usize> = now.into_iter().zip(0..).collect();
+                self.renumber(host, *id, &|r| at.get(was.get(r)?).copied());
+            }
         }
     }
 
@@ -1901,8 +1938,7 @@ impl Engine {
     }
 
     /// Deletes the records of `table` the account may delete; 200 when it
-    /// may not delete them all (SEC-02 §2.4, §2.5; another file's records
-    /// are read-only). 🔸 A found set it may delete in part.
+    /// may not delete them all (SEC-02 §2.4, §2.5). 🔸 A found set it may delete in part.
     fn delete_records(
         &mut self,
         host: &mut dyn Host,
@@ -1911,6 +1947,13 @@ impl Engine {
         cascade: bool,
     ) -> Result<(), u32> {
         let db = host.db();
+        if db.foreign(table).is_some() {
+            // Several are not done on another file's table (docs/GAPS.md).
+            return match records {
+                [r] if cascade => self.delete_foreign(host, table, *r),
+                _ => Err(engine::RECORD_DENIED),
+            };
+        }
         let may: Vec<usize> = records
             .iter()
             .copied()
@@ -2133,6 +2176,8 @@ impl Engine {
                         .err()
                         .unwrap_or(0),
                 };
+                let denied = host.db().last_denied();
+                let err = if err == 0 { denied.unwrap_or(0) } else { err };
                 self.complete(run, host, Flow::Next, err);
             }
         }
@@ -2405,12 +2450,63 @@ impl Engine {
         !self.transaction.as_ref().is_some_and(|t| t.skip_auto)
     }
 
+    /// Commits the changed records of other files: their files' validation,
+    /// then the files are written; inside a transaction, by its commit.
+    fn commit_foreign(&self, host: &mut dyn Host, skip: bool) -> Result<(), u32> {
+        if !host.db().foreign_pending() {
+            return Ok(());
+        }
+        let t = self.transaction.as_ref();
+        let skip = skip || t.is_some_and(|t| t.skip_validation);
+        let mut errs = host.db().validate_foreign(false);
+        // Insert Text's fields, as in [`Self::commit_with`].
+        if let Some(t) = t.filter(|t| !t.entered.is_empty()) {
+            let entry = host.db().validate_foreign(true).into_iter();
+            errs.extend(entry.filter(|(t2, r, e)| t.entered.contains(&(*t2, *r, e.field))));
+        }
+        if let Some((_, _, e)) = errs.iter().find(|(_, _, e)| rs::validates(skip, e.always)) {
+            return Err(e.rule.code());
+        }
+        if self.transaction.is_some() {
+            host.db().settle_foreign();
+            return Ok(());
+        }
+        host.save_external().map_err(|e| e.0)
+    }
+
+    /// Deletes record `r` of another file's table and writes that file
+    /// (inside a transaction, its commit does); the record stays when it
+    /// cannot be written.
+    fn delete_foreign(&mut self, host: &mut dyn Host, table: u32, r: usize) -> Result<(), u32> {
+        let foreign = |t: u32| fmp12::graph::external_source(t).is_some();
+        self.commit_foreign(host, false)?;
+        let me = host.window().id;
+        for o in self.opened(me).iter().filter(|o| foreign(o.0)) {
+            self.close_record(me, o.0, o.1);
+        }
+        // That file's cascades delete too.
+        let before = foreign_ids(host.db());
+        host.db().delete_record(table, r);
+        if let Some(code) = host.db().last_denied() {
+            return Err(code);
+        }
+        if self.transaction.is_some() {
+            host.db().settle_foreign();
+        } else if let Err((code, _)) = host.save_external() {
+            host.db().revert_foreign();
+            return Err(code);
+        }
+        self.moved_foreign(host, &before);
+        Ok(())
+    }
+
     /// Commit Records; `skip` = "Skip data entry validation" (fields
     /// validated "always" are still checked).
     fn commit_with(&mut self, host: &mut dyn Host, skip: bool) -> Result<(), u32> {
         let me = host.window().id;
         let open = self.opened(me);
         if open.is_empty() {
+            self.commit_foreign(host, skip)?;
             if let (t, _, Some(r)) = Self::context(host) {
                 self.last_visited = Some((t, r));
             }
@@ -2419,6 +2515,7 @@ impl Engine {
         for (table, r, _) in &open {
             self.check_commit(host, *table, *r, skip)?;
         }
+        self.commit_foreign(host, skip)?;
         for (table, r, old) in open {
             // Counted when an existing record changed (`old` is `None` for
             // a record this edit created).
@@ -3576,7 +3673,7 @@ impl Engine {
         let out_of_range = !self.entry_skip && Self::out_of_range(host, f, &v);
         let db = host.db();
         if mode != Mode::Find
-            && let Some(code) = db.external_error(f.to)
+            && let Some(code) = db.write_error(f.to)
         {
             return Err(code);
         }
@@ -3618,6 +3715,9 @@ impl Engine {
         // Containers join the table's store (Base64Decode, Insert File…).
         let text = db.store_value(tid, f.field, &v);
         let key = engine::rep_key(f.field, f.repetition.max(1) as u32);
+        if db.foreign(tid).is_some() {
+            return self.set_foreign(host, (tid, r, f.field), key, text, &v);
+        }
         let ti = db
             .tables
             .iter()
@@ -3628,11 +3728,8 @@ impl Engine {
         if !db.tables[ti].is_global(key) {
             self.lock(host, tid, r).map_err(u32::from)?;
             // The record it was reached from stays open with it.
-            let o = match self.open.iter().position(|o| (o.0, o.1) == (tid, r)) {
-                Some(i) => self.open.remove(i),
-                None => (tid, r, Some(host.db().tables[ti].records[r].clone())),
-            };
-            self.open.push(o);
+            let was = host.db().tables[ti].records[r].clone();
+            self.reopen(tid, r, was);
         } else {
             // REC-02 v1.2 J02–J06: relationships see it at once, even with
             // the cursor in the field.
@@ -3660,6 +3757,33 @@ impl Engine {
         {
             t.entered.push((tid, r, f.field));
         }
+    }
+
+    /// Set Field on record `(table, record, field)` of another file. A
+    /// record of this file already open stays the open one: a commit or a
+    /// revert takes both.
+    fn set_foreign(
+        &mut self,
+        host: &mut dyn Host,
+        (table, r, field): (u32, usize, u32),
+        key: u32,
+        text: String,
+        v: &Value,
+    ) -> Result<(), u32> {
+        self.lock(host, table, r).map_err(u32::from)?;
+        let was = host.db().table(table).and_then(|t| t.records.get(r));
+        let was = was.cloned().ok_or(error::RECORD_MISSING)?;
+        self.reopen(table, r, was);
+        let auto = self.auto_enter();
+        let db = host.db();
+        db.set_values_with(table, r, &[(key, text)], auto);
+        if matches!(v.plain_ref(), calc::Value::Styled { .. }) {
+            db.store_styles(table, r, key, v);
+        }
+        if !self.written.contains(&(table, r, field)) {
+            self.written.push((table, r, field));
+        }
+        Ok(())
     }
 
     /// The history key of field `f` on the current record (APP-04).
@@ -3828,6 +3952,13 @@ fn confirm_delete(message: &str, table: u32, records: Vec<usize>, cascade: bool)
         cascade,
     };
     Flow::Suspend(Suspend::Dialog(d), p)
+}
+
+/// The record ids of each of the other files' tables.
+fn foreign_ids(db: &Database) -> Vec<(u32, Vec<u32>)> {
+    let ids = |t: &engine::Table| (t.id, t.records.iter().map(|r| r.id).collect());
+    let files = db.external.values().flatten();
+    files.flat_map(|d| d.tables.iter().map(ids)).collect()
 }
 
 /// Removed records ([`Database::remove_records`]) by table, their indexes

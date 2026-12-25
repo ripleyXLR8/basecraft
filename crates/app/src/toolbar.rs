@@ -33,6 +33,7 @@ pub fn tx(key: &'static str) -> &'static str {
         "Include" => "Inclure(d)",
         "Insert:" => "Insérer :",
         "Operators" => "Opérateurs",
+        "Find operators" => "Opérateurs de recherche",
         "Quick Find" => "Recherche rapide",
         "The provided find criteria are not valid. Enter a valid request before continuing." => {
             "Les critères de recherche fournis ne sont pas valides. Entrer une demande valide avant de poursuivre."
@@ -1450,7 +1451,7 @@ impl App {
         let picked = chrome::popup(
             ui,
             at([52.0, 4.0, 142.0, 18.0]),
-            "layout",
+            ("layout", tr("Layout:")),
             current,
             button,
             &items,
@@ -1544,7 +1545,7 @@ impl App {
             if let Some(i) = chrome::popup(
                 &mut ui,
                 rect,
-                "find_operators",
+                ("find_operators", tx("Find operators")),
                 tx("Operators"),
                 look,
                 &items,

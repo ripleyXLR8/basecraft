@@ -1901,12 +1901,20 @@ recherche enregistrée ou en modifier les critères de recherche.",
 
     /// Puts back the values the record had before its first change.
     pub fn revert_record(&mut self) {
-        let (Some((t, r)), Some((st, sr, rec))) = (self.editing, self.m5.snapshot.clone()) else {
-            return;
-        };
-        if (t, r) != (st, sr) || !self.record_revert() {
+        // Other files' records go back with it (a portal's rows), or alone.
+        let foreign = self.foreign_pending();
+        let own = self.editing.zip(self.m5.snapshot.clone());
+        let own = own.filter(|(e, s)| *e == (s.0, s.1));
+        if own.is_none() && !foreign || !self.record_revert() {
             return;
         }
+        if foreign {
+            self.revert_foreign();
+        }
+        let Some(((t, r), (.., rec))) = own else {
+            self.editing = None;
+            return;
+        };
         if let Some(tb) = self
             .doc
             .as_mut()

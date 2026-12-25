@@ -4804,7 +4804,7 @@ mod kittests {
             assert_eq!(st[0].id, 74);
             let key = st[0].raw_params.get(&[128], 17);
             assert_eq!(key.as_deref().and_then(fmp12::graph::to_ref), Some(to));
-            assert_eq!(st[0].options & 0x2_0100, 0x2_0100);
+            assert_eq!(st[0].options & 0x202_0100, 0x202_0000);
             assert_eq!(
                 calc_text(h, st[0].raw_params.calc(0).as_ref()),
                 "\"Related\""

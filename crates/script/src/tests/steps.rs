@@ -221,6 +221,8 @@ fn get_coverage() {
         answers: VecDeque::new(),
         dialogs: Vec::new(),
         errors: Vec::new(),
+        saves: Ok(()),
+        saved: vec![],
     };
     let flags: Vec<&str> = calc::functions::GET_REFERENCE
         .lines()

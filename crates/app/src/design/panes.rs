@@ -99,6 +99,18 @@ pub(crate) fn t(key: &'static str) -> &'static str {
         "Fill color swatch" => "Échantillon de couleur de fond",
         "Line" => "Ligne",
         "Solid" => "Continue",
+        "Line style" => "Style de ligne",
+        "Line width" => "Épaisseur de ligne",
+        "Object part" => "Partie de l'objet",
+        "Object state" => "État de l'objet",
+        "Increase" => "Augmenter",
+        "Decrease" => "Diminuer",
+        "Layout area" => "Zone du modèle",
+        "Field format" => "Format de la rubrique",
+        "Table shown" => "Table affichée",
+        "Icon position" => "Position de l'icône",
+        "Date element" => "Élément de date",
+        "Date separator" => "Séparateur de date",
         "Line color swatch" => "Échantillon de couleur de ligne",
         "All borders" => "Toutes les bordures",
         "Left border" => "Bordure gauche",
@@ -504,7 +516,7 @@ impl Designer {
                     }
                 };
                 let mut pick = to;
-                egui::ComboBox::from_id_salt("bc_fields_to")
+                let r = egui::ComboBox::from_id_salt("bc_fields_to")
                     .width(lui.available_width() - 8.0)
                     .selected_text(name(to))
                     .show_ui(&mut lui, |ui| {
@@ -512,6 +524,7 @@ impl Designer {
                             ui.selectable_value(&mut pick, t.id, name(t.id));
                         }
                     });
+                crate::chrome::named(r.response, t("Table shown"));
                 if pick != to {
                     self.fields_to = Some(pick);
                     self.field_sel.clear();
@@ -810,6 +823,7 @@ impl Designer {
             &mut name,
             "bc_obj_name",
         );
+        let r = chrome::named(r, t("Object name"));
         if r.on_hover_text(t("Object name")).changed() && one {
             self.touch("name");
             if let Some(x) = self.object_mut(id) {
@@ -905,6 +919,7 @@ impl Designer {
                     .data(|d| d.get_temp(key))
                     .unwrap_or_else(|| shown.clone());
                 let r = edit_box(ui, at(o, [x, y, 55.0, 18.0]), &mut buf, ("bc_pos", i));
+                let r = chrome::named(r, tr(names[i]));
                 if r.has_focus() {
                     ui.data_mut(|d| d.insert_temp(key, buf.clone()));
                 } else {
@@ -984,12 +999,8 @@ impl Designer {
             );
             let mut shown = format!("{v}");
             ui.add_enabled_ui(false, |ui| {
-                edit_box(
-                    ui,
-                    at(o, [137.0, y, 38.0, 21.0]),
-                    &mut shown,
-                    ("bc_grid", label),
-                )
+                let r = at(o, [137.0, y, 38.0, 21.0]);
+                chrome::named(edit_box(ui, r, &mut shown, ("bc_grid", label)), label);
             });
         }
         text(
@@ -1231,10 +1242,16 @@ impl Designer {
         let part = type_name(obj.kind).replace('\u{2019}', "'");
         let part = part.as_str();
         for (y, list, item, copy, paste) in [
-            (90.0, "bc_part", part, t("Copy style"), t("Paste style")),
+            (
+                90.0,
+                ("bc_part", t("Object part")),
+                part,
+                t("Copy style"),
+                t("Paste style"),
+            ),
             (
                 118.0,
-                "bc_state",
+                ("bc_state", t("Object state")),
                 t("Normal"),
                 t("Copy state"),
                 t("Paste state"),
@@ -1348,7 +1365,13 @@ impl Designer {
                 Align2::LEFT_CENTER,
             );
             let cur = entry_label(FieldEntry::of(flags, find));
-            if let Some(e) = pane_combo(ui, at(o, [107.0, y, 134.0, 20.0]), salt, cur, &entries) {
+            if let Some(e) = pane_combo(
+                ui,
+                at(o, [107.0, y, 134.0, 20.0]),
+                (salt, name),
+                cur,
+                &entries,
+            ) {
                 self.each_field(ids, "field_entry", |x| {
                     x.field_flags = e.store(x.field_flags, find);
                     // v1.19 §2.11.1: `CanEntryCalc` only with the option;
@@ -1445,7 +1468,13 @@ impl Designer {
             .collect();
         let cur = obj.input_method.unwrap_or(0);
         let shown = ime.iter().find(|i| i.0 == cur).map_or("", |i| i.1);
-        if let Some(v) = pane_combo(ui, at(o, [17.0, 383.0, 225.0, 20.0]), "bc_ime", shown, &ime) {
+        if let Some(v) = pane_combo(
+            ui,
+            at(o, [17.0, 383.0, 225.0, 20.0]),
+            ("bc_ime", t("Set input method")),
+            shown,
+            &ime,
+        ) {
             self.each_field(ids, "input_method", |x| x.input_method = Some(v));
         }
         group(
@@ -1458,7 +1487,13 @@ impl Designer {
             .collect();
         let cur = obj.keyboard.unwrap_or(1);
         let shown = kbs.iter().find(|i| i.0 == cur).map_or("", |i| i.1);
-        if let Some(v) = pane_combo(ui, at(o, [17.0, 437.0, 225.0, 20.0]), "bc_kb", shown, &kbs) {
+        if let Some(v) = pane_combo(
+            ui,
+            at(o, [17.0, 437.0, 225.0, 20.0]),
+            ("bc_kb", t("Touch keyboard type")),
+            shown,
+            &kbs,
+        ) {
             self.each_field(ids, "keyboard", |x| x.keyboard = Some(v));
         }
         header(ui, at(o, [1.0, 473.0, 256.0, 17.0]), t("Data Formatting"));
@@ -1503,7 +1538,7 @@ impl Designer {
             pane_combo(
                 ui,
                 at(o, [51.0, 538.0, 194.0, 20.0]),
-                "bc_format",
+                ("bc_format", t("Field format")),
                 asis,
                 &[(0, asis)],
             );
@@ -1568,7 +1603,7 @@ impl Designer {
         match pane_combo(
             ui,
             at(o, [19.0, 192.0, 224.0, 20.0]),
-            "bc_fill",
+            ("bc_fill", t("Fill")),
             cur,
             &items,
         ) {
@@ -1603,7 +1638,7 @@ impl Designer {
         if let Some(s) = pane_combo(
             ui,
             at(o, [19.0, 341.0, 129.0, 20.0]),
-            "bc_line",
+            ("bc_line", t("Line style")),
             label,
             &names,
         ) {
@@ -1613,7 +1648,7 @@ impl Designer {
         let witems: Vec<(u32, &str)> = widths.iter().map(|(i, s)| (*i, s.as_str())).collect();
         let shown = format!("{}", (w0 * 10.0).round() / 10.0);
         let r = at(o, [151.0, 341.0, 61.0, 20.0]);
-        if let Some(v) = pane_combo(ui, r, "bc_line_w", &shown, &witems) {
+        if let Some(v) = pane_combo(ui, r, ("bc_line_w", t("Line width")), &shown, &witems) {
             line = Some((if st == 1 && v > 0 { 5 } else { st }, v as f32, c0));
         }
         let mut lc = c0;
@@ -2311,11 +2346,11 @@ fn radio9(ui: &egui::Ui, r: Rect, label: &str, on: bool, enabled: bool) -> bool 
 }
 
 /// The Inspector's drop-down over `r` (#FDFDFD, #D2D2D2 border, 9 pt)
-/// showing `current`; the value picked, if any.
+/// named `name`, showing `current`; the value picked, if any.
 fn pane_combo<T: Copy>(
     ui: &mut egui::Ui,
     r: Rect,
-    id: &str,
+    (id, name): (&str, &str),
     current: &str,
     items: &[(T, &str)],
 ) -> Option<T> {
@@ -2348,13 +2383,14 @@ fn pane_combo<T: Copy>(
         .icon(|ui, r, _, _| chrome::arrow(ui.painter(), r.center(), 7.0, rgb(0x606060)))
         .selected_text(current)
         .show_ui(&mut child, |ui| {
-            for &(v, name) in items {
-                if ui.selectable_label(name == current, name).clicked() {
+            for &(v, item) in items {
+                if ui.selectable_label(item == current, item).clicked() {
                     picked = Some(v);
                 }
             }
         });
     crate::fonts::note(ui.ctx(), resp.response.id, "Segoe UI", 9.0);
+    chrome::named(resp.response, name);
     picked
 }
 
@@ -2392,9 +2428,7 @@ fn swatch(ui: &mut egui::Ui, r: Rect, name: &str, c: &mut Color32) -> bool {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
     child.spacing_mut().interact_size = r.size();
     let resp = child.color_edit_button_srgba(c);
-    let label = name.to_owned();
-    ui.ctx()
-        .accesskit_node_builder(resp.id, |n| n.set_label(label));
+    let resp = chrome::named(resp, name);
     let p = ui.painter();
     p.rect_stroke(
         r,
@@ -2501,9 +2535,7 @@ fn spin(ui: &mut egui::Ui, o: Pos2, [x, y]: [f32; 2], name: &str, v: f64) -> Opt
         .data(|d| d.get_temp(key))
         .unwrap_or_else(|| shown.clone());
     let r = edit_box(ui, at(o, [x, y, 41.0, 21.0]), &mut buf, ("bc_spin", name));
-    let label = name.to_owned();
-    ui.ctx()
-        .accesskit_node_builder(r.id, |n| n.set_label(label));
+    let r = chrome::named(r, name);
     let mut out = None;
     if r.has_focus() {
         ui.data_mut(|d| d.insert_temp(key, buf.clone()));
@@ -2527,6 +2559,10 @@ fn spin(ui: &mut egui::Ui, o: Pos2, [x, y]: [f32; 2], name: &str, v: f64) -> Opt
             ui.scope_id().with(("bc_spin_arrow", name, i)),
             egui::Sense::click(),
         );
+        resp.widget_info(|| {
+            let step = t(if up { "Increase" } else { "Decrease" });
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{step} ({name})"))
+        });
         let p = ui.painter();
         p.rect_filled(half, 0.0, rgb(0xFAFAFA));
         let c = half.center();

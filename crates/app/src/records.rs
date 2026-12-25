@@ -889,8 +889,7 @@ impl App {
         let Some(d) = self.doc.as_ref() else {
             return Vec::new();
         };
-        let may = |r: &usize| d.db.can(engine::Action::Delete, t, Some(*r));
-        records.iter().copied().filter(may).collect()
+        d.db.deletable(t, records)
     }
 
     /// The record being edited was deleted: the related records changed

@@ -1456,6 +1456,7 @@ mod tests {
                 ..Default::default()
             };
             t.fields.insert(NAME, security::NO_ACCESS);
+            s.records = Some(t.access);
             s.tables.insert(T, t);
         })
         .session;

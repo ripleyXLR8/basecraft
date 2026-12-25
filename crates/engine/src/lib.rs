@@ -2476,15 +2476,8 @@ impl Database {
             return gone;
         }
         let n = self.table(table).map_or(0, |t| t.records.len());
-        let mut may = Vec::new();
-        for &r in records.iter().filter(|&&r| r < n) {
-            if self.can(Action::Delete, table, Some(r)) {
-                may.push(r);
-            } else {
-                self.access.denied = Some(RECORD_DENIED);
-            }
-        }
-        self.remove_records(table, &may, true)
+        let records: Vec<usize> = records.iter().copied().filter(|&r| r < n).collect();
+        self.remove_records(table, &records, true)
             .into_iter()
             .map(|(t, _, id)| (t, id))
             .collect()
@@ -2518,8 +2511,33 @@ impl Database {
         self.delete_foreign(table, record)
     }
 
+    /// Those of `records` (indexes) of `table` the account may delete, with
+    /// every record their relationships delete too: one it may not delete
+    /// keeps its parent (FileMaker 26: 200, nothing deleted).
+    pub fn deletable(&self, table: u32, records: &[usize]) -> Vec<usize> {
+        let may = |t: u32, r: usize| self.can(Action::Delete, t, Some(r));
+        let mut out: Vec<usize> = records.iter().copied().filter(|&r| may(table, r)).collect();
+        if self.full_access() || self.foreign(table).is_some() {
+            return out;
+        }
+        let free = |rs: &[usize]| {
+            let doomed = self.doomed(table, rs, true);
+            // The first ones are `rs`.
+            doomed
+                .iter()
+                .skip(rs.len())
+                .all(|&(t, r, _)| self.may(Action::Delete, t, Some(r)))
+        };
+        if !free(&out) {
+            out.retain(|&r| free(&[r]));
+        }
+        out
+    }
+
     /// Removes `records` (indexes) of `table`, with `cascade` also the
-    /// records their relationships delete, and so on; the account's
+    /// records their relationships delete, and so on. A cascade keeps the
+    /// records that are not [`Self::deletable`] ([`Self::last_denied`]);
+    /// without it (a new record reverted, Truncate Table) the account's
     /// privileges are the caller's to check. Returns each record removed
     /// as (table, index it had, record id).
     pub fn remove_records(
@@ -2528,6 +2546,36 @@ impl Database {
         records: &[usize],
         cascade: bool,
     ) -> Vec<(u32, usize, u32)> {
+        let may;
+        let records = if cascade && !self.full_access() {
+            may = self.deletable(table, records);
+            if may.len() < records.len() {
+                self.access.denied = Some(RECORD_DENIED);
+            }
+            &may
+        } else {
+            records
+        };
+        let gone = self.doomed(table, records, cascade);
+        let mut at: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        for &(t, r, id) in &gone {
+            at.entry(t).or_default().insert(r);
+            self.access.open.remove(&(t, id));
+        }
+        for t in self.tables.iter_mut() {
+            if let Some(del) = at.get(&t.id) {
+                let mut n = 0;
+                t.records.retain(|_| {
+                    n += 1;
+                    !del.contains(&(n - 1))
+                });
+            }
+        }
+        gone
+    }
+
+    /// What [`Self::remove_records`] removes: `records`, then the others.
+    fn doomed(&self, table: u32, records: &[usize], cascade: bool) -> Vec<(u32, usize, u32)> {
         let mut gone: Vec<(u32, usize, u32)> = Vec::new();
         let mut at: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
         let mut add = |gone: &mut Vec<(u32, usize, u32)>, t: &Table, r: usize| {
@@ -2570,15 +2618,6 @@ impl Database {
                         add(&mut gone, tb, j);
                     }
                 }
-            }
-        }
-        for t in self.tables.iter_mut() {
-            if let Some(del) = at.get(&t.id) {
-                let mut n = 0;
-                t.records.retain(|_| {
-                    n += 1;
-                    !del.contains(&(n - 1))
-                });
             }
         }
         gone

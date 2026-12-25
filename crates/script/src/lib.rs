@@ -2105,16 +2105,9 @@ impl Engine {
                 _ => Err(engine::RECORD_DENIED),
             };
         }
-        let may: Vec<usize> = records
-            .iter()
-            .copied()
-            .filter(|&r| db.can(engine::Action::Delete, table, Some(r)))
-            .collect();
-        self.remove_records(host, table, &may, cascade);
-        if may.len() < records.len() {
-            return Err(engine::RECORD_DENIED);
-        }
-        Ok(())
+        db.access.denied = None;
+        self.remove_records(host, table, records, cascade);
+        host.db().last_denied().map_or(Ok(()), Err)
     }
 
     /// Opens record `r` of `table` for editing in the front window: 301

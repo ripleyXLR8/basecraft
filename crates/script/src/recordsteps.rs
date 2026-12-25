@@ -48,7 +48,13 @@ impl Records for Recs<'_> {
             RecordOp::Edit => (Action::Edit, rec),
             RecordOp::Delete => (Action::Delete, rec),
         };
-        if self.host.db().can(a, table, rec) {
+        let db = self.host.db();
+        let may = match (op, rec) {
+            // With the related records that go with it.
+            (RecordOp::Delete, Some(r)) => !db.deletable(table, &[r]).is_empty(),
+            _ => db.can(a, table, rec),
+        };
+        if may {
             Ok(())
         } else {
             Err(engine::RECORD_DENIED as u16)

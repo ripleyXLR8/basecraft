@@ -144,6 +144,12 @@ Measured state (counts asserted by tests, see the linked pages):
 
 ### Fixed
 
+- Accounts and privileges are enforced on every path that changes or gives out data: deletions, imports, Replace, Relookup, exports, PDF, Table view, value lists, Data API step, `basecraft-cli`, Layout mode, Script Workspace and Save a Copy as XML. Read-only accounts can write global fields.
+- Large files: List, Table, Form and Preview, finds and sorts on related fields, update imports, exports with summaries and deletions no longer read the whole table again for each record. Summary fields show their value on layouts.
+- Entry: typing after Tab or New Record no longer goes into another record in List view and portals; shortcuts end the field first; sorting keeps the current record; portals with a scroll bar scroll; Omit Multiple refuses a number too large. Portal lines are validated, committed and reverted with their record. Revert Record removes a new record.
+- Reverting a record whose OnRecordRevert script deletes it no longer writes its values over the next record. A deletion the account may not do leaves the record open.
+- Scripts started from a portal row read, change and delete that row's record, also with filtered or sorted portals and two portals on the same table occurrence.
+- LookupNext, GetField with a repetition, GetRecordIDsFromFoundSet on related records, and several calculation error codes.
 - Damaged files give an error or open instead of crashing or freezing BaseCraft.
 - A save that fails (full disk, locked file) leaves the original file as it was, in the app and in `basecraft-cli`. Changes another program made to an open file are not written over. Save a Copy, New, Recover and exports no longer replace an open database. `basecraft-cli recover` without `-o` does not write over an earlier recovered file.
 - Scripts: Delete Record, Delete All Records and Delete Portal Row delete the related records the relationships say, and give 200 without the privilege. Another layout and back keeps the found set, sort and current record. A reverted transaction gives each window its found set back. Revert Record no longer undoes what an earlier script or the user had committed.

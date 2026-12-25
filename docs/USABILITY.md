@@ -74,7 +74,7 @@ Bugs the journey found, fixed with it:
 | Relationships: pairs, create / delete / sort options | ✅ | Manage Database › Relationships › Add Relationship / Edit Relationship… | |
 | Relationships graph | ✅ | Manage Database › Relationships | boxes to drag, resize and collapse, links drawn between fields, double-click to edit a link |
 | Value lists | ✅ | File › Manage › Value Lists…; a list of another file through « Add FileMaker Data Source… » in its file popup | a list from another file shows that file's values as they were when the file opened |
-| Accounts and privilege sets | ✅ | File › Manage › Security… | |
+| Accounts and privilege sets | ✅ | File › Manage › Security… | enforced in the app, script steps and `basecraft-cli`; finds and calculations still use the values of denied fields (GAPS.md) |
 | Change the account password | ✅ | File › Change Password… | |
 | Custom functions | ✅ | File › Manage › Custom Functions… | |
 | External data sources | 🟡 | File › Manage › External Data Sources… | FileMaker sources are added, edited and deleted; Specify Table offers their files' tables, whose fields and records show in relationships, layouts, portals, calculations (copied and pasted ones, the XML copy and the design report included), finds and sorts (the other file's own login and privileges apply; not in the web version); its records are edited, created, duplicated, reverted and deleted one at a time, and each commit writes that file, several files only when all can be written (Import, Replace, Relookup, Delete All / Delete Found, Truncate, containers and globals of its tables stay refused); ODBC: the panel and DSN chooser only, an ODBC source is not saved |
@@ -119,7 +119,7 @@ Bugs the journey found, fixed with it:
 |------------|:------:|-----------------|-----|
 | New, duplicate, delete records | ✅ | Records menu, status toolbar | |
 | Type, commit, revert, undo | ✅ | fields; Records › Commit / Revert; Edit › Undo | |
-| Related records in a portal (creation row, delete a row) | ✅ | portal rows; Records › Delete (Ctrl+E) | |
+| Related records in a portal (creation row, delete a row) | ✅ | portal rows; Records › Delete (Ctrl+E) | Tab stays in the row; lines are validated, committed and reverted with their record |
 | Pick from a value list (pop-up, drop-down, checkboxes…) | ✅ | the field's control | |
 | Form, list and table views | ✅ | View › View as …; status toolbar | Table view's column widths are kept for the session, not in the file |
 | Replace Field Contents, Find/Replace | ✅ | Records › Replace Field Contents…; Edit › Find/Replace (Browse, Find, Layout) | texts and options kept for the session; Layout mode finds text objects, replaces nothing, « Search across / within » greyed; in Find mode the dialog opens but searches nothing (not observed) |

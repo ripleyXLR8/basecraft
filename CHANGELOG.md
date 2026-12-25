@@ -144,6 +144,13 @@ Measured state (counts asserted by tests, see the linked pages):
 
 ### Fixed
 
+- Compared with FileMaker Pro 26 on 2026-12-25:
+  - Go to Portal Row reaches a portal's creation row, and Set Field there creates a related record instead of writing over the last one. Set Field creates a missing related record. Revert Record brings back a deleted portal row. Revert Transaction keeps the script's found set. Duplicate Record on a portal row copies the related record.
+  - FileMaker no longer crashes in Save a Copy as XML on a file in which BaseCraft created a layout, and its Recover no longer reports a problem in such layouts. For a file made before this fix, run FileMaker's Recover.
+  - Value lists made in BaseCraft keep their name and source in FileMaker. Sorts and finds stored in scripts work there.
+  - Finds and the word index split words as FileMaker does (`06-01`, `12:30` and `7/8` are one word; `1.5` and `l'eau` are one in English, two in French), and punctuation typed in a criterion must be in the text.
+  - Go to Related Record on the layout's own table keeps the found set; without « Show only related records », a record outside the found set shows all records.
+  - The consistency check no longer reports sound FileMaker files as damaged.
 - Finds, sorts, summaries, calculations, value lists and ExecuteSQL no longer use values the account may not see, as observed in FileMaker Pro 26.
 - Deleting a record whose related records the account may not delete is refused (200) and deletes nothing. A record the account may not view can no longer be edited, opened or duplicated.
 - « Records via this layout » is enforced and can be set in Manage Security: check it in limited privilege sets made with earlier versions, whose layouts may show « <No Access> » until it is set.

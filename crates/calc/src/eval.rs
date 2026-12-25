@@ -135,6 +135,13 @@ pub trait Context {
         Err(unavailable("GetNthRecord"))
     }
 
+    /// Whether the account's privileges hide a field; with `n`, in record
+    /// `n` of those [`Context::nth_record`] reads.
+    fn denied(&mut self, table: Option<&str>, name: &str, n: Option<usize>) -> bool {
+        let _ = (table, name, n);
+        false
+    }
+
     /// LookupNext: the related value from the next lower or higher match.
     fn lookup_next(&mut self, table: Option<&str>, name: &str, higher: bool) -> R {
         let _ = (table, name, higher);

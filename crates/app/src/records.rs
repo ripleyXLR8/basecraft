@@ -852,6 +852,7 @@ impl App {
             let Some(i) = index_of(&d.db, t, id) else {
                 continue;
             };
+            d.db.release(t, i);
             match was {
                 Some(was) => {
                     if let Some(tb) = d.db.table_mut(t, i) {
@@ -888,8 +889,7 @@ impl App {
         let Some(d) = self.doc.as_ref() else {
             return Vec::new();
         };
-        let may = |r: &usize| d.db.can(engine::Action::Delete, t, Some(*r));
-        records.iter().copied().filter(may).collect()
+        d.db.deletable(t, records)
     }
 
     /// The record being edited was deleted: the related records changed
@@ -1160,6 +1160,7 @@ impl App {
         let value = match (self.table(), self.current_record(), field, &self.doc) {
             (Some(t), Some(r), Some(f), Some(d)) => {
                 d.db.table(t)
+                    .filter(|_| d.db.can_see(t, r, f))
                     .and_then(|x| x.records.get(r)?.values.get(&f).cloned())
                     .unwrap_or_default()
             }

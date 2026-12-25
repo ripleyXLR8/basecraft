@@ -318,7 +318,7 @@ impl Table {
         self.fields.iter().find(|f| f.id == id)
     }
 
-    fn schema(&self) -> fmp12::schema::Table {
+    pub fn schema(&self) -> fmp12::schema::Table {
         fmp12::schema::Table {
             id: self.id,
             name: self.name.clone(),
@@ -630,6 +630,15 @@ pub struct Access {
     /// A script with full access privileges is running a step (CAL-30
     /// §2.3): nothing is refused.
     pub elevated: bool,
+    /// The layout the user, or a Data API request, works on records
+    /// through: its « Records via this layout » privilege applies too.
+    /// `None` while a script runs (Claris help: layout privileges do not
+    /// protect the data from scripts).
+    pub layout: Option<u32>,
+    /// The records (table, record id) this account made, or was let edit,
+    /// and has not committed: a limited right is judged on the committed
+    /// record, not on the open edit (FileMaker 26; 🔸 for a new record).
+    pub open: BTreeSet<(u32, u32)>,
 }
 
 /// Names for decompiling calculations into `calc`-parsable source.
@@ -850,6 +859,8 @@ impl Database {
                 read_only: false,
                 hidden: BTreeSet::new(),
                 elevated: false,
+                layout: None,
+                open: BTreeSet::new(),
             },
         })
     }
@@ -1008,6 +1019,7 @@ impl Database {
         fresh.external = std::mem::take(&mut self.external);
         // A full-access script's step or a layout command may reload twice.
         fresh.access.elevated = self.access.elevated;
+        fresh.access.layout = self.access.layout;
         *self = fresh;
         *file = new;
         for (t, fields) in defined {
@@ -1579,7 +1591,28 @@ impl Database {
     /// totals, subtotaled fractions), and calculations see the found set
     /// (GetSummary, GetNthRecord, `Get ( RecordNumber )`…). `None`, or a
     /// found set of another table: every record, unsorted.
+    /// Empty where the account may not see the value, so that nothing it
+    /// asks for (a find, a sort, a summary, a script's calculation,
+    /// ExecuteSQL) tells it; the real value for the file's own work
+    /// ([`access::ForFile`]).
     pub fn value_in(
+        &self,
+        table: u32,
+        record: usize,
+        field: u32,
+        rep: u32,
+        found: Option<FoundSet>,
+    ) -> Value {
+        if self.reads_empty(table, record, field) {
+            work::read();
+            return Value::empty();
+        }
+        self.open_value(table, record, field, rep, found)
+    }
+
+    /// [`Database::value_in`] of a value known not to be hidden; what an
+    /// unstored calculation reads is still checked.
+    pub(crate) fn open_value(
         &self,
         table: u32,
         record: usize,
@@ -1591,7 +1624,9 @@ impl Database {
         // Another file's field is that file's to evaluate, as the account
         // logged in there.
         if let Some(db) = self.foreign(table) {
-            if db.field_access(table, field) == fmp12::security::NO_ACCESS {
+            if db.field_access(table, field) == fmp12::security::NO_ACCESS
+                || db.access.hidden.contains(&(table, record))
+            {
                 return Value::empty();
             }
             return db.value_in(table, record, field, rep, found);
@@ -1622,6 +1657,12 @@ impl Database {
         if let Some(src) = &f.calc
             && !self.holds(table, record, field)
         {
+            // The calculation's own access decides, not that of the fields
+            // it reads (FileMaker 26); one the record would keep is the
+            // same for every account.
+            let _calc = access::ForCalc::enter();
+            let _file =
+                (!self.full_access() && self.is_stored(table, field)).then(access::ForFile::enter);
             if f.def.store_options().skip_if_refs_empty()
                 && self.refs_all_empty(table, record, field, rep)
             {
@@ -1905,6 +1946,7 @@ impl Database {
     /// none without it. SCH-06's `ValueListItems`
     /// (`fmstore::valuelists::items_of`) over the records in memory.
     pub fn value_list_values_from(&self, id: u32, record: Option<(u32, usize)>) -> Vec<String> {
+        let _file = access::ForFile::enter();
         self.list_items(id, record, false)
     }
 
@@ -2085,6 +2127,7 @@ impl Database {
         }
         let ti = self.tables.iter().position(|t| t.id == table)?;
         let r = self.tables[ti].new_record();
+        self.hold(table, r);
         if auto {
             self.assign_serials(table, r, When::Create);
             let fields = self.tables[ti].fields.clone();
@@ -2106,6 +2149,11 @@ impl Database {
     /// record. A serial on commit keeps the copied value until the commit
     /// replaces it (REC-06 §2.1, N07–N08). Returns its index.
     pub fn duplicate_record(&mut self, table: u32, record: usize) -> Option<usize> {
+        // The copy could be one the account may view.
+        if !self.can(Action::View, table, Some(record)) {
+            self.access.denied = Some(RECORD_DENIED);
+            return None;
+        }
         let from = self.table(table)?.records.get(record)?;
         if self.origin_of(table).is_some() {
             return self.new_foreign(table, Some(record), true);
@@ -2304,6 +2352,14 @@ impl Database {
             let Some(src) = self.table_of(l.from).map(|t| t.id) else {
                 continue;
             };
+            // No lookup through or from a field the account may not view;
+            // records it may not view are skipped (Claris help, « Editing
+            // record access privileges »).
+            if self.field_access(src, l.field) == fmp12::security::NO_ACCESS
+                || !hops.iter().all(|h| self.follows(&self.relationships[h.2]))
+            {
+                continue;
+            }
             let found = self.related(l.context, record, l.from);
             let value = match found.first() {
                 Some(&r) => Some(self.stored(src, r, l.field)),
@@ -2324,8 +2380,12 @@ impl Database {
     }
 
     /// A field's value as stored: the text of a normal field, the result
-    /// of a calculation in the file's formats.
+    /// of a calculation in the file's formats; empty where the account may
+    /// not see it.
     fn stored(&self, table: u32, record: usize, field: u32) -> String {
+        if self.hides(table, record, field) {
+            return String::new();
+        }
         let Some(t) = self.table(table) else {
             return String::new();
         };
@@ -2346,6 +2406,9 @@ impl Database {
             return None;
         };
         let rel = &self.relationships[*i];
+        if !self.follows(rel) {
+            return None;
+        }
         let p = rel.predicates.first()?;
         let (fa, fb) = if rel.left == *a {
             (p.left_field, p.right_field)
@@ -2359,6 +2422,9 @@ impl Database {
         }
         let mut best: Option<(Value, usize)> = None;
         for j in 0..tb.records.len() {
+            if self.hides(tb.id, j, fb) {
+                continue;
+            }
             let v = self.value(tb.id, j, fb);
             let side = calc::eval::compare(&v, &key);
             let ok = if lower {
@@ -2410,15 +2476,8 @@ impl Database {
             return gone;
         }
         let n = self.table(table).map_or(0, |t| t.records.len());
-        let mut may = Vec::new();
-        for &r in records.iter().filter(|&&r| r < n) {
-            if self.can(Action::Delete, table, Some(r)) {
-                may.push(r);
-            } else {
-                self.access.denied = Some(RECORD_DENIED);
-            }
-        }
-        self.remove_records(table, &may, true)
+        let records: Vec<usize> = records.iter().copied().filter(|&r| r < n).collect();
+        self.remove_records(table, &records, true)
             .into_iter()
             .map(|(t, _, id)| (t, id))
             .collect()
@@ -2432,6 +2491,7 @@ impl Database {
         }
         // Refused where a relationship of this file would delete its
         // records too: the two files could not be saved as one.
+        let _file = access::ForFile::enter();
         let cascades = self.relationships.iter().any(|rel| {
             [
                 (rel.left, rel.right, rel.right_cascade_delete()),
@@ -2451,8 +2511,33 @@ impl Database {
         self.delete_foreign(table, record)
     }
 
+    /// Those of `records` (indexes) of `table` the account may delete, with
+    /// every record their relationships delete too: one it may not delete
+    /// keeps its parent (FileMaker 26: 200, nothing deleted).
+    pub fn deletable(&self, table: u32, records: &[usize]) -> Vec<usize> {
+        let may = |t: u32, r: usize| self.can(Action::Delete, t, Some(r));
+        let mut out: Vec<usize> = records.iter().copied().filter(|&r| may(table, r)).collect();
+        if self.full_access() || self.foreign(table).is_some() {
+            return out;
+        }
+        let free = |rs: &[usize]| {
+            let doomed = self.doomed(table, rs, true);
+            // The first ones are `rs`.
+            doomed
+                .iter()
+                .skip(rs.len())
+                .all(|&(t, r, _)| self.may(Action::Delete, t, Some(r)))
+        };
+        if !free(&out) {
+            out.retain(|&r| free(&[r]));
+        }
+        out
+    }
+
     /// Removes `records` (indexes) of `table`, with `cascade` also the
-    /// records their relationships delete, and so on; the account's
+    /// records their relationships delete, and so on. A cascade keeps the
+    /// records that are not [`Self::deletable`] ([`Self::last_denied`]);
+    /// without it (a new record reverted, Truncate Table) the account's
     /// privileges are the caller's to check. Returns each record removed
     /// as (table, index it had, record id).
     pub fn remove_records(
@@ -2461,6 +2546,36 @@ impl Database {
         records: &[usize],
         cascade: bool,
     ) -> Vec<(u32, usize, u32)> {
+        let may;
+        let records = if cascade && !self.full_access() {
+            may = self.deletable(table, records);
+            if may.len() < records.len() {
+                self.access.denied = Some(RECORD_DENIED);
+            }
+            &may
+        } else {
+            records
+        };
+        let gone = self.doomed(table, records, cascade);
+        let mut at: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        for &(t, r, id) in &gone {
+            at.entry(t).or_default().insert(r);
+            self.access.open.remove(&(t, id));
+        }
+        for t in self.tables.iter_mut() {
+            if let Some(del) = at.get(&t.id) {
+                let mut n = 0;
+                t.records.retain(|_| {
+                    n += 1;
+                    !del.contains(&(n - 1))
+                });
+            }
+        }
+        gone
+    }
+
+    /// What [`Self::remove_records`] removes: `records`, then the others.
+    fn doomed(&self, table: u32, records: &[usize], cascade: bool) -> Vec<(u32, usize, u32)> {
         let mut gone: Vec<(u32, usize, u32)> = Vec::new();
         let mut at: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
         let mut add = |gone: &mut Vec<(u32, usize, u32)>, t: &Table, r: usize| {
@@ -2478,6 +2593,7 @@ impl Database {
         // Nothing moves until the end: indexes stay good while following.
         // The records found last are followed together, one pass over a
         // related table for all of them.
+        let _file = access::ForFile::enter();
         let mut done = 0;
         while cascade && done < gone.len() {
             let mut last: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -2504,15 +2620,6 @@ impl Database {
                 }
             }
         }
-        for t in self.tables.iter_mut() {
-            if let Some(del) = at.get(&t.id) {
-                let mut n = 0;
-                t.records.retain(|_| {
-                    n += 1;
-                    !del.contains(&(n - 1))
-                });
-            }
-        }
         gone
     }
 
@@ -2529,6 +2636,9 @@ impl Database {
         let Some(rec) = t.records.get_mut(record) else {
             return;
         };
+        if when == When::Commit {
+            self.access.open.remove(&(table, rec.id));
+        }
         let mut fields: Vec<fmstore::records::AutoField> = t
             .fields
             .iter()
@@ -2568,6 +2678,7 @@ impl Database {
     /// count goes up (the commit that creates a record does not count;
     /// callers skip it).
     pub fn commit_record(&mut self, table: u32, record: usize) {
+        self.release(table, record);
         if let Some(r) = self
             .tables
             .iter_mut()
@@ -2627,6 +2738,7 @@ impl Database {
     /// field's current value.
     fn auto_calc_value(&self, table: u32, record: usize, f: &Field) -> Option<String> {
         let src = f.auto_calc.as_ref()?;
+        let _file = access::ForFile::enter();
         let scope = Scope {
             found: None,
             self_value: Some(self.value(table, record, f.id)),
@@ -2707,6 +2819,7 @@ impl Database {
         let Some(t) = self.table(table) else {
             return Vec::new();
         };
+        let _file = access::ForFile::enter();
         let mut out = Vec::new();
         for f in &t.fields {
             if f.kind != FieldKind::Normal {
@@ -3055,6 +3168,9 @@ impl Database {
         let (Some(ta), Some(tb)) = (self.table_of(a), self.table_of(b)) else {
             return Vec::new();
         };
+        if !self.follows(rel) {
+            return Vec::new();
+        }
         let forward = rel.left == a;
         let fields = |p: &fmp12::graph::Predicate| {
             if forward {
@@ -3115,7 +3231,10 @@ impl Database {
                 let f = fields(&rel.predicates[k]).1;
                 self.proposed(tb, f, sources.iter().map(|v| &v[k]))
             });
-        proposed
+        // The match fields can be viewed ([`Self::follows`]); records that
+        // cannot are taken out at the end.
+        let value = |j: usize, f: u32| self.open_value(tb.id, j, f, 1, None);
+        let mut out: Vec<usize> = proposed
             .unwrap_or_else(|| (0..tb.records.len()).collect())
             .into_iter()
             .filter(|&j| {
@@ -3123,7 +3242,7 @@ impl Database {
                 let mut theirs: Vec<Option<Value>> = vec![None; rel.predicates.len()];
                 let mut some: Option<Vec<usize>> = None;
                 if let Some((k, text, keys)) = &index {
-                    let v = self.value(tb.id, j, fields(&rel.predicates[*k]).1);
+                    let v = value(j, fields(&rel.predicates[*k]).1);
                     let mut ls = key_lines(&v);
                     ls.retain(|l| !l.is_empty());
                     if *text || ls.iter().all(numeric) {
@@ -3142,7 +3261,7 @@ impl Database {
                         if always(p) {
                             return true;
                         }
-                        let vb = theirs[k].get_or_insert_with(|| self.value(tb.id, j, fields(p).1));
+                        let vb = theirs[k].get_or_insert_with(|| value(j, fields(p).1));
                         // The predicate reads left op right.
                         let (l, r) = if forward {
                             (&vals[k], &*vb)
@@ -3157,7 +3276,9 @@ impl Database {
                     None => sources.iter().any(holds),
                 }
             })
-            .collect()
+            .collect();
+        self.retain_viewable(tb.id, &mut out);
+        out
     }
 }
 
@@ -3466,7 +3587,7 @@ impl<'a, 'e> RecordContext<'a, 'e> {
             // The privilege set's record access: 2 edit, 1 view, 0 none.
             "recordaccess" => {
                 let r = (self.record < t.records.len()).then_some(self.record);
-                let can = |a| self.db.can(a, self.table, r);
+                let can = |a| self.db.may(a, self.table, r);
                 int(if can(Action::Edit) {
                     2
                 } else {
@@ -3562,6 +3683,9 @@ impl RecordContext<'_, '_> {
         let Some(r) = pick.as_ref() else {
             return Ok(Value::empty());
         };
+        if self.db.reads_empty(t, *r, f.id) {
+            return Ok(Value::empty());
+        }
         // CAL-11: a styled text value is styled text (APP-11 §2.4), as
         // the calculation stored it when nothing changed since (v1.2 §2.8).
         if f.data_type == DataType::Text {
@@ -3572,7 +3696,7 @@ impl RecordContext<'_, '_> {
                 return Ok(self.db.styled_value(&s));
             }
         }
-        Ok(self.db.value_in(t, *r, f.id, rep, found))
+        Ok(self.db.open_value(t, *r, f.id, rep, found))
     }
 }
 
@@ -3693,6 +3817,20 @@ impl calc::Context for RecordContext<'_, '_> {
             .map_or_else(Value::empty, |r| {
                 self.db.value_in(t, *r, f.id, 1, self.found)
             }))
+    }
+
+    fn denied(&mut self, table: Option<&str>, name: &str, n: Option<usize>) -> bool {
+        let Ok((t, records, f, own)) = self.resolve(table, name) else {
+            return false;
+        };
+        let Some(n) = n else {
+            return self.db.refuses(t, f.id);
+        };
+        let at = match own {
+            true => self.found_records().get(n.wrapping_sub(1)).copied(),
+            false => records.get(n.wrapping_sub(1)).copied(),
+        };
+        self.db.refuses(t, f.id) || at.is_some_and(|r| self.db.hides(t, r, f.id))
     }
 
     /// CAL-17 §2.9, LK11, LK15: with no related record, the first record

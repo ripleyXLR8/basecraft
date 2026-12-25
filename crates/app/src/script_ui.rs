@@ -956,8 +956,11 @@ impl App {
     /// Save Records as Excel: the layout's fields, found set in order.
     fn excel_bytes(&mut self) -> Option<Vec<u8>> {
         let t = self.table()?;
-        let found = self.found(t).clone();
+        let mut found = self.found(t).to_vec();
         let d = self.doc.as_ref()?;
+        // FileMaker 26: hidden records are left out; a denied field keeps
+        // its column, empty, under « <No Access> ».
+        d.db.retain_viewable(t, &mut found);
         let l = d.layouts.get(self.layout)?;
         let to = (l.table_occurrence & 0xFFF) as u32;
         let mut columns: Vec<engine::export::Column> = Vec::new();
@@ -977,7 +980,10 @@ impl App {
                 to: fto,
                 table: tbl.id,
                 field: fd.id,
-                name: fd.name.clone(),
+                name: match d.db.field_access(tbl.id, fd.id) {
+                    fmp12::security::NO_ACCESS => tr(engine::NO_ACCESS_TEXT).into(),
+                    _ => fd.name.clone(),
+                },
                 data_type: fd.data_type,
             });
         }

@@ -114,6 +114,7 @@ pub fn t(key: &'static str) -> &'static str {
         "Scripts" => "Scripts",
         "Value Lists" => "Listes de valeurs",
         "All layouts" => "Tous les modèles",
+        "Records via this layout" => "Enregistrements via ce modèle",
         "All scripts" => "Tous les scripts",
         "modifiable" => "modifiable",
         "view only" => "affichage seulement",
@@ -2238,22 +2239,39 @@ fn items_grid(
     script: bool,
     items: impl Iterator<Item = (u32, String)>,
 ) {
+    // The item's access; a layout also has the records' through it, given
+    // with the layout's own when that leaves « no access ».
+    let row = |ui: &mut egui::Ui, s: &mut PrivilegeSet, id: Option<u32>| {
+        let mut v = s.item_access(cat, id);
+        let closed = v == security::NO_ACCESS;
+        if access_combo(ui, (cat, id), &mut v, script) {
+            s.set_item_access(cat, id, v);
+            if cat == security::LAYOUTS && closed {
+                s.set_item(cat, id, v, security::MODIFIABLE);
+            }
+        }
+        if cat == security::LAYOUTS {
+            let mut r = s.item_records(id);
+            if access_combo(ui, (cat, id, "records"), &mut r, false) {
+                s.set_item(cat, id, v, r);
+            }
+        }
+        ui.end_row();
+    };
     egui::Grid::new(("items", cat))
         .striped(true)
         .show(ui, |ui| {
-            ui.label(all);
-            let mut v = s.item_access(cat, None);
-            if access_combo(ui, ("all", cat), &mut v, script) {
-                s.set_item_access(cat, None, v);
+            if cat == security::LAYOUTS {
+                ui.label("");
+                ui.label(t("Layouts"));
+                ui.label(t("Records via this layout"));
+                ui.end_row();
             }
-            ui.end_row();
+            ui.label(all);
+            row(ui, s, None);
             for (id, name) in items {
                 ui.label(name);
-                let mut v = s.item_access(cat, Some(id));
-                if access_combo(ui, (cat, id), &mut v, script) {
-                    s.set_item_access(cat, Some(id), v);
-                }
-                ui.end_row();
+                row(ui, s, Some(id));
             }
         });
 }

@@ -96,7 +96,7 @@ impl Index {
             }
         };
         for r in 0..t.records.len() {
-            for line in key_lines(&db.value(t.id, r, field)) {
+            for line in key_lines(&db.open_value(t.id, r, field, 1, None)) {
                 match key(&line) {
                     Key::Text(t) => put(x.text.entry(t).or_default(), r),
                     Key::Number(t, n) => {

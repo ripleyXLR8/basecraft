@@ -457,6 +457,15 @@ impl Engine {
                     .records
                     .len();
                 let all: Vec<usize> = (0..n).collect();
+                let db = host.db();
+                let own = db.foreign(table).is_none();
+                if own
+                    && !all
+                        .iter()
+                        .all(|&r| db.can(engine::Action::Delete, table, Some(r)))
+                {
+                    return Err(engine::PRIVILEGES); // FileMaker 26
+                }
                 if dialog {
                     return Ok(confirm_delete(
                         "Permanently delete ALL records in this table?",

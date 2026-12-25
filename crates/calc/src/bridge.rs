@@ -207,6 +207,10 @@ impl cal01::Context for Bridge<'_> {
         r.map(|v| self.out(v)).map_err(|e| e.code)
     }
 
+    fn denied(&self, table: Option<&str>, name: &str, n: Option<usize>) -> bool {
+        self.ctx.borrow_mut().denied(table, name, n)
+    }
+
     fn variable(&self, name: &str, rep: i64) -> cal01::Value {
         let v = self.ctx.borrow_mut().variable(name, rep.max(0) as usize);
         self.out(v)

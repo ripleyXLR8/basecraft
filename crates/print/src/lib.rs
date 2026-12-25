@@ -1622,6 +1622,16 @@ fn drawn(
         .iter()
         .find(|l| l.id == layout_id)
         .ok_or_else(|| format!("no layout {layout_id}"))?;
+    // A layout that gives no access to records prints none of their values.
+    let through;
+    let db = if db.layout_records(layout_id) == fmp12::security::NO_ACCESS {
+        let mut d = db.clone();
+        d.access.layout = Some(layout_id);
+        through = d;
+        &through
+    } else {
+        db
+    };
     let mut pages = paginate(db, layout, found, sort, paper);
     for (i, p) in pages.iter_mut().enumerate() {
         if p.number != i + 1 {

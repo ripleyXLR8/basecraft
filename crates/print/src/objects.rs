@@ -33,7 +33,8 @@ fn self_value(db: &Database, o: &LayoutObject, c: Context) -> Value {
     match (o.field, c.record) {
         (Some((to, f, rep)), Some(r)) => {
             if db.table_of((to & 0xFFF) as u32).map(|t| t.id) == Some(c.table) {
-                db.value_rep(c.table, r, f as u32, rep.max(1) as u32)
+                db.shown_value(c.table, r, f as u32, rep.max(1) as u32, None)
+                    .unwrap_or_else(Value::empty)
             } else {
                 Value::empty()
             }

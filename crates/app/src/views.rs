@@ -439,7 +439,7 @@ impl App {
                 x += w;
                 let (name, is_calc, _) = names.get(&f).cloned().unwrap_or_default();
                 if !d.db.can_see(t, rec, f) {
-                    cell_text(ui, cell, engine::NO_ACCESS_TEXT, &name, f);
+                    cell_text(ui, cell, tr(engine::NO_ACCESS_TEXT), &name, f);
                     continue;
                 }
                 if is_calc || !d.db.can_edit_field(t, rec, f) {
@@ -533,7 +533,7 @@ impl App {
                     .first()
                     .and_then(|r| {
                         let v = d.db.shown_value(d.db.table_of(*to)?.id, *r, *f, 1, None);
-                        Some(v.map_or(engine::NO_ACCESS_TEXT.into(), |v| v.to_text()))
+                        Some(v.map_or(tr(engine::NO_ACCESS_TEXT).into(), |v| v.to_text()))
                     })
                     .unwrap_or_default();
                 cell_text(ui, cell, &v, name, *f);

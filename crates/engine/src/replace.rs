@@ -285,6 +285,10 @@ pub fn replace_all(
     for &r in records {
         let mut changes: Vec<(u32, String)> = Vec::new();
         for &f in &fields {
+            // Not even whether a hidden value matched.
+            if !db.can_see(table, r, f) {
+                continue;
+            }
             let (new, k) = fr.replace_in(stored(db, table, r, f));
             if k > 0 && !db.refuse_edit(table, r, &[f]) {
                 n += k;
@@ -368,6 +372,10 @@ pub fn replace_field_contents(
     let mut n = 0;
     for (i, &r) in records.iter().enumerate() {
         if db.refuse_edit(table, r, &[field]) {
+            // FileMaker 26: 201 for a hidden record, the others changed.
+            if !db.can(crate::Action::View, table, Some(r)) {
+                db.access.denied = Some(crate::FIELD_DENIED);
+            }
             continue;
         }
         n += 1;

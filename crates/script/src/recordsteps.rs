@@ -48,7 +48,13 @@ impl Records for Recs<'_> {
             RecordOp::Edit => (Action::Edit, rec),
             RecordOp::Delete => (Action::Delete, rec),
         };
-        if self.host.db().can(a, table, rec) {
+        let db = self.host.db();
+        let may = match (op, rec) {
+            // With the related records that go with it.
+            (RecordOp::Delete, Some(r)) => !db.deletable(table, &[r]).is_empty(),
+            _ => db.can(a, table, rec),
+        };
+        if may {
             Ok(())
         } else {
             Err(engine::RECORD_DENIED as u16)
@@ -109,6 +115,9 @@ impl Records for Recs<'_> {
                 .table(table)
                 .and_then(|t| t.records.get(r))
                 .cloned();
+            if self.may(RecordOp::Edit).is_ok() {
+                self.host.db().hold(table, r);
+            }
             self.e.open.push((table, r, old));
         }
         Ok(0)
@@ -153,6 +162,7 @@ impl Records for Recs<'_> {
             self.drop_missing();
         }
         for (table, r, rec) in open {
+            self.host.db().release(table, r);
             if let Some(rec) = rec
                 && let Some(t) = self.host.db().tables.iter_mut().find(|t| t.id == table)
                 && let Some(x) = t.records.get_mut(r)

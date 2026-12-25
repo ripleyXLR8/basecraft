@@ -46,7 +46,9 @@ fn deletes_need_the_privilege() {
     ] {
         let mut h = viewer();
         let (_, o) = go(&mut h, vec![s.clone()]);
-        assert_eq!(o.last_error, 200, "{}", s.id);
+        // Truncate Table has its own code (FileMaker 26).
+        let code = if s.id == sid::TRUNCATE_TABLE { 9 } else { 200 };
+        assert_eq!(o.last_error, code, "{}", s.id);
         assert_eq!((h.db.tables[0].records.len(), h.win.found.len()), (4, 4));
     }
 }
@@ -96,6 +98,15 @@ fn go_to_layout_needs_access() {
     let (_, o) = go(&mut h, vec![s]);
     assert_eq!(o.last_error, engine::PRIVILEGES);
     assert_eq!((h.win.layout, &h.win.found[..]), (1, &[1, 2][..]));
+    // By its name it is not found (FileMaker 26).
+    let name = h.db.layouts[1].name.clone();
+    let dest = LayoutDest::NameByCalc(super::steps::calc(&h, &format!("\"{name}\"")));
+    let s = step(
+        id::GO_TO_LAYOUT,
+        StepParams::GoToLayout { dest, animation: 0 },
+    );
+    let (_, o) = go(&mut h, vec![s]);
+    assert_eq!((o.last_error, h.win.layout), (105, 1));
 }
 
 /// §2.2: a script with no access does not run, however it is started.
@@ -229,6 +240,115 @@ fn truncate_table_leaves_related_records() {
         let n = |t| h.db.table(t).unwrap().records.len();
         assert_eq!((n(clients), n(inv)), (0, if all { 0 } else { 2 }));
         assert!(h.win.found.is_empty());
+    }
+}
+
+/// The rights of a set on a table: all of them, `action` limited by `src`.
+fn limited(
+    db: &Database,
+    t: u32,
+    action: engine::Action,
+    src: &str,
+) -> fmp12::security::TableAccess {
+    let names = fmp12::calc::FileNames {
+        tables: db.tables.iter().map(engine::Table::schema).collect(),
+        occurrences: db.occurrences.clone(),
+        custom_functions: Vec::new(),
+    };
+    let mut a = security::TableAccess {
+        access: security::RecordAccess::ALL,
+        ..Default::default()
+    };
+    let level = match action {
+        engine::Action::View => &mut a.access.view,
+        engine::Action::Edit => &mut a.access.edit,
+        _ => &mut a.access.delete,
+    };
+    *level = security::Level::Limited;
+    a.limits[action as usize] = Some(security::limit(src, t, &names).unwrap());
+    a
+}
+
+/// FileMaker 26: a record whose cascade reaches one the account may not
+/// delete is not deleted, nor any of the related ones: 200.
+#[test]
+fn a_cascade_needs_every_records_privilege() {
+    for one in [false, true] {
+        for (s, left) in [
+            (records(id::DELETE_RECORD, false), 2),
+            // 🔸 Bob, with no invoice, goes.
+            (records(id::DELETE_ALL_RECORDS, false), 1),
+        ] {
+            let (mut h, [clients, _, _, inv]) = cascade_host();
+            let name = h.db.table(inv).unwrap().field_by_name("ClientName");
+            let name = name.unwrap().id;
+            h.db.set_values(inv, 1, &[(name, "mine".into())]);
+            let src = if one {
+                "Invoices::ClientName = \"mine\""
+            } else {
+                "0"
+            };
+            let a = limited(&h.db, inv, engine::Action::Delete, src);
+            h.db.access = access(|x| {
+                x.records = Some(security::RecordAccess::ALL);
+                x.tables.insert(inv, a);
+            });
+            let n = |h: &TestHost, t| h.db.table(t).unwrap().records.len();
+            let (_, o) = go(&mut h, vec![s.clone()]);
+            assert_eq!(o.last_error, 200, "{} {one}", s.id);
+            assert_eq!((n(&h, clients), n(&h, inv)), (left, 2), "{} {one}", s.id);
+            // The engine's own deletion too, where every caller passes.
+            assert!(h.db.remove_records(clients, &[0], true).is_empty());
+            // With the right on all of them they go.
+            h.db.access = access(|x| x.records = Some(security::RecordAccess::ALL));
+            h.win.current = 0;
+            let (_, o) = go(&mut h, vec![records(id::DELETE_RECORD, false)]);
+            assert_eq!((o.last_error, n(&h, inv)), (0, 0));
+        }
+    }
+}
+
+/// FileMaker 26: a limited edit right is judged on the committed record: an
+/// edit that ends it goes on until its commit.
+#[test]
+fn an_open_edit_keeps_its_right() {
+    let mut h = TestHost::new(PEOPLE);
+    let a = limited(&h.db, T, engine::Action::Edit, "People::Age < 40");
+    h.db.access = access(|s| {
+        s.tables.insert(T, a);
+    });
+    let edit = [set_field(AGE, "100"), set_field(NAME, "\"Eve\"")];
+    let (_, o) = go(&mut h, [&edit[..], &[plain(id::COMMIT)]].concat());
+    assert_eq!(o.last_error, 0);
+    assert_eq!(h.db.value(T, 0, NAME).to_text(), "Eve");
+    let (_, o) = go(&mut h, vec![set_field(NAME, "\"Zoe\"")]);
+    assert_eq!(o.last_error, 200, "committed");
+    // Reverted, the right is that of the record as it was.
+    h.win.current = 1;
+    let (_, o) = go(&mut h, vec![edit[0].clone(), plain(id::REVERT_RECORD)]);
+    assert_eq!(o.last_error, 0);
+    assert!(h.db.access.open.is_empty());
+    assert_eq!(h.db.value(T, 1, AGE).to_text(), "27");
+}
+
+/// FileMaker 26: a record the account may not view is neither edited,
+/// opened nor duplicated, even with the edit right.
+#[test]
+fn a_hidden_record_is_not_changed() {
+    for s in [
+        set_field(NAME, "\"Eve\""),
+        plain(sid::OPEN_RECORD),
+        plain(id::DUPLICATE_RECORD),
+    ] {
+        let mut h = TestHost::new(PEOPLE);
+        let a = limited(&h.db, T, engine::Action::View, "People::City ≠ \"Paris\"");
+        h.db.access = access(|x| {
+            x.tables.insert(T, a);
+        });
+        let (_, o) = go(&mut h, vec![s.clone()]);
+        assert_eq!(o.last_error, 200, "{}", s.id);
+        let t = &h.db.tables[0];
+        assert_eq!((t.records.len(), &*t.records[0].values[&NAME]), (4, "Ann"));
     }
 }
 

@@ -1103,6 +1103,8 @@ impl Run {
             e.session.last_error = code as u16;
         }
         e.elevate(self, host);
+        // Layout privileges are the user's, not the script's.
+        let through = host.db().access.layout.take();
         // The app may have moved to another record while the run waited.
         e.leave_open(host);
         if let Some(p) = self.pending.take() {
@@ -1111,6 +1113,7 @@ impl Run {
         let st = e.drive(self, host);
         // Between two runs the account's own privileges hold.
         host.db().access.elevated = false;
+        host.db().access.layout = through;
         let at = Engine::place(host);
         e.left.insert(host.window().id, at);
         st
@@ -2102,16 +2105,9 @@ impl Engine {
                 _ => Err(engine::RECORD_DENIED),
             };
         }
-        let may: Vec<usize> = records
-            .iter()
-            .copied()
-            .filter(|&r| db.can(engine::Action::Delete, table, Some(r)))
-            .collect();
-        self.remove_records(host, table, &may, cascade);
-        if may.len() < records.len() {
-            return Err(engine::RECORD_DENIED);
-        }
-        Ok(())
+        db.access.denied = None;
+        self.remove_records(host, table, records, cascade);
+        host.db().last_denied().map_or(Ok(()), Err)
     }
 
     /// Opens record `r` of `table` for editing in the front window: 301
@@ -2724,6 +2720,7 @@ impl Engine {
             None if self.auto_enter() => db.assign_serials(table, r, engine::When::Commit),
             None => {}
         }
+        db.release(table, r);
         self.last_visited = Some((table, r));
     }
 
@@ -3143,7 +3140,15 @@ impl Engine {
                     LayoutDest::NameByCalc(c) => {
                         let name = self.eval(host, frame, c)?.to_text();
                         let db = host.db();
-                        let all = db.layouts.iter().map(|l| (l.id, &l.name, l.is_layout()));
+                        // FileMaker 26: 105 for one with no access.
+                        let open = |l: &&fmp12::layouts::Layout| {
+                            db.layout_access(l.id) != fmp12::security::NO_ACCESS
+                        };
+                        let all = db
+                            .layouts
+                            .iter()
+                            .filter(open)
+                            .map(|l| (l.id, &l.name, l.is_layout()));
                         navsteps::layout_named(all, &name).unwrap_or(0)
                     }
                     LayoutDest::NumberByCalc(c) => {
@@ -3812,6 +3817,10 @@ impl Engine {
         select: bool,
     ) -> Result<(), u32> {
         let action = fmstore::undo::Action::Typing;
+        // Never over a value the account may edit but not see.
+        if !select && !Self::sees(host, f) {
+            return Err(engine::RECORD_DENIED);
+        }
         let old = self.field_value(host, f).unwrap_or_default();
         let len = u32::try_from(old.chars().count()).unwrap_or(u32::MAX);
         let w = host.window();
@@ -3914,6 +3923,7 @@ impl Engine {
             self.lock(host, tid, r).map_err(u32::from)?;
             // The record it was reached from stays open with it.
             let was = host.db().tables[ti].records[r].clone();
+            host.db().hold(tid, r);
             self.reopen(tid, r, was);
         } else {
             // REC-02 v1.2 J02–J06: relationships see it at once, even with

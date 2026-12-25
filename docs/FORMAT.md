@@ -562,7 +562,7 @@ and evaluate (the dialog shows `21|two|yes|two|x¶y`).
 
   *How it was confirmed (Nov 2026).* The algorithm was suggested by the
   public format notes of the OpenMaker project
-  (github.com/OpenMaker-Dev/openmaker, offline since December 2026, `docs/re/scripts.md`); no code or
+  (github.com/OpenMaker-Dev/openmaker, offline when checked in December 2026, `docs/re/scripts.md`); no code or
   text was taken from it, and we tested it on our own files only. It reproduces
   key 8 of all 66 installed starter templates (every language, including
   ja/ko/zh and de names stored in the long form) and of all 395 files in
@@ -2371,7 +2371,7 @@ file without one.
 
 *Sources.* The hash construction (pepper, decomposition, one PBKDF2
 iteration) and the shape of the digests were suggested by the public
-notes of the OpenMaker project (github.com/OpenMaker-Dev/openmaker, offline since December 2026,
+notes of the OpenMaker project (github.com/OpenMaker-Dev/openmaker, offline when checked in December 2026,
 `docs/re/local-files.md`, `network-protocol.md` §4.3–4.4); no code was
 taken from it. Every detail here was then checked on our own files and
 against FileMaker 26 as described.

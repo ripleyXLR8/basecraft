@@ -396,6 +396,22 @@ fn menu_commands_write_another_files_table() {
     assert_eq!(j.app().messages.len(), 1, "no alert");
     assert_eq!((found(&mut j), amounts(&other).len()), (4, 4));
     j.h.state_mut().messages.clear();
+
+    // Print…'s blank record: one page, no record added to either file.
+    let c = script_ui::PrintChoice {
+        records: script_ui::PrintRecords::Blank,
+        blank_style: 1,
+        ..Default::default()
+    };
+    j.h.state_mut().steps_ui.print_dialog = Some(c);
+    j.run(2);
+    assert!(j.click("OK"), "Print's OK");
+    let (path, _) = j.app().steps_ui.printed.clone().expect("a blank page");
+    let pdf = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let n = |k: &[u8]| pdf.windows(k.len()).filter(|w| *w == k).count();
+    assert_eq!(n(b"/Type /Page") - n(b"/Type /Pages"), 1);
+    assert_eq!((found(&mut j), amounts(&other).len()), (4, 4));
     assert_eq!(std::fs::read(&main).unwrap(), own, "Main was written");
     assert_eq!(j.db().tables.len(), 1);
     j.finish();

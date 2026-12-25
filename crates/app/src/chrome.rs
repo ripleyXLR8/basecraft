@@ -135,6 +135,13 @@ pub fn text(ui: &Ui, rect: Rect, s: &str, px: f32, color: Color32) -> Response {
     r
 }
 
+/// Names `r` for screen readers, as its caption does without the colon.
+pub fn named(r: Response, name: &str) -> Response {
+    let name = name.trim_end_matches([':', ' ', '\u{a0}']).to_owned();
+    r.ctx.accesskit_node_builder(r.id, |n| n.set_label(name));
+    r
+}
+
 /// A button over `rect`: `look`'s fill and 1 pt border, then `paint`
 /// with the ink colour. Lighter while hovered.
 pub fn button(
@@ -224,11 +231,12 @@ pub fn glass(p: &egui::Painter, r: Rect, color: Color32) {
 }
 
 /// A drop-down that looks like the chrome's pop-ups: `look` over `rect`,
-/// `current` and a ▾; the menu lists `items`. The index picked, if any.
+/// `current` and a ▾, named `name`; the menu lists `items`. The index
+/// picked, if any.
 pub fn popup(
     ui: &mut Ui,
     rect: Rect,
-    id: &str,
+    (id, name): (&str, &str),
     current: &str,
     look: Look,
     items: &[(usize, &str, bool)],
@@ -279,6 +287,7 @@ pub fn popup(
             }
         });
     crate::fonts::note(ui.ctx(), r.response.id, "Segoe UI", 11.0);
+    named(r.response, name);
     picked
 }
 

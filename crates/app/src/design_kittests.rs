@@ -2188,3 +2188,56 @@ fn tab_order_cancel_leaves_file() {
     let after = crate::saved_bytes(h.state().doc.as_ref().unwrap(), None).unwrap();
     assert!(before == after, "Annuler changed the file");
 }
+
+/// Every control of Layout mode that takes a click or the keyboard has a
+/// name for screen readers: the toolbars and the Inspector's four tabs,
+/// with nothing, each kind of object and two objects selected.
+#[test]
+fn layout_mode_controls_have_names() {
+    use design::Tool;
+    let mut h = layout_mode_fast();
+    let app = h.state_mut();
+    let (ds, d) = (app.designer.as_mut().unwrap(), app.doc.as_ref().unwrap());
+    ds.set_place(egui::pos2(300.0, 100.0));
+    ds.insert_new_text("Words".into(), 0);
+    for k in [4, 5, 7] {
+        ds.insert_shape(k);
+    }
+    for tool in [Tool::PopoverButton, Tool::ButtonBar, Tool::SlideControl] {
+        ds.insert_now(tool);
+    }
+    let rect = |top| fmp12::layouts::Bounds {
+        top,
+        left: 300.0,
+        bottom: top + 60.0,
+        right: 500.0,
+    };
+    let to = (ds.layout.table_occurrence & 0xFFF) as u32;
+    ds.insert_portal(d, rect(200.0), to, 2, &[]);
+    ds.insert_tab_control(rect(300.0), &["A".into(), "B".into()]);
+    h.run_steps(2);
+    let mut kinds = std::collections::BTreeSet::new();
+    let objects = &designer(&h).layout.objects;
+    let mut picks: Vec<Vec<u64>> = (objects.iter())
+        .filter(|o| kinds.insert(o.kind))
+        .map(|o| vec![o.id])
+        .collect();
+    picks.push(objects[..2].iter().map(|o| o.id).collect());
+    picks.push(vec![]);
+    assert!(kinds.len() > 9, "{kinds:?}");
+    let mut found = std::collections::BTreeSet::new();
+    for ids in picks {
+        let kind = |i: &u64| designer(&h).layout.objects.iter().find(|o| o.id == *i);
+        let what: Vec<u64> = ids.iter().filter_map(kind).map(|o| o.kind).collect();
+        for tab in ["Position", "Styles", "Appearance", "Data"] {
+            let ds = h.state_mut().designer.as_mut().unwrap();
+            ds.select(ids.clone());
+            h.run_steps(2);
+            h.get_by_label(crate::design::panes::t(tab)).click();
+            h.run_steps(3);
+            let bad = crate::ui_tests::unnamed(&h);
+            found.extend(bad.into_iter().map(|b| format!("{what:?} {tab}: {b}")));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}

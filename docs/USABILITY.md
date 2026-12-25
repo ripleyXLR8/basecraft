@@ -109,7 +109,7 @@ Bugs the journey found, fixed with it:
 | Merge fields, symbols, layout calculations | 🟡 | Insert menu; typing `<<Field>>` | every symbol (Other Symbol… lists the `Get` names), Merge Field…, Merge Variable and Layout Calculation… work, at the insertion point or in a new text object; merge fields typed by name work; Layout mode shows symbols by number; « Calcul »'s result type is not stored (🔸) |
 | Guides, Objects pane, format painter, object style copy | 🟡 | View › Objects, Rulers, Guides; Edit, Format menus | Objects pane works; guides dragged from the rulers are saved with the layout, View › Guides › Show Guides; Copy / Paste Object Style, Revert Style Changes and Format Painter (LAY-14); Snap to Guides and Dynamic Guides are on by default (LAY-14 v1.2); Dynamic Guides draws nothing (🔸) |
 | Undo and redo in Layout mode | ✅ | Edit › Undo / Redo | |
-| Page margins and page breaks in Layout mode | 🟡 | View › Page Breaks; Layouts › Layout Setup… › Printing | the printable width of the Print Setup page as a dotted line; no horizontal page lines; Page Margins greyed as in FileMaker (LAY-14) |
+| Page margins and page breaks in Layout mode | 🟡 | View › Page Breaks; Layouts › Layout Setup… › Printing | the printable width of the Print Setup page as a dotted line; no horizontal page lines (🔸 LAY-14); Page Margins greyed as in FileMaker (LAY-14) |
 | Several Inspectors, Accessibility Inspector | 🟡 | View › Inspectors › New Inspector, Accessibility Inspector | floating, in Layout mode, kept across restarts; one extra Inspector; the Accessibility Inspector's values are not stored |
 | Go to another mode from Layout mode | ✅ | View menu; Ctrl+B, Ctrl+F, Ctrl+U | Browse, Find and Preview, after the save question (APP-01 §2.3) |
 
@@ -209,7 +209,9 @@ Left (not bugs, or not fixed here):
 * Inserted objects (Graphic Object, Popover Button, Button Bar) all land at the same
   place when nothing was clicked: a user must move each before inserting the next.
 * About BaseCraft has no close button (Escape or a click outside closes it).
-* The colour swatches of « Color » (Other Color…) have no accessible names.
+* ~~The colour swatches of « Color » (Other Color…) have no accessible names~~ fixed: the
+  swatches, colour field and number boxes are named, and so are the controls of the
+  Inspector (each kind of object, four tabs) and the Layout-mode toolbars.
 * In the real application, the buttons of dialogs in their own OS window were not
   found through UI Automation (their AccessKit tree); the main window's were.
 

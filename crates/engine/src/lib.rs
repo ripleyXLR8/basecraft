@@ -1908,6 +1908,20 @@ impl Database {
         self.new_record_with(table, true)
     }
 
+    /// A copy with one more, empty record in `table` (no auto-enter), which
+    /// may be another file's; and that record.
+    pub fn with_blank_record(&self, table: u32) -> Option<(Self, usize)> {
+        let mut db = self.clone();
+        let holder = match fmp12::graph::external_source(table) {
+            Some(s) => std::sync::Arc::make_mut(db.external.get_mut(&s)?.as_mut().ok()?),
+            None => &mut db,
+        };
+        let r = (holder.tables.iter_mut())
+            .find(|t| t.id == table)?
+            .new_record();
+        Some((db, r))
+    }
+
     /// New record; `auto` = false skips auto-enter, lookups and stamps
     /// (Open Transaction [Skip auto-enter options]). Privileges still apply.
     pub fn new_record_with(&mut self, table: u32, auto: bool) -> Option<usize> {

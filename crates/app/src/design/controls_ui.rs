@@ -1409,9 +1409,14 @@ impl Designer {
                     .entry((sc, "dot_size"))
                     .or_insert_with(|| format!("{}", size.round()));
                 let mut typed = buf.clone();
-                let changed =
-                    wpf::text_box(ui, at(org, [21.0, 122.0, 49.0, 25.0]), &mut typed, "", dots)
-                        .changed();
+                let changed = wpf::text_box(
+                    ui,
+                    at(org, [21.0, 122.0, 49.0, 25.0]),
+                    &mut typed,
+                    crate::tr("Navigation dot size"),
+                    dots,
+                )
+                .changed();
                 *buf = typed.clone();
                 let mut new = changed.then(|| typed.trim().parse::<f32>().ok()).flatten();
                 for (name, y, h, step, up) in [

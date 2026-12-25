@@ -331,8 +331,8 @@ pages, run it on XWayland: `env -u WAYLAND_DISPLAY basecraft`.
 so tools and AI agents can read the results directly. Nothing is written to disk unless
 you pass `-o <out.fmp12>` or `--in-place`; without them, writes are dry runs.
 `--in-place` writes the file it opened as FileMaker does: only the pages that
-changed, in place (like FileMaker, with no journal: a crash in the middle of a
-write can leave it half written). `--whole-file` writes it as a whole new file
+changed, in place (a `.basecraft-journal` file stands next to it during the
+write, so that a crash is undone at the next opening). `--whole-file` writes it as a whole new file
 instead. A file left open by a crash is checked when opened (lines appended to
 `Recuperer.log` next to it) and refused when the check finds damage: use
 `recover`. The app saves in place too; `in_place_saves=false` in its settings

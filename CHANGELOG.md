@@ -144,6 +144,7 @@ Measured state (counts asserted by tests, see the linked pages):
 
 ### Fixed
 
+- A crash in the middle of a save no longer leaves a file half written: the next opening in BaseCraft gives the state before or after that save. A `.basecraft-journal` file stands next to the database while it is being written.
 - Accounts and privileges are enforced on every path that changes or gives out data: deletions, imports, Replace, Relookup, exports, PDF, Table view, value lists, Data API step, `basecraft-cli`, Layout mode, Script Workspace and Save a Copy as XML. Read-only accounts can write global fields.
 - Large files: List, Table, Form and Preview, finds and sorts on related fields, update imports, exports with summaries and deletions no longer read the whole table again for each record. Summary fields show their value on layouts.
 - Entry: typing after Tab or New Record no longer goes into another record in List view and portals; shortcuts end the field first; sorting keeps the current record; portals with a scroll bar scroll; Omit Multiple refuses a number too large. Portal lines are validated, committed and reverted with their record. Revert Record removes a new record.

@@ -7,7 +7,7 @@
 //! field, the character set in bytes 22–23.
 
 use fmstore::runtime::datasteps;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use super::*;
 use crate::files::{CONFIRM, FILE_MISSING, decode_path_list};
@@ -535,16 +535,18 @@ impl Engine {
             let v = v.trim();
             !v.is_empty() && v.parse::<u32>().is_err()
         });
+        let at: HashMap<u32, usize> = records.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
+        let mut listed = HashSet::new();
         for id in ids {
-            match records.iter().position(|r| r.id == id) {
-                Some(i) if !found.contains(&i) => found.push(i),
+            match at.get(&id) {
+                Some(&i) if listed.insert(i) => found.push(i),
                 Some(_) => {}
                 None => missing = true,
             }
         }
         let w = host.window();
         w.mode = Mode::Browse;
-        w.found = found;
+        w.found = found.into();
         w.current = 0;
         w.sorted = false;
         w.sort.clear();

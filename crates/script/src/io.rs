@@ -616,7 +616,7 @@ impl Engine {
             ..opts
         };
         let found = if tid == table {
-            host.window().found.clone()
+            host.window().found.to_vec()
         } else {
             Vec::new()
         };
@@ -627,7 +627,7 @@ impl Engine {
             .map_err(|_| error::UNAVAILABLE)?;
         if tid == table {
             let w = host.window();
-            w.found = rep.found;
+            w.found = rep.found.into();
             w.current = 0;
             w.sorted = false;
             w.sort.clear();

@@ -272,7 +272,7 @@ impl App {
             script::Mode::Browse => Mode::Browse,
         });
         if let Some(t) = self.table() {
-            self.found.insert(t, window.found);
+            self.found.insert(t, window.found.into_inner());
             self.current.insert(t, window.current);
             self.sorted.insert(t, window.sorted);
         }

@@ -434,7 +434,7 @@ impl Engine {
                         all,
                     ));
                 }
-                delete_records(host, table, &all);
+                crate::drop_records(host, table, &all);
                 Ok(Flow::Next)
             })(),
             // With a stored file and no dialog they run as stored.
@@ -786,7 +786,7 @@ impl Engine {
                 let rows: Vec<usize> = if s.arg == 2 {
                     w.record().into_iter().collect()
                 } else {
-                    w.found.clone()
+                    w.found.to_vec()
                 };
                 let ids: Vec<u32> = rows
                     .iter()
@@ -1215,7 +1215,7 @@ impl Engine {
             .map_or((0, (1, 1)), |p| ((p.0 & 0xFFF) as u32, (p.1, p.2)));
         // A portal on the layout's own occurrence lists the found set.
         let related = match rec {
-            Some(_) if pto == to => w.found.clone(),
+            Some(_) if pto == to => w.found.to_vec(),
             Some(r) => db.related(to, r, pto),
             None => Vec::new(),
         };
@@ -1302,7 +1302,7 @@ impl Engine {
         let db = host.db();
         let match_all = s.options & bit::MATCH_ALL != 0;
         let from: Vec<usize> = if match_all {
-            w.found.clone()
+            w.found.to_vec()
         } else {
             rec.into_iter().collect()
         };
@@ -1329,7 +1329,7 @@ impl Engine {
         let show_only = s.options & bit::ONLY_RELATED != 0;
         let w = host.window();
         if let Some(set) = navsteps::related_set(&w.found, related, &chosen, show_only) {
-            w.found = set;
+            w.found = set.into();
             w.sorted = false;
             w.sort.clear();
         }
@@ -1422,7 +1422,7 @@ impl Engine {
     fn copy_records(&mut self, host: &mut dyn Host, all: bool) -> Result<Flow, u32> {
         let (_, to, rec) = Self::context(host);
         let records = if all {
-            host.window().found.clone()
+            host.window().found.to_vec()
         } else {
             vec![rec.ok_or(error::RECORD_MISSING)?]
         };
@@ -1525,7 +1525,7 @@ impl Engine {
                 return Err(u32::from(e.code()));
             }
         };
-        w.found = hits;
+        w.found = hits.into();
         w.current = 0;
         w.sorted = false;
         w.sort.clear();

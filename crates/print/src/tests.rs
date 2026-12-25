@@ -134,6 +134,7 @@ fn db(rows: &[(&str, &str, &str)]) -> Database {
         windows: Default::default(),
         external_lists: Default::default(),
         external: Default::default(),
+        joins: Default::default(),
         layouts: vec![layout],
         themes: vec![],
         value_lists: vec![],
@@ -553,7 +554,7 @@ fn running_totals_in_bodies_and_sub_summaries() {
             .filter(|b| layout.parts[b.part].kind == kind)
             .map(|b| {
                 let f = (0x104000 | T as u64, TOTAL as u64, 1);
-                field_text(&db, layout, &found, &sort, b, f)
+                field_text(&db, layout, &found, &sort, b, f, &Default::default())
             })
             .collect()
     };
@@ -575,6 +576,7 @@ fn running_totals_in_bodies_and_sub_summaries() {
                 &[],
                 b,
                 (0x104000 | T as u64, TOTAL as u64, 1),
+                &Default::default(),
             )
         })
         .collect();

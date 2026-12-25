@@ -699,7 +699,7 @@ impl App {
     }
 
     /// Record ids of every found set, to rebuild them after deletions.
-    fn found_ids(&self) -> BTreeMap<u32, Vec<u32>> {
+    pub(crate) fn found_ids(&self) -> BTreeMap<u32, Vec<u32>> {
         let Some(d) = self.doc.as_ref() else {
             return BTreeMap::new();
         };
@@ -717,7 +717,7 @@ impl App {
             .collect()
     }
 
-    fn restore_found(&mut self, ids: BTreeMap<u32, Vec<u32>>) {
+    pub(crate) fn restore_found(&mut self, ids: BTreeMap<u32, Vec<u32>>) {
         let Some(d) = self.doc.as_ref() else { return };
         for (t, list) in ids {
             let Some(tbl) = d.db.table(t) else { continue };
@@ -736,25 +736,13 @@ impl App {
 
     /// Deletes records (indexes into the current table) and the related
     /// records their relationships delete; found sets keep the rest.
-    fn delete_records(&mut self, records: &[usize]) {
+    pub(crate) fn delete_records(&mut self, records: &[usize]) {
         let Some(t) = self.table() else { return };
         let ids = self.found_ids();
         // OnWindowTransaction reads the records before they go.
         self.window_transaction("Deleted", t, records);
         let Some(d) = self.doc.as_mut() else { return };
-        let Some(tbl) = d.db.table(t) else { return };
-        let rids: Vec<u32> = records
-            .iter()
-            .filter_map(|&r| tbl.records.get(r).map(|x| x.id))
-            .collect();
-        for id in rids {
-            if let Some(i) =
-                d.db.table(t)
-                    .and_then(|x| x.records.iter().position(|r| r.id == id))
-            {
-                d.db.delete_record(t, i);
-            }
-        }
+        d.db.delete_records(t, records);
         self.editing = None;
         self.created = None;
         self.restore_found(ids);

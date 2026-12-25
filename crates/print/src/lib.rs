@@ -294,9 +294,18 @@ pub fn paginate(
     };
     // PRN-01 v1.7 (PR14): the text lines of a part being cut, as drawn
     // (`text_lines`); looked up only when a cut is made.
+    let sums = engine::Summaries::default();
     let lines = |placed: &Placed| {
         locate(placed, &[]).map_or_else(Vec::new, |(part, record, group)| {
-            text_lines(db, layout, found, &sort_fields, paper, part, record, group)
+            text_lines(
+                db,
+                layout,
+                (found, &sort_fields, &sums),
+                paper,
+                part,
+                record,
+                group,
+            )
         })
     };
     let pages = engine::paginate(db, table, found, &keys, &parts, &setup, &lines);
@@ -409,7 +418,7 @@ pub fn printed<'a>(
 
 /// Text field object `field` (occurrence, field, repetition) shows on
 /// `band` of the pages of `found` sorted by `sort` (summary fields over
-/// the band's records).
+/// the band's records, kept in `sums`).
 pub fn field_text(
     db: &Database,
     layout: &Layout,
@@ -417,6 +426,7 @@ pub fn field_text(
     sort: &[(u32, Order)],
     band: &Band,
     field: (u64, u64, u64),
+    sums: &engine::Summaries,
 ) -> String {
     let sort: Vec<u32> = sort.iter().map(|(f, _)| *f).collect();
     let ctx = Ctx {
@@ -425,6 +435,7 @@ pub fn field_text(
         theme: None,
         found,
         sort: &sort,
+        sums,
         placeholders: false,
     };
     let group = found.get(band.group.clone()).unwrap_or_default();
@@ -443,6 +454,7 @@ struct Ctx<'a> {
     found: &'a [usize],
     /// Sort fields of the found set, in order.
     sort: &'a [u32],
+    sums: &'a engine::Summaries,
     /// PRN-02 v1.6 §2.1a: empty fields draw their placeholder text.
     placeholders: bool,
 }
@@ -520,10 +532,11 @@ impl Ctx<'_> {
             return Some(match record {
                 // Running summaries and fractions show the record's own value.
                 Some(r) if to == from && body => {
-                    engine::summary_at(self.db, t.id, fid, r, self.found, self.sort)
+                    self.sums.at(self.db, (t.id, fid), r, self.found, self.sort)
                 }
                 _ if to == from => {
-                    engine::summarize_sorted(self.db, t.id, fid, group, self.found, self.sort)
+                    self.sums
+                        .over(self.db, (t.id, fid), group, self.found, self.sort)
                 }
                 _ => {
                     let set = record.map_or_else(Vec::new, |r| self.db.related(from, r, to));
@@ -1596,12 +1609,14 @@ fn drawn(
         }
     }
     let sort_fields: Vec<u32> = sort.iter().map(|(f, _)| *f).collect();
+    let sums = engine::Summaries::default();
     let ctx = Ctx {
         db,
         layout,
         theme: db.themes.iter().find(|t| t.number == layout.theme),
         found,
         sort: &sort_fields,
+        sums: &sums,
         placeholders: print.appearance == Appearance::Placeholder,
     };
     let looks: Vec<Look> = layout
@@ -1657,7 +1672,7 @@ fn draw_band(
     let (db, layout, found) = (ctx.db, ctx.layout, ctx.found);
     let [mt, _, _, ml] = paper.margins;
     let p = &layout.parts[band.part];
-    let group: Vec<usize> = found[band.group.clone()].to_vec();
+    let group = &found[band.group.clone()];
     let body = p.kind == part::BODY;
     // PRN-01 v1.6 §2.7 (PR13): a cut band draws the whole part
     // moved up by `from`, in a group clipped to the piece (its
@@ -1686,10 +1701,7 @@ fn draw_band(
             let b = layout.absolute(o);
             band.meets(p, b.top, b.bottom) && !ctx.skipped(o)
         }),
-        |o| {
-            o.field
-                .map(|f| ctx.field_text(f, band.record, &group, body))
-        },
+        |o| o.field.map(|f| ctx.field_text(f, band.record, group, body)),
         |o, s| {
             let lk = layout
                 .objects
@@ -1728,7 +1740,7 @@ fn draw_band(
         let from = out.shape_count();
         let ur = bounds(r).unrotated(tenths);
         let fr = (ur.left, ur.top, ur.right - ur.left, ur.bottom - ur.top);
-        draw(out, ctx, o, lk, fr, band.record, &group, body);
+        draw(out, ctx, o, lk, fr, band.record, group, body);
         if o.kind == 9 {
             portal(out, ctx, o, looks, fr, band.record);
         }
@@ -1744,12 +1756,10 @@ fn draw_band(
 /// PRN-01 v1.7 (PR14): the text lines (top, bottom), from the part's top,
 /// of layout part `part` showing `record`, laid out as [`pdf`] draws them
 /// (one line per `\r` / `\n`, `LEADING` × size tall); charts left out.
-#[allow(clippy::too_many_arguments)]
 fn text_lines(
     db: &Database,
     layout: &Layout,
-    found: &[usize],
-    sort: &[u32],
+    (found, sort, sums): (&[usize], &[u32], &engine::Summaries),
     paper: &Paper,
     part: usize,
     record: Option<usize>,
@@ -1764,6 +1774,7 @@ fn text_lines(
         theme: db.themes.iter().find(|t| t.number == layout.theme),
         found,
         sort,
+        sums,
         placeholders: false,
     };
     let looks: Vec<Look> = layout

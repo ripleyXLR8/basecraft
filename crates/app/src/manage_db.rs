@@ -441,7 +441,8 @@ fn schema_db(db: &mut Database) -> Database {
                 id: r.id,
                 ..Default::default()
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         t.records = records;
         t.containers = containers;
     }

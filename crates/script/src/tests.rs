@@ -222,6 +222,7 @@ fn db(people: &[(&str, &str, &str)]) -> Database {
         windows: Default::default(),
         external_lists: Default::default(),
         external: Default::default(),
+        joins: Default::default(),
         layouts: vec![layout(1, "People"), layout(2, "People List")],
         themes: vec![],
         accounts: vec![],
@@ -1509,6 +1510,7 @@ fn perf_script_loop() {
 
 mod datafiles;
 mod front;
+mod large;
 #[cfg(not(target_arch = "wasm32"))]
 mod net;
 mod rec07;

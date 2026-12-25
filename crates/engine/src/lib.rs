@@ -12,12 +12,16 @@ mod find;
 pub mod format;
 mod host;
 pub mod import;
+mod joins;
+#[cfg(test)]
+mod large_tests;
 pub mod odbc;
 pub mod replace;
 mod stored;
 pub mod summary;
+mod tracked;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use calc::Value;
 use fmp12::schema::{DataType, FieldKind};
@@ -32,8 +36,11 @@ pub use find::{
 pub use fmfind;
 pub use fmp12::containers::Stored;
 pub use fmp12::schema::{rep_key, split_rep_key};
+pub use joins::JoinIndexes;
+use joins::joins;
 pub use stored::{FROM_FILE, Recalc};
-pub use summary::{groups, paginate, summarize, summarize_sorted, summary_at};
+pub use summary::{Summaries, groups, paginate, summarize, summarize_sorted, summary_at};
+pub use tracked::{Tracked, work};
 
 #[derive(Debug, Clone)]
 pub struct Field {
@@ -95,20 +102,49 @@ pub struct Table {
     pub id: u32,
     pub name: String,
     pub fields: Vec<Field>,
-    pub records: Vec<Record>,
+    pub records: Tracked<Vec<Record>>,
     /// Container data by store id (FORMAT.md §13, "Containers").
     pub containers: BTreeMap<u32, Stored>,
     /// Values of the global fields, by value key (`rep_key`): one per
     /// table, whatever the record (FORMAT.md §13, "Global fields").
-    pub globals: BTreeMap<u32, String>,
+    pub globals: Tracked<BTreeMap<u32, String>>,
     /// REC-02 v1.1/v1.2 §2.2: a global being typed or pasted into in the
     /// app, by value key: the value relationships keep using until the
     /// field is exited (the app sets and clears it; a script's Set Field
     /// is seen at once).
-    pub held_globals: BTreeMap<u32, String>,
+    pub held_globals: Tracked<BTreeMap<u32, String>>,
     /// APP-11: style runs of the global values, as [`Record::styles`].
     pub global_styles: BTreeMap<u32, Styled>,
     next_record_id: u32,
+}
+
+/// [`Database::known`]: by unique or existing-value field, how many records
+/// hold each value; by value list, its items. In lower case (ASCII).
+#[derive(Default)]
+pub(crate) struct Known {
+    values: HashMap<u32, HashMap<String, usize>>,
+    lists: HashMap<u32, HashSet<String>>,
+}
+
+impl Known {
+    /// A record's values went from `old` to `new` (none: no record).
+    pub(crate) fn moved(
+        &mut self,
+        old: Option<&BTreeMap<u32, String>>,
+        new: Option<&BTreeMap<u32, String>>,
+    ) {
+        for (f, n) in &mut self.values {
+            if let Some(c) = old
+                .and_then(|v| v.get(f))
+                .and_then(|s| n.get_mut(&s.to_ascii_lowercase()))
+            {
+                *c = c.saturating_sub(1);
+            }
+            if let Some(s) = new.and_then(|v| v.get(f)) {
+                *n.entry(s.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+    }
 }
 
 /// Table `table`'s global values (REC-02 §2.1, `t/08`, read by
@@ -231,6 +267,22 @@ impl Table {
         }
     }
 
+    /// [`Self::raw_mut`] for an editor drawn on every frame: the table
+    /// counts as unchanged until [`Self::changed`] says the text did.
+    pub fn raw_edit(&mut self, record: usize, key: u32) -> Option<&mut String> {
+        if self.is_global(key) {
+            return Some(self.globals.quiet().entry(key).or_default());
+        }
+        let r = self.records.quiet().get_mut(record)?;
+        Some(r.values.entry(key).or_default())
+    }
+
+    /// Gives the records and globals new stamps ([`Tracked`]).
+    pub fn changed(&mut self) {
+        self.records.changed();
+        self.globals.changed();
+    }
+
     /// The stored text to edit in place (created empty).
     pub fn raw_mut(&mut self, record: usize, key: u32) -> Option<&mut String> {
         if self.is_global(key) {
@@ -245,10 +297,10 @@ impl Table {
             id,
             name: name.to_string(),
             fields,
-            records: Vec::new(),
+            records: Tracked::default(),
             containers: BTreeMap::new(),
-            globals: BTreeMap::new(),
-            held_globals: BTreeMap::new(),
+            globals: Tracked::default(),
+            held_globals: Tracked::default(),
             global_styles: BTreeMap::new(),
             next_record_id: 0,
         }
@@ -327,6 +379,8 @@ pub struct Database {
     /// The other files whose tables this file's occurrences show, set by
     /// the application ([`Database::attach_external`]).
     pub external: ExternalFiles,
+    /// Match field indexes, built as relationships are followed.
+    pub joins: JoinIndexes,
 }
 
 /// SCH-05 v1.4 (X13): this file's name and every open file's windows as
@@ -708,14 +762,14 @@ impl Database {
                 // FileMaker never reuses the id of a deleted record.
                 next_record_id: records.iter().map(|r| r.id).fold(last, u32::max),
                 fields,
-                records,
+                records: records.into(),
                 containers: if skip {
                     BTreeMap::new()
                 } else {
                     fmp12::containers::read(file, t.id)?
                 },
-                globals: globals.0,
-                held_globals: BTreeMap::new(),
+                globals: globals.0.into(),
+                held_globals: Tracked::default(),
                 global_styles: globals.1,
             });
         }
@@ -738,6 +792,7 @@ impl Database {
             windows: Windows::default(),
             external_lists: Default::default(),
             external: Default::default(),
+            joins: Default::default(),
             tables,
             relationships: fmp12::graph::relationships(file)?,
             layouts: fmp12::layouts::layouts(file)?,
@@ -872,7 +927,8 @@ impl Database {
             t.globals = globals
                 .into_iter()
                 .filter(|(k, _)| t.is_global(*k))
-                .collect();
+                .collect::<BTreeMap<_, _>>()
+                .into();
             // Serial next values advanced in memory (REC-06 §2.2) stay,
             // unless the edit set the field's next value itself.
             let mut before_fields = None;
@@ -1409,6 +1465,27 @@ impl Database {
         })
     }
 
+    /// Changes whenever a record or a global of a table does, the other
+    /// files' tables included ([`Tracked`]);
+    /// the same as before means the same data.
+    pub fn data_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for t in &self.tables {
+            (
+                t.id,
+                t.records.stamp(),
+                t.globals.stamp(),
+                t.held_globals.stamp(),
+            )
+                .hash(&mut h);
+        }
+        for d in self.external.values().flatten() {
+            d.data_stamp().hash(&mut h);
+        }
+        h.finish()
+    }
+
     /// Base table of a table occurrence; none for an occurrence of
     /// another file's table (SCH-04 §2.5) while that file is not open.
     pub fn table_of(&self, to: u32) -> Option<&Table> {
@@ -1446,6 +1523,7 @@ impl Database {
         rep: u32,
         found: Option<FoundSet>,
     ) -> Value {
+        work::read();
         // Another file's field is that file's to evaluate, as the account
         // logged in there.
         if let Some(db) = self.foreign(table) {
@@ -2208,31 +2286,30 @@ impl Database {
         best.map(|(_, j)| self.stored(tb.id, j, field))
     }
 
-    /// Deletes record `record` of `table` and, as FileMaker does, the
-    /// records related through relationships set to delete them (and so
-    /// on). Returns the deleted records as (table, record id).
+    /// [`Self::delete_records`] for one record.
     pub fn delete_record(&mut self, table: u32, record: usize) -> Vec<(u32, u32)> {
-        let Some(id) = self
-            .table(table)
-            .and_then(|t| t.records.get(record))
-            .map(|r| r.id)
-        else {
-            return Vec::new();
-        };
-        if !self.can(Action::Delete, table, Some(record)) {
-            self.access.denied = Some(RECORD_DENIED);
-            return Vec::new();
+        self.delete_records(table, &[record])
+    }
+
+    /// Deletes `records` of `table` and, as FileMaker does, the records
+    /// related through relationships set to delete them (and so on). One
+    /// the account may not delete stays. Returns the deleted records as
+    /// (table, record id).
+    pub fn delete_records(&mut self, table: u32, records: &[usize]) -> Vec<(u32, u32)> {
+        let n = self.table(table).map_or(0, |t| t.records.len());
+        let mut gone: Vec<(u32, usize)> = Vec::new();
+        for &r in records.iter().filter(|&&r| r < n) {
+            if self.can(Action::Delete, table, Some(r)) {
+                gone.push((table, r));
+            } else {
+                self.access.denied = Some(RECORD_DENIED);
+            }
         }
-        let mut gone: Vec<(u32, u32)> = vec![(table, id)];
+        let mut seen: HashSet<(u32, usize)> = HashSet::new();
+        gone.retain(|x| seen.insert(*x));
         let mut i = 0;
-        while let Some(&(t, rid)) = gone.get(i) {
+        while let Some(&(t, idx)) = gone.get(i) {
             i += 1;
-            let Some(idx) = self
-                .table(t)
-                .and_then(|x| x.records.iter().position(|r| r.id == rid))
-            else {
-                continue;
-            };
             for rel in &self.relationships {
                 for (a, b, delete) in [
                     (rel.left, rel.right, rel.right_cascade_delete()),
@@ -2246,18 +2323,26 @@ impl Database {
                         continue;
                     };
                     for j in self.hop(a, &[idx], b, rel) {
-                        let k = (tb.id, tb.records[j].id);
-                        if !gone.contains(&k) {
-                            gone.push(k);
+                        if seen.insert((tb.id, j)) {
+                            gone.push((tb.id, j));
                         }
                     }
                 }
             }
         }
-        for t in self.tables.iter_mut() {
-            t.records.retain(|r| !gone.contains(&(t.id, r.id)));
+        let ids = gone
+            .iter()
+            .filter_map(|&(t, r)| Some((t, self.table(t)?.records.get(r)?.id)))
+            .collect();
+        let tables: BTreeSet<u32> = gone.iter().map(|x| x.0).collect();
+        for t in self.tables.iter_mut().filter(|t| tables.contains(&t.id)) {
+            let mut r = 0;
+            t.records.retain(|_| {
+                r += 1;
+                !seen.contains(&(t.id, r - 1))
+            });
         }
-        gone
+        ids
     }
 
     /// REC-06 §2.1, with `fmstore`'s rule ([`fmstore::records::serials`]):
@@ -2385,7 +2470,7 @@ impl Database {
     /// Checks a record against its fields' validation options, as FileMaker
     /// does when the record is committed. Returns the failing fields.
     pub fn validate(&self, table: u32, record: usize) -> Vec<Invalid> {
-        self.validate_with(table, record, true)
+        self.validate_with(table, record, true, None)
     }
 
     /// [`Database::validate`] for a record a script changed (Set Field…,
@@ -2394,10 +2479,56 @@ impl Database {
     /// are checked on data entry only (whatever "validate always" says).
     /// The first failing field (by field id) is the error FileMaker reports.
     pub fn validate_script(&self, table: u32, record: usize) -> Vec<Invalid> {
-        self.validate_with(table, record, false)
+        self.validate_with(table, record, false, None)
     }
 
-    fn validate_with(&self, table: u32, record: usize, entry: bool) -> Vec<Invalid> {
+    /// [`Database::validate`] with [`Database::known`] kept up to date.
+    pub(crate) fn validate_known(&self, table: u32, record: usize, k: &Known) -> Vec<Invalid> {
+        self.validate_with(table, record, true, Some(k))
+    }
+
+    /// What validating many records of `table` one after the other needs,
+    /// read once.
+    pub(crate) fn known(&self, table: u32) -> Known {
+        use fmp12::valuelists::Source;
+        let mut k = Known::default();
+        let Some(t) = self.table(table) else {
+            return k;
+        };
+        for f in t.fields.iter().filter(|f| f.kind == FieldKind::Normal) {
+            let v = f.def.validation();
+            if v.unique || v.existing {
+                let n = k.values.entry(f.id).or_default();
+                for s in t.records.iter().filter_map(|r| r.values.get(&f.id)) {
+                    *n.entry(s.to_ascii_lowercase()).or_default() += 1;
+                }
+            }
+            // ponytail: a list of this very table's values follows the
+            // records written, so it is read again for each.
+            let fixed = |id: &u32| {
+                let of = self.value_lists.iter().find(|l| l.id == *id);
+                of.is_some_and(|l| match &l.source {
+                    Source::Custom(_) | Source::External { .. } => true,
+                    Source::Field { to, .. } => self.table_of(*to).is_some_and(|x| x.id != table),
+                    _ => false,
+                })
+            };
+            if let Some(vl) = f.def.validation_value_list().filter(fixed) {
+                let items = self.value_list_values(vl);
+                let lower = items.iter().map(|s| s.to_ascii_lowercase()).collect();
+                k.lists.insert(vl, lower);
+            }
+        }
+        k
+    }
+
+    fn validate_with(
+        &self,
+        table: u32,
+        record: usize,
+        entry: bool,
+        known: Option<&Known>,
+    ) -> Vec<Invalid> {
         let Some(t) = self.table(table) else {
             return Vec::new();
         };
@@ -2409,7 +2540,7 @@ impl Database {
             let v = f.def.validation();
             let raw = t.records.get(record).and_then(|r| r.values.get(&f.id));
             let text = raw.map_or("", |s| s.as_str());
-            if let Some(rule) = self.failed_rule(t, f, record, text, entry) {
+            if let Some(rule) = self.failed_rule(t, f, record, text, entry, known) {
                 out.push(Invalid {
                     field: f.id,
                     rule,
@@ -2434,6 +2565,7 @@ impl Database {
         record: usize,
         text: &str,
         entry: bool,
+        known: Option<&Known>,
     ) -> Option<Rule> {
         let v = f.def.validation();
         let typed = typed_in(text, f.data_type, &self.locale);
@@ -2443,80 +2575,78 @@ impl Database {
                 .get(&f.id)
                 .is_some_and(|x| x.eq_ignore_ascii_case(text))
         };
-        let others = || t.records.iter().enumerate().filter(|(i, _)| *i != record);
+        // Whether another record holds the value (this one does).
+        let elsewhere = || match known.and_then(|k| k.values.get(&f.id)) {
+            Some(n) => n.get(&text.to_ascii_lowercase()).is_some_and(|n| *n > 1),
+            None => {
+                let mut others = t.records.iter().enumerate().filter(|(i, _)| *i != record);
+                others.any(|(_, o)| {
+                    work::read();
+                    same(o)
+                })
+            }
+        };
         let in_range = |(lo, hi): &(String, String)| {
             // Typed values compare by type, text fields as text.
             let bound = |s: &str| typed_in(s, f.data_type, &self.locale);
             calc::eval::compare(&typed, &bound(lo)).is_ge()
                 && calc::eval::compare(&typed, &bound(hi)).is_le()
         };
-        let checks: [(bool, Rule); 10] = [
-            (
-                v.strict_numeric && calc::value::text_to_num(text).is_none(),
-                Rule::Numeric,
-            ),
-            (
-                v.strict_four_digit_year && !four_digit_date(text, &typed),
-                Rule::Date,
-            ),
-            (
+        // In turn: a rule reading the whole table is not looked at when an
+        // earlier one fails, nor on an empty value (FileMaker 26).
+        let fails = |rule: Rule| match rule {
+            Rule::NotEmpty => v.not_empty && !set,
+            _ if !set => false,
+            Rule::Numeric => v.strict_numeric && calc::value::text_to_num(text).is_none(),
+            Rule::Date => v.strict_four_digit_year && !four_digit_date(text, &typed),
+            Rule::Time => {
                 v.strict_time
                     && !match &typed {
                         Value::Time(s) => time_of_day(s),
                         _ => calc::value::parse_time(text).is_some_and(|s| time_of_day(&s)),
-                    },
-                Rule::Time,
-            ),
-            (v.not_empty && !set, Rule::NotEmpty),
-            (v.unique && others().any(|(_, o)| same(o)), Rule::Unique),
-            (
-                v.existing && !others().any(|(_, o)| same(o)),
-                Rule::Existing,
-            ),
-            (
-                f.def.validation_value_list().is_some_and(|vl| {
-                    !self
+                    }
+            }
+            Rule::Unique => v.unique && elsewhere(),
+            Rule::Existing => v.existing && !elsewhere(),
+            Rule::ValueList => f.def.validation_value_list().is_some_and(|vl| {
+                match known.and_then(|k| k.lists.get(&vl)) {
+                    Some(items) => !items.contains(&text.to_ascii_lowercase()),
+                    None => !self
                         .value_list_values(vl)
                         .iter()
-                        .any(|x| x.eq_ignore_ascii_case(text))
-                }),
-                Rule::ValueList,
-            ),
-            (f.range.as_ref().is_some_and(|r| !in_range(r)), Rule::Range),
-            (false, Rule::Calculation),
-            (
-                f.def
-                    .max_size()
-                    .is_some_and(|n| text.chars().count() > n as usize),
-                Rule::MaxChars,
-            ),
-        ];
-        for (failed, rule) in checks {
-            if !entry && matches!(rule, Rule::ValueList | Rule::Range | Rule::MaxChars) {
-                continue;
-            }
-            let failed = match rule {
-                // Only evaluated when the earlier rules pass, and not on an
-                // empty value (FileMaker 26).
-                Rule::Calculation => {
-                    set && f.validation_calc.as_ref().is_some_and(|src| {
-                        let scope = Scope {
-                            found: None,
-                            self_value: Some(typed.clone()),
-                        };
-                        !self
-                            .eval_source_in(src, t.id, f.context, Some(record), &scope)
-                            .is_ok_and(|r| r.truth())
-                    })
+                        .any(|x| x.eq_ignore_ascii_case(text)),
                 }
-                Rule::NotEmpty => failed,
-                _ => failed && set,
-            };
-            if failed {
-                return Some(rule);
-            }
-        }
-        None
+            }),
+            Rule::Range => f.range.as_ref().is_some_and(|r| !in_range(r)),
+            Rule::Calculation => f.validation_calc.as_ref().is_some_and(|src| {
+                let scope = Scope {
+                    found: None,
+                    self_value: Some(typed.clone()),
+                };
+                !self
+                    .eval_source_in(src, t.id, f.context, Some(record), &scope)
+                    .is_ok_and(|r| r.truth())
+            }),
+            Rule::MaxChars => f
+                .def
+                .max_size()
+                .is_some_and(|n| text.chars().count() > n as usize),
+        };
+        [
+            Rule::Numeric,
+            Rule::Date,
+            Rule::Time,
+            Rule::NotEmpty,
+            Rule::Unique,
+            Rule::Existing,
+            Rule::ValueList,
+            Rule::Range,
+            Rule::Calculation,
+            Rule::MaxChars,
+        ]
+        .into_iter()
+        .filter(|r| entry || !matches!(r, Rule::ValueList | Rule::Range | Rule::MaxChars))
+        .find(|r| fails(*r))
     }
 
     /// The custom message of a field's validation ("Display custom message
@@ -2726,7 +2856,18 @@ impl Database {
         if sources.is_empty() {
             return Vec::new();
         }
-        (0..tb.records.len())
+        // A first `=` match field picks the candidates through its index.
+        let proposed = rel
+            .predicates
+            .iter()
+            .position(|p| p.op == fmp12::graph::JoinOp::Equal && !always(p))
+            .and_then(|k| {
+                let f = fields(&rel.predicates[k]).1;
+                self.proposed(tb, f, sources.iter().map(|v| &v[k]))
+            });
+        proposed
+            .unwrap_or_else(|| (0..tb.records.len()).collect())
+            .into_iter()
             .filter(|&j| {
                 // The other side's values once per candidate.
                 let mut theirs: Vec<Option<Value>> = vec![None; rel.predicates.len()];
@@ -2747,52 +2888,6 @@ impl Database {
                 })
             })
             .collect()
-    }
-}
-
-/// Whether a predicate `left op right` holds, as FileMaker matches
-/// relationships: an empty value matches nothing, except through ×. A
-/// value of several lines is a multi-key: each line is a key (as the
-/// field's index has it), and the predicate holds when one line of the
-/// left holds with one line of the right (each predicate on its own: the
-/// "type-ahead" range `low¶high ≥ x` and `low¶high ≤ x`).
-fn joins(op: fmp12::graph::JoinOp, left: &Value, right: &Value) -> bool {
-    if op == fmp12::graph::JoinOp::Cartesian {
-        return true;
-    }
-    let lines = |v: &Value| -> Vec<Value> {
-        let t = v.to_text();
-        if t.contains(['\r', '\n']) {
-            t.split(['\r', '\n'])
-                .filter(|l| !l.is_empty())
-                .map(Value::text)
-                .collect()
-        } else {
-            vec![v.clone()]
-        }
-    };
-    let rights = lines(right);
-    lines(left)
-        .iter()
-        .any(|l| rights.iter().any(|r| joins_key(op, l, r)))
-}
-
-fn joins_key(op: fmp12::graph::JoinOp, left: &Value, right: &Value) -> bool {
-    use fmp12::graph::JoinOp as J;
-    use std::cmp::Ordering as O;
-    if left.is_empty() || right.is_empty() {
-        return false;
-    }
-    let c = calc::eval::compare(left, right);
-    match op {
-        J::Equal => c == O::Equal,
-        J::NotEqual => c != O::Equal,
-        J::Less => c == O::Less,
-        J::LessOrEqual => c != O::Greater,
-        J::Greater => c == O::Greater,
-        J::GreaterOrEqual => c != O::Less,
-        J::Cartesian => true,
-        J::Unknown(_) => false,
     }
 }
 
@@ -3758,6 +3853,7 @@ pub(crate) mod tests {
             windows: Default::default(),
             external_lists: Default::default(),
             external: Default::default(),
+            joins: Default::default(),
         }
     }
 

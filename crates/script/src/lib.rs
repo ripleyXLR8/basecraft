@@ -102,8 +102,9 @@ pub struct Window {
     pub layout: u32,
     pub mode: Mode,
     /// Found set: record indexes into the layout table's `records`, in
-    /// display order.
-    pub found: Vec<usize>,
+    /// display order. A copy of the window (each calculation takes one)
+    /// shares it.
+    pub found: engine::Tracked<Vec<usize>>,
     /// Current record: index into `found`.
     pub current: usize,
     pub sorted: bool,
@@ -229,7 +230,7 @@ impl Default for Window {
             id: 0,
             layout: 0,
             mode: Mode::Browse,
-            found: Vec::new(),
+            found: Default::default(),
             current: 0,
             sorted: false,
             sort: Vec::new(),
@@ -269,7 +270,7 @@ impl Window {
             ..Default::default()
         };
         if let Some(t) = layout_table(db, layout) {
-            w.found = (0..t.1.records.len()).collect();
+            w.found = (0..t.1.records.len()).collect::<Vec<_>>().into();
         }
         w
     }
@@ -1172,13 +1173,13 @@ pub struct Timer {
 /// record before it, and the call level of the script that opened it (0
 /// until the step ends). Serial numbers, record ids and globals are not
 /// in it: a revert keeps them (X02, X13).
-// ponytail: the change set is a copy of the records, not fmstore's undo
+// ponytail: the change set is the records as they were, not fmstore's undo
 // log (`fmstore::transactions::Transaction` writes file bytes; the engine
-// holds its records in memory). Copying every table at Open costs memory
-// on big files.
+// holds its records in memory). They are shared until a table is written,
+// which copies that table once per transaction.
 struct Transaction {
-    records: Vec<(u32, Vec<engine::Record>)>,
-    found: Vec<usize>,
+    records: Vec<(u32, engine::Tracked<Vec<engine::Record>>)>,
+    found: engine::Tracked<Vec<usize>>,
     current: usize,
     level: usize,
     /// Open Transaction's "Skip auto-enter options" (`0x1000`) and "Skip
@@ -2551,7 +2552,7 @@ impl Engine {
                 let records: Vec<usize> = if current_only {
                     w.found.get(w.current).copied().into_iter().collect()
                 } else {
-                    w.found.clone()
+                    w.found.to_vec()
                 };
                 let db = host.db();
                 let mut fields: Vec<u32> = db
@@ -2895,7 +2896,7 @@ impl Engine {
                     return Ok(confirm_delete(
                         "Permanently delete ALL records in the found set?",
                         table,
-                        found,
+                        found.into_inner(),
                     ));
                 }
                 delete_records(host, table, &found);
@@ -2985,7 +2986,7 @@ impl Engine {
                 let (all, current) = engine::show_all(host.db(), table, &found, current);
                 let w = host.window();
                 w.mode = Mode::Browse;
-                w.found = all;
+                w.found = all.into();
                 w.current = current;
                 w.sorted = false;
                 w.sort.clear();
@@ -2996,7 +2997,7 @@ impl Engine {
                 let found = host.window().found.clone();
                 let found = engine::show_omitted(host.db(), table, &found);
                 let w = host.window();
-                w.found = found;
+                w.found = found.into();
                 w.current = 0;
                 w.sorted = false;
                 w.sort.clear();
@@ -3036,7 +3037,7 @@ impl Engine {
                     sort(host.db(), to, &mut found, keys);
                     let fields = sort_fields(host.db(), table, keys.iter().map(|k| k.0));
                     let w = host.window();
-                    w.found = found;
+                    w.found = found.into();
                     w.current = 0;
                     w.sorted = true;
                     w.sort = fields;
@@ -3140,7 +3141,7 @@ impl Engine {
         // record indexes shift on delete); another table shows all records.
         let here = old.unwrap_or(u32::MAX);
         if navsteps::entered(None, new.0, here) == navsteps::Entered::All {
-            w.found = (0..new.1).collect();
+            w.found = (0..new.1).collect::<Vec<_>>().into();
             w.current = 0;
             w.sorted = false;
             w.sort.clear();
@@ -3558,36 +3559,61 @@ fn confirm_delete(message: &str, table: u32, records: Vec<usize>) -> Flow {
     Flow::Suspend(Suspend::Dialog(d), Pending::Delete { table, records })
 }
 
-/// Deletes records (table indexes) and fixes the window's found set.
-/// Another file's records stay: the step gives 200.
+/// Deletes records (table indexes) as the app does: with the records
+/// their relationships delete (SCH-04, cascade delete), and fixes the
+/// window's found set. Another file's records stay: the step gives 200.
 fn delete_records(host: &mut dyn Host, table: u32, records: &[usize]) {
-    let db = host.db();
-    if db.foreign(table).is_some() {
-        db.access.denied = Some(engine::RECORD_DENIED);
+    if host.db().foreign(table).is_some() {
+        host.db().access.denied = Some(engine::RECORD_DENIED);
         return;
     }
-    let mut del = records.to_vec();
-    del.sort_unstable();
-    del.dedup();
-    if let Some(t) = host.db().tables.iter_mut().find(|t| t.id == table) {
-        for &r in del.iter().rev() {
-            if r < t.records.len() {
-                t.records.remove(r);
-            }
+    keep_found(host, |db| {
+        db.delete_records(table, records);
+    });
+}
+
+/// Takes `records` of `table` out, alone: Truncate Table, or a record
+/// whose creation fails.
+fn drop_records(host: &mut dyn Host, table: u32, records: &[usize]) {
+    if host.db().foreign(table).is_some() {
+        host.db().access.denied = Some(engine::RECORD_DENIED);
+        return;
+    }
+    let gone: std::collections::HashSet<usize> = records.iter().copied().collect();
+    keep_found(host, |db| {
+        if let Some(t) = db.tables.iter_mut().find(|t| t.id == table) {
+            let mut r = 0;
+            t.records.retain(|_| {
+                r += 1;
+                !gone.contains(&(r - 1))
+            });
         }
-    }
-    // Records of another table (a portal row): the found set stays.
+    });
+}
+
+/// Runs `delete`; the window's found set keeps the records left.
+fn keep_found(host: &mut dyn Host, delete: impl FnOnce(&mut Database)) {
     let layout = host.window().layout;
-    if layout_table(host.db(), layout).map(|(_, t)| t.id) != Some(table) {
+    let table = layout_table(host.db(), layout).map(|(_, t)| t.id);
+    let ids = |db: &Database| -> Vec<u32> {
+        let t = table.and_then(|t| db.table(t));
+        t.map_or_else(Vec::new, |t| t.records.iter().map(|r| r.id).collect())
+    };
+    let before = ids(host.db());
+    delete(host.db());
+    let after = ids(host.db());
+    if before.len() == after.len() {
         return;
     }
-    let w = host.window();
-    w.found = w
-        .found
+    // The records left are in the same order: each one's new index.
+    let mut left = after.iter().enumerate().peekable();
+    let at: Vec<Option<usize>> = before
         .iter()
-        .filter(|r| del.binary_search(r).is_err())
-        .map(|&r| r - del.iter().filter(|&&d| d < r).count())
+        .map(|id| left.next_if(|(_, x)| *x == id).map(|(i, _)| i))
         .collect();
+    let w = host.window();
+    let left: Vec<usize> = w.found.iter().filter_map(|r| *at.get(*r)?).collect();
+    w.found = left.into();
     w.current = w.current.min(w.found.len().saturating_sub(1));
 }
 

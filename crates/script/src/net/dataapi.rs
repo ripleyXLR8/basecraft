@@ -337,7 +337,7 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
                 let sh = shape(host.db(), l);
                 if pd.keys().any(|k| !sh.portals.iter().any(|p| p.0 == *k)) {
                     if created {
-                        delete_records(host, table, &[r]);
+                        crate::drop_records(host, table, &[r]);
                     }
                     return Err(error::FIELD_MISSING.into());
                 }
@@ -353,7 +353,7 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
                 let bad = db.validate(table, r).first().map(|b| b.rule.code());
                 if let Some(code) = bad {
                     if created {
-                        delete_records(host, table, &[r]);
+                        crate::drop_records(host, table, &[r]);
                     } else if let (Some(t), Some(old)) =
                         (host.db().tables.iter_mut().find(|t| t.id == table), old)
                     {

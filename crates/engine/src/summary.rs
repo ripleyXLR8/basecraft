@@ -4,7 +4,10 @@
 //! clean-room `fmfind::summary` (FND-06); this module maps the database's
 //! summary fields and found sets to it.
 
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 use calc::Value;
 use calc::num;
@@ -218,6 +221,115 @@ pub fn summary_at(
             fs::per_record(&t, &s, &ids(found), &keys(sort)).swap_remove(pos),
         ),
         _ => t.value(&s, fs::over(&t, &s, &ids(found))),
+    }
+}
+
+/// Summary values of one found set in one sort, each summary field worked
+/// out once: what shows them record after record (an export, a print, a
+/// list on screen) asks here instead of [`summary_at`] and
+/// [`summarize_sorted`], which go through the whole found set each time.
+/// The caller starts a new one when the data, the found set or its sort
+/// changes.
+#[derive(Default)]
+pub struct Summaries {
+    /// Position of each record in the found set.
+    at: OnceCell<HashMap<usize, usize>>,
+    /// Per field: the value on each record, or one for all of them.
+    each: RefCell<HashMap<u32, Rc<Vec<Value>>>>,
+    /// Per fraction field: the value of each sort group, by its range.
+    parts: RefCell<HashMap<u32, Rc<HashMap<Range<usize>, Value>>>>,
+}
+
+impl Summaries {
+    fn position(&self, record: usize, found: &[usize]) -> Option<usize> {
+        let at = self.at.get_or_init(|| {
+            let mut at = HashMap::with_capacity(found.len());
+            for (i, r) in found.iter().enumerate() {
+                at.entry(*r).or_insert(i);
+            }
+            at
+        });
+        at.get(&record).copied()
+    }
+
+    /// [`summary_at`].
+    pub fn at(
+        &self,
+        db: &Database,
+        (table, field): (u32, u32),
+        record: usize,
+        found: &[usize],
+        sort: &[u32],
+    ) -> Value {
+        let known = self.each.borrow().get(&field).cloned();
+        let each = known.unwrap_or_else(|| {
+            let v = Rc::new(match def(db, table, field) {
+                None => Vec::new(),
+                Some((s, t)) if running(&s) || s.operation == Operation::Fraction => {
+                    fs::per_record(&t, &s, &ids(found), &keys(sort))
+                        .into_iter()
+                        .map(|v| t.value(&s, v))
+                        .collect()
+                }
+                Some((s, t)) => vec![t.value(&s, fs::over(&t, &s, &ids(found)))],
+            });
+            self.each.borrow_mut().insert(field, v.clone());
+            v
+        });
+        if let [one] = each.as_slice() {
+            return one.clone();
+        }
+        match self.position(record, found) {
+            Some(i) => each.get(i).cloned().unwrap_or_else(Value::empty),
+            None => summary_at(db, table, field, record, found, sort),
+        }
+    }
+
+    /// [`summarize_sorted`].
+    pub fn over(
+        &self,
+        db: &Database,
+        (table, field): (u32, u32),
+        group: &[usize],
+        found: &[usize],
+        sort: &[u32],
+    ) -> Value {
+        let Some((s, t)) = def(db, table, field) else {
+            return Value::empty();
+        };
+        if running(&s)
+            && let Some(last) = group.last()
+            && self.position(*last, found).is_some()
+        {
+            return self.at(db, (table, field), *last, found, sort);
+        }
+        if s.operation == Operation::Fraction
+            && group.len() < found.len()
+            && let Some(start) = group.first().and_then(|g| self.position(*g, found))
+        {
+            let known = self.parts.borrow().get(&field).cloned();
+            let parts = known.unwrap_or_else(|| {
+                let (records, keys) = (ids(found), keys(sort));
+                let mut parts = HashMap::new();
+                for (g, v) in sort
+                    .iter()
+                    .filter_map(|by| fs::sub_summaries(&t, &s, &records, &keys, &by.to_string()))
+                    .flatten()
+                {
+                    parts.entry(g).or_insert_with(|| t.value(&s, v));
+                }
+                let parts = Rc::new(parts);
+                self.parts.borrow_mut().insert(field, parts.clone());
+                parts
+            });
+            let part = start..start + group.len();
+            if found.get(part.clone()) == Some(group)
+                && let Some(v) = parts.get(&part)
+            {
+                return v.clone();
+            }
+        }
+        summarize_sorted(db, table, field, group, found, sort)
     }
 }
 
@@ -574,6 +686,22 @@ mod tests {
             check(s(frac), Some(fr), "GetSummary Frac");
             check(s(frac_sub), Some(1.0), "GetSummary FracSub");
             check(s(sdp), Some(sp), "GetSummary SDP");
+        }
+        // Worked out once for all of them, each is the same.
+        let sums = Summaries::default();
+        let fields = [
+            run_tot, run_tot_r, run_cnt, run_cnt_r, w_avg, frac, frac_sub, sdp,
+        ];
+        for f in fields {
+            for &r in &found {
+                let one = summary_at(&db, T, f, r, &found, &sort);
+                assert_eq!(sums.at(&db, (T, f), r, &found, &sort), one);
+            }
+            for g in [0..3, 3..5, 5..7, 0..7, 1..2] {
+                let group = &found[g];
+                let one = summarize_sorted(&db, T, f, group, &found, &sort);
+                assert_eq!(sums.over(&db, (T, f), group, &found, &sort), one);
+            }
         }
         // In a calculation: over the window's found set, by the break
         // field only when sorted by it (empty otherwise, as in FileMaker).

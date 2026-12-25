@@ -570,8 +570,12 @@ pub struct Dialogs {
     /// Field object that last had the focus (Current field, Replace Field Contents).
     pub focus: Option<u64>,
     /// The portal row worked in: its portal's occurrence, table and
-    /// record id; kept while the portal shows it.
-    pub portal_row: Option<(u32, u32, u32)>,
+    /// record id, and the portal's object id; kept while the portal shows
+    /// it.
+    pub portal_row: Option<(u32, u32, u32, u64)>,
+    /// The portal row of the field entered this frame, active once the
+    /// field left has run its OnObjectExit.
+    pub entered_row: Option<(u32, u32, u32, u64)>,
 }
 
 fn format_name(f: Format) -> &'static str {
@@ -778,11 +782,9 @@ impl App {
     }
 
     /// The selected portal row's portal disallows deletion.
-    /// ponytail: the first portal of the layout on the row's occurrence;
-    /// two portals on one occurrence need the portal id in `portal_row`.
     pub(crate) fn portal_row_locked(&self) -> bool {
         use fmp12::layouts::portal_flags as pf;
-        let Some((pto, ..)) = self.m8.portal_row else {
+        let Some((.., portal)) = self.m8.portal_row else {
             return false;
         };
         let Some(l) = self.doc.as_ref().and_then(|d| d.layouts.get(self.layout)) else {
@@ -790,7 +792,7 @@ impl App {
         };
         l.objects
             .iter()
-            .find(|o| o.portal.is_some_and(|p| (p.0 & 0xFFF) as u32 == pto))
+            .find(|o| o.id == portal)
             .is_some_and(|o| o.portal_flags != 0 && o.portal_flags & pf::ALLOW_DELETE == 0)
     }
 
@@ -1893,7 +1895,7 @@ impl App {
 
     /// The portal row worked in: (table, record index).
     pub(crate) fn portal_row(&self) -> Option<(u32, usize)> {
-        let (_, t, id) = self.m8.portal_row?;
+        let (_, t, id, _) = self.m8.portal_row?;
         let d = self.doc.as_ref()?;
         let r = d.db.table(t)?.records.iter().position(|r| r.id == id)?;
         Some((t, r))

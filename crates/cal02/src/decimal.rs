@@ -140,6 +140,14 @@ impl Decimal {
         self.drop_digits(d, false)
     }
 
+    /// The integer part, if it fits in an `i64`.
+    pub fn to_i64(&self) -> Option<i64> {
+        let (digits, e) = self.trunc(0).digits();
+        let zeros = usize::try_from(e).ok().filter(|e| *e < 19)?;
+        let sign = if self.is_negative() { "-" } else { "" };
+        format!("{sign}{digits}{}", "0".repeat(zeros)).parse().ok()
+    }
+
     /// The largest integer not above the value.
     pub fn floor(&self) -> Self {
         let t = self.trunc(0);

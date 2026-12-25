@@ -358,8 +358,10 @@ pub fn get_summary(ev: &mut Evaluator, a: &[Expr]) -> R {
     ev.ctx.summary((st.as_deref(), &sf), (bt.as_deref(), &bf))
 }
 
+/// Without an object or field to stand for: 1225 (CAL-17 §2.6, SF01).
 pub fn self_(ev: &mut Evaluator, _: &[Value]) -> R {
-    ev.ctx.self_value()
+    let none = |_| EvalError::new(code::NOT_SUPPORTED, "Self needs an object or a field");
+    ev.ctx.self_value().map_err(none)
 }
 
 /// Status ( CurrentX ): the pre-7.0 spelling of Get ( X ).

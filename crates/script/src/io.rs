@@ -712,15 +712,8 @@ impl Engine {
     ) -> Option<Result<Flow, u32>> {
         let path = self.paths(frame, s).into_iter().next()?;
         let f = s.inline_field()?;
-        let (table, to, rec) = Self::context(host);
+        let (t, r) = Self::field_record(host, f).ok()?;
         let db = host.db();
-        let t = db.table_of(f.to)?.id;
-        let rec = rec?;
-        let r = if t == table {
-            rec
-        } else {
-            *db.related(to, rec, f.to).first()?
-        };
         let data = match db.value_rep(t, r, f.field, f.repetition.max(1) as u32) {
             Value::Container(c) if c.data.is_empty() && !c.path.is_empty() => {
                 // A reference: the first of its paths that reads.

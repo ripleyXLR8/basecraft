@@ -115,7 +115,7 @@ pub static FUNCTIONS: &[Func] = &[
     n("SetRecursion", 2, 2),
     l("Get", 1, 1, get),
     // fields and repetitions
-    e("GetField", 1, 1, get_field),
+    n("GetField", 1, 1),
     n("GetFieldName", 1, 1),
     l("GetRepetition", 2, 2, get_repetition),
     l("Extend", 1, 1, extend),
@@ -669,23 +669,10 @@ pub(crate) fn get_value(ctx: &mut dyn crate::Context, canonical: &str) -> Option
 
 // ---- fields -----------------------------------------------------------------
 
-fn get_field(ev: &mut Evaluator, a: &[Value]) -> R {
-    let name = txt(a, 0);
-    match name.split_once("::") {
-        Some((t, f)) => ev.ctx.field(Some(t), f, 1),
-        None => ev.ctx.field(None, &name, 1),
-    }
-}
-
 fn get_repetition(ev: &mut Evaluator, a: &[Expr]) -> R {
-    let n = to_index(&ev.eval(&a[1])?)?.max(0) as usize;
+    let n = to_index(&ev.eval(&a[1])?)?;
     match &a[0] {
-        // CAL-16 §2.5: repetition 0 is `?` (code unobserved).
-        Expr::Field { .. } if n == 0 => Err(EvalError::new(
-            code::NUMBER_DOMAIN,
-            "repetition 0 does not exist",
-        )),
-        Expr::Field { table, name, .. } => ev.ctx.field(table.as_deref(), name, n),
+        Expr::Field { table, name, .. } => ev.repetition(table.as_deref(), name, n),
         // CAL-16 §2.1 v1.1: `GetRepetition ( 5 ; 1 )` is 1214.
         _ => field_alone(&a[..1]).map(|_| Value::empty()),
     }

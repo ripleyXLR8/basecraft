@@ -235,21 +235,22 @@ fn image_size(d: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn image(a: &[Value]) -> Result<Option<(u32, u32)>, EvalError> {
+/// A picture's width and height; 0 for another file or a text (CAL-19
+/// §2.6, K11), `None` for nothing (or a reference, not read).
+fn image(a: &[Value]) -> Option<(u32, u32)> {
     match &a[0] {
-        Value::Container(c) if !c.data.is_empty() => image_size(&c.data)
-            .map(Some)
-            .ok_or_else(|| EvalError::generic("not an image")),
-        _ => Ok(None),
+        Value::Container(c) if c.data.is_empty() => None,
+        Value::Container(c) => Some(image_size(&c.data).unwrap_or_default()),
+        v => (!v.is_empty()).then_some((0, 0)),
     }
 }
 
 pub fn get_width(_: &mut Evaluator, a: &[Value]) -> R {
-    Ok(image(a)?.map_or_else(Value::empty, |(w, _)| Value::int(w as i64)))
+    Ok(image(a).map_or_else(Value::empty, |(w, _)| Value::int(w as i64)))
 }
 
 pub fn get_height(_: &mut Evaluator, a: &[Value]) -> R {
-    Ok(image(a)?.map_or_else(Value::empty, |(_, h)| Value::int(h as i64)))
+    Ok(image(a).map_or_else(Value::empty, |(_, h)| Value::int(h as i64)))
 }
 
 /// Resolution of PNG (`pHYs` in metres) or JFIF data, if given.
@@ -320,11 +321,13 @@ fn external_folder(c: &Container) -> Option<&str> {
 // ponytail: references report what the path says (no MD5, size or picture
 // data: the file is not read); audio, video, signature and barcode
 // attributes are empty.
-pub fn get_container_attribute(_: &mut Evaluator, a: &[Value]) -> R {
-    Ok(match &a[0] {
-        Value::Container(c) => attribute(c, &txt(a, 1)),
-        _ => Value::empty(),
-    })
+pub fn get_container_attribute(ev: &mut Evaluator, a: &[Value]) -> R {
+    match &a[0] {
+        Value::Container(c) => Ok(attribute(c, &txt(a, 1))),
+        v if v.is_empty() => Ok(Value::empty()),
+        // A text has a few too (CAL-19 §2.6).
+        _ => super::cal01(ev, "GetContainerAttribute", a),
+    }
 }
 
 fn attribute(c: &Container, attr: &str) -> Value {

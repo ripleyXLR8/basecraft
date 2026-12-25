@@ -432,6 +432,7 @@ impl Engine {
                         "Permanently delete ALL records in this table?",
                         table,
                         all,
+                        false,
                     ));
                 }
                 crate::drop_records(host, table, &all);
@@ -1164,9 +1165,10 @@ impl Engine {
                 "Permanently delete this related record?",
                 table,
                 vec![r],
+                true,
             ));
         }
-        delete_records(host, table, &[r]);
+        self.keep_open(host, |host| delete_records(host, table, &[r]));
         host.window().portal_row = 0;
         Ok(Flow::Next)
     }

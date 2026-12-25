@@ -384,6 +384,9 @@ fn run(host: &mut dyn Host, file: &str, request: &str) -> Result<String, Fail> {
         }
         _ => {
             let r = by_id(db)?;
+            if !db.can(engine::Action::Delete, table, Some(r)) {
+                return Err(engine::RECORD_DENIED.into());
+            }
             delete_records(host, table, &[r]);
             Ok("{}".into())
         }

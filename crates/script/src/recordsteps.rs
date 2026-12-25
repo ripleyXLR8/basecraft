@@ -7,7 +7,7 @@ use fmstore::privileges::RecordOp;
 use fmstore::records::RecordError;
 use fmstore::runtime::recordsteps::Records;
 
-use crate::{Engine, Host, delete_records, error};
+use crate::{Engine, Host, delete_records, drop_records, error};
 
 pub(crate) struct Recs<'a> {
     pub e: &'a mut Engine,
@@ -135,6 +135,13 @@ impl Records for Recs<'_> {
     fn delete(&mut self) -> Result<(), RecordError> {
         if let (table, _, Some(r)) = Engine::context(self.host) {
             delete_records(self.host, table, &[r]);
+        }
+        Ok(())
+    }
+
+    fn drop_new(&mut self) -> Result<(), RecordError> {
+        if let (table, _, Some(r)) = Engine::context(self.host) {
+            drop_records(self.host, table, &[r]);
         }
         Ok(())
     }

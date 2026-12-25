@@ -787,6 +787,8 @@ enum Pending {
     Delete {
         table: u32,
         records: Vec<usize>,
+        /// The related records go too (not for Truncate Table).
+        cascade: bool,
     },
     Pause,
     /// [`Suspend::Busy`]: nothing to finish, the run goes on.
@@ -1722,6 +1724,43 @@ impl Engine {
         }
     }
 
+    /// Runs `f`, which may delete records: the open record, its written
+    /// fields and its lock follow it to its new index, or go with it.
+    fn keep_open<T>(&mut self, host: &mut dyn Host, f: impl FnOnce(&mut dyn Host) -> T) -> T {
+        let id =
+            |host: &mut dyn Host, t: u32, r: usize| Some(host.db().table(t)?.records.get(r)?.id);
+        let was = self
+            .open
+            .as_ref()
+            .and_then(|&(t, r, _)| Some((t, r, id(host, t, r)?)));
+        let out = f(host);
+        let Some((t, r, rid)) = was.filter(|&(t, r, rid)| id(host, t, r) != Some(rid)) else {
+            return out;
+        };
+        let now = host
+            .db()
+            .table(t)
+            .and_then(|x| x.records.iter().position(|x| x.id == rid));
+        let window = self.locks.holder(t, r as u32);
+        let open = self.open.clone();
+        let mut written = std::mem::take(&mut self.written);
+        self.close_open();
+        if let (Some(n), Some((_, _, old))) = (now, open) {
+            self.open = Some((t, n, old));
+            let entered = self.transaction.iter_mut().flat_map(|x| &mut x.entered);
+            for w in written.iter_mut().chain(entered) {
+                if (w.0, w.1) == (t, r) {
+                    w.1 = n;
+                }
+            }
+            self.written = written;
+            if let Some(w) = window {
+                let _ = self.locks.open(w, t, n as u32);
+            }
+        }
+        out
+    }
+
     /// Opens record `r` of `table` for editing in the front window: 301
     /// when another window holds it (REC-07 §2.5, `fmstore`'s [`Locks`]).
     fn lock(&mut self, host: &mut dyn Host, table: u32, r: usize) -> Result<(), u16> {
@@ -1918,9 +1957,17 @@ impl Engine {
                 };
                 let err = match p {
                     _ if !yes => error::USER_CANCELED,
-                    Pending::Delete { table, records } => {
+                    Pending::Delete {
+                        table,
+                        records,
+                        cascade,
+                    } => {
                         self.close_open();
-                        delete_records(host, table, &records);
+                        if cascade {
+                            delete_records(host, table, &records);
+                        } else {
+                            drop_records(host, table, &records);
+                        }
                         0
                     }
                     _ => recordsteps::code(rs::delete_record(&mut Recs { e: self, host }))
@@ -2897,6 +2944,7 @@ impl Engine {
                         "Permanently delete ALL records in the found set?",
                         table,
                         found.into_inner(),
+                        true,
                     ));
                 }
                 delete_records(host, table, &found);
@@ -3550,13 +3598,18 @@ impl rs::Names for ByName<'_> {
 }
 
 /// FileMaker's delete confirmation: Delete (button 1) or Cancel.
-fn confirm_delete(message: &str, table: u32, records: Vec<usize>) -> Flow {
+fn confirm_delete(message: &str, table: u32, records: Vec<usize>, cascade: bool) -> Flow {
     let d = Dialog {
         message: message.into(),
         buttons: vec!["Delete".into(), "Cancel".into()],
         ..Default::default()
     };
-    Flow::Suspend(Suspend::Dialog(d), Pending::Delete { table, records })
+    let p = Pending::Delete {
+        table,
+        records,
+        cascade,
+    };
+    Flow::Suspend(Suspend::Dialog(d), p)
 }
 
 /// Deletes records (table indexes) as the app does: with the records
@@ -3591,7 +3644,8 @@ fn drop_records(host: &mut dyn Host, table: u32, records: &[usize]) {
     });
 }
 
-/// Runs `delete`; the window's found set keeps the records left.
+/// Runs `delete`; the window's found set keeps the records left, and its
+/// current record, or the one after it when that one goes.
 fn keep_found(host: &mut dyn Host, delete: impl FnOnce(&mut Database)) {
     let layout = host.window().layout;
     let table = layout_table(host.db(), layout).map(|(_, t)| t.id);
@@ -3612,9 +3666,11 @@ fn keep_found(host: &mut dyn Host, delete: impl FnOnce(&mut Database)) {
         .map(|id| left.next_if(|(_, x)| *x == id).map(|(i, _)| i))
         .collect();
     let w = host.window();
-    let left: Vec<usize> = w.found.iter().filter_map(|r| *at.get(*r)?).collect();
+    let kept = |r: &usize| *at.get(*r)?;
+    let current = w.found.iter().take(w.current).filter_map(kept).count();
+    let left: Vec<usize> = w.found.iter().filter_map(kept).collect();
     w.found = left.into();
-    w.current = w.current.min(w.found.len().saturating_sub(1));
+    w.current = current.min(w.found.len().saturating_sub(1));
 }
 
 /// The fields of `table` among sort keys, for [`Window::sort`].

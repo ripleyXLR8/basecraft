@@ -43,6 +43,11 @@ pub trait Records {
     /// Deletes the current record; it leaves every found set, and the
     /// record now at its position (or the last) is current.
     fn delete(&mut self) -> Result<(), RecordError>;
+    /// Takes out the current record, new and just discarded: no Delete,
+    /// so no related record goes and no privilege is asked.
+    fn drop_new(&mut self) -> Result<(), RecordError> {
+        self.delete()
+    }
 }
 
 /// Commit Records: is a validation checked? Always without « skip
@@ -152,7 +157,7 @@ pub fn revert_record<R: Records + ?Sized>(r: &mut R) -> Result<u16, RecordError>
     r.release();
     r.discard();
     if was_new {
-        r.delete()?;
+        r.drop_new()?;
     }
     Ok(0)
 }

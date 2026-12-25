@@ -29,6 +29,23 @@ thread_local! {
     static PATHS: std::cell::RefCell<Vec<PathBuf>> = Default::default();
 }
 
+/// Whether `p` names one of the `open` files ([`App::open_paths`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_open(open: &[PathBuf], p: &std::path::Path) -> bool {
+    open.iter().any(|q| fmstore::session::same_file(q, p))
+}
+
+/// 🔸 Our wording: the specs do not give FileMaker's.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_already(p: &std::path::Path) -> String {
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    if crate::i18n::french() {
+        format!("« {name} » est ouvert et ne peut pas être remplacé. Choisissez un autre nom.")
+    } else {
+        format!("“{name}” is open and cannot be replaced. Choose another name.")
+    }
+}
+
 /// Lists the main window's file and the other open files for
 /// [`App::other_windows`], and gives each file's calculations every
 /// file's windows (SCH-05 v1.4: `WindowNames` in a calculation field).

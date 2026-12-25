@@ -48,7 +48,8 @@ pub fn parse_spans(payload: &[u8]) -> Result<Vec<(Chunk<'_>, &[u8])>, Error> {
     use fmstore::stream::{Event, StreamErrorKind, decode};
     let err = |e: fmstore::stream::StreamError| match e.kind {
         StreamErrorKind::UnknownOp(op) => Error::UnknownOpcode { op, at: e.offset },
-        StreamErrorKind::Truncated => Error::Truncated(e.offset),
+        // Damage either way.
+        StreamErrorKind::Truncated | StreamErrorKind::TooDeep => Error::Truncated(e.offset),
     };
     // A zero-padded data area (a whole sector payload) ends where only
     // zeros follow an instruction: `00 00` before it is key 0, empty.

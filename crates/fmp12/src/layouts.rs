@@ -630,6 +630,32 @@ pub fn front_to_back(objects: Vec<LayoutObject>, stacking: &[u64]) -> Vec<Layout
     order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
+/// The deepest nesting kept. Damaged lists can make a cycle, or a chain
+/// long enough to exhaust the stack.
+const MAX_NESTING: usize = 100;
+
+/// Takes the parent off an object that is its own ancestor, then off one
+/// nested deeper than [`MAX_NESTING`]: every walk up the parents ends.
+fn bound_nesting(objects: &mut [LayoutObject]) {
+    let mut parents: BTreeMap<u64, u64> = objects
+        .iter()
+        .filter_map(|o| Some((o.id, o.parent?)))
+        .collect();
+    for cycles in [true, false] {
+        for o in objects.iter_mut() {
+            let up = |id: &u64| parents.get(id).copied();
+            let mut above = std::iter::successors(up(&o.id), up).take(MAX_NESTING + 1);
+            if match cycles {
+                true => above.any(|id| id == o.id),
+                false => above.count() > MAX_NESTING,
+            } {
+                parents.remove(&o.id);
+                o.parent = None;
+            }
+        }
+    }
+}
+
 /// Sets `parent` on every object. Children's bounds are relative to their
 /// container: use [`Layout::absolute`] for page coordinates. Ids are in pre-order and containers carry
 /// their first child; a container's subtree is the run of following ids
@@ -1381,6 +1407,7 @@ pub fn layouts(file: &File) -> Result<Vec<Layout>, Error> {
             for o in objects.iter_mut() {
                 o.parent = kids.get(&o.id).copied();
             }
+            bound_nesting(&mut objects);
         }
         let stacking: Vec<u64> = objs
             .iter()

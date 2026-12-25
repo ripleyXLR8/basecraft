@@ -439,6 +439,12 @@ pub trait Host {
         let _ = (path, data, folders);
         Err(error::UNAVAILABLE)
     }
+    /// Writes `data` at `pos` in an existing file, in place
+    /// ([`files::Disk::write_at`]); refusals as [`Host::file_write`].
+    fn file_write_at(&mut self, path: &str, pos: usize, data: &[u8]) -> Result<(), u32> {
+        let _ = (path, pos, data);
+        Err(error::UNAVAILABLE)
+    }
     fn file_delete(&mut self, path: &str) -> Result<(), u32> {
         let _ = path;
         Err(error::UNAVAILABLE)

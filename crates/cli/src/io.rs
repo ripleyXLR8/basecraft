@@ -81,6 +81,7 @@ pub fn export(d: &Doc, table: &str, o: &Opts) -> Res<Json> {
         json!({ "exported": found.len(), "format": format!("{format:?}"), "fields": fields });
     match &o.out {
         Some(path) => {
+            d.not_itself(path)?;
             std::fs::write(path, &bytes).map_err(|e| format!("{path}: {e}"))?;
             Ok(json!({ "path": path, "bytes": bytes.len(), "export": summary }))
         }

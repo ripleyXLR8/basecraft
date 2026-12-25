@@ -41,6 +41,9 @@ impl Host for FileHost {
     fn file_write(&mut self, path: &str, data: &[u8], folders: bool) -> Result<(), u32> {
         self.disk.write(path, data, folders)
     }
+    fn file_write_at(&mut self, path: &str, pos: usize, data: &[u8]) -> Result<(), u32> {
+        self.disk.write_at(path, pos, data)
+    }
     fn file_delete(&mut self, path: &str) -> Result<(), u32> {
         self.disk.delete(path)
     }
@@ -225,6 +228,9 @@ fn data_files_as_filemaker() {
         assert_eq!(run(e, h, s), 0);
         g(e, "$$pos")
     };
+    // Written in place, not swapped in: no temporary file is needed.
+    let tmp = h.disk.folder.as_ref().unwrap().join("bc.txt.basecraft-tmp");
+    std::fs::create_dir(&tmp).unwrap();
     // Write UTF-8 "héllo" + line feed: 7 bytes; UTF-16 "ab": 4 more.
     e.session
         .globals
@@ -362,6 +368,7 @@ fn data_files_as_filemaker() {
         ),
         0
     );
+    std::fs::remove_dir(&tmp).unwrap();
     // Create Data File empties an existing file.
     assert_eq!(
         run(

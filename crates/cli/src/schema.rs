@@ -840,7 +840,8 @@ pub fn run(d: &mut Doc, args: &[String]) -> Res<Json> {
 /// `new-file <out> [--table Name]`: a new, empty database.
 pub fn new_file(out: &str, table: &str) -> Res<Json> {
     let bytes = fmp12::schema_edit::new_file(table).map_err(|e| e.to_string())?;
-    std::fs::write(out, bytes).map_err(|e| format!("{out}: {e}"))?;
+    fmstore::session::write_atomic(std::path::Path::new(out), &bytes)
+        .map_err(|e| format!("{out}: {e}"))?;
     Ok(json!({ "created": out, "table": table }))
 }
 

@@ -377,7 +377,7 @@ pub struct Report {
 pub const TOO_MANY_REPETITIONS: &str = "A source value has more than 255 repetitions, more than a file can store: nothing is imported.";
 
 /// The last repetition a file can store (`fmstore::record::field_key`).
-const LAST_REPETITION: u32 = 255;
+pub(crate) const LAST_REPETITION: u32 = 255;
 
 /// Imports `rows` into `table`. `found` is the found set that Update and
 /// Replace act on.

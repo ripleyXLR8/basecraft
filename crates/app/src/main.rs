@@ -16,6 +16,8 @@ use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use engine::{Database, Order};
 use fmp12::layouts::Layout;
 use fmstore::copies::CopyKind;
+#[cfg(not(target_arch = "wasm32"))]
+use fmstore::session::{content_mark, same_file, write_atomic};
 
 mod addons_ui;
 #[cfg(test)]
@@ -392,25 +394,43 @@ pub(crate) fn saved_bytes(
 /// session (counter, flag `AC`, page 0 last). A crash in between leaves
 /// flag `00`: the next opening checks the file ([`unclean_check`]).
 /// The default ([`prefs::in_place_saves`]); with it off, the file is
-/// replaced whole ([`write_atomic`]).
+/// replaced whole ([`fmstore::session::write_atomic`]).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct OnDisk(
-    Option<(
+struct OnDisk {
+    held: Option<(
         std::path::PathBuf,
         fmstore::session::Session<fmstore::session::FileIo>,
     )>,
-);
+    /// The file as last read or written here ([`content_mark`]): a write
+    /// is refused when another program changed it since.
+    seen: Option<(std::path::PathBuf, u64)>,
+}
+
+/// 🔸 Our wording: the specs do not give FileMaker's.
+#[cfg(not(target_arch = "wasm32"))]
+fn changed_elsewhere() -> std::io::Error {
+    std::io::Error::other(if i18n::french() {
+        "Un autre programme a modifié ce fichier depuis son ouverture. Enregistrez-le sous un autre nom pour garder les deux versions."
+    } else {
+        "Another program changed this file since it was opened. Save it under another name to keep both versions."
+    })
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl OnDisk {
     /// Writes `bytes` (a plain image) as the file at `path`. `Ok(false)`
     /// when no session opens on it (no file there yet, or one damaged or not ours):
-    /// the caller replaces it whole.
+    /// the caller replaces it whole. A write that fails leaves the file as
+    /// it was (`fmstore::session`).
     fn commit(&mut self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<bool> {
         use fmstore::session::{Session, SessionError};
-        // A file deleted or moved away since: its session is left.
-        if self.0.as_ref().is_none_or(|(p, _)| p != path) || !path.exists() {
+        // A file deleted, moved away or replaced since: its session is left.
+        if self
+            .held
+            .as_ref()
+            .is_none_or(|(p, s)| p != path || !s.io().is_at(path))
+        {
             self.close();
             // No file there yet (a new path): written whole.
             match std::fs::metadata(path) {
@@ -422,12 +442,15 @@ impl OnDisk {
                 Err(e) => return Err(e),
             }
             match Session::open_path(path) {
-                Ok(s) => self.0 = Some((path.to_path_buf(), s)),
+                Ok(s) => {
+                    self.check(path, s.image())?;
+                    self.held = Some((path.to_path_buf(), s));
+                }
                 Err(SessionError::Io(e)) => return Err(e),
                 Err(_) => return Ok(false),
             }
         }
-        let Some((_, s)) = self.0.as_mut() else {
+        let Some((_, s)) = self.held.as_mut() else {
             return Ok(false);
         };
         let r = s.commit(|img| {
@@ -438,16 +461,46 @@ impl OnDisk {
         match r {
             Ok(()) => Ok(true),
             Err(e) => {
-                // Left as after a crash (flag `00`): checked when reopened.
-                self.0 = None;
+                self.close();
                 Err(std::io::Error::other(e.to_string()))
             }
         }
     }
 
+    /// Writes `bytes`, as they go to the disk, over the whole file at
+    /// `path`; it is refused when it changed since [`Self::seen`].
+    fn replace(&mut self, path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.close();
+        if self.seen.as_ref().is_some_and(|(p, _)| p == path) {
+            match std::fs::read(path) {
+                Ok(now) => self.check(path, &now)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        write_atomic(path, bytes)?;
+        self.saw(path, bytes);
+        Ok(())
+    }
+
+    /// The file at `path` holds `bytes`, as read or written here.
+    fn saw(&mut self, path: &std::path::Path, bytes: &[u8]) {
+        self.seen = Some((path.to_path_buf(), content_mark(bytes)));
+    }
+
+    /// Refuses `now`, the content of `path`, when it is not what
+    /// [`Self::saw`] was told.
+    fn check(&self, path: &std::path::Path, now: &[u8]) -> std::io::Result<()> {
+        match &self.seen {
+            Some((p, m)) if p == path && *m != content_mark(now) => Err(changed_elsewhere()),
+            _ => Ok(()),
+        }
+    }
+
     /// Closes the session, if any: the file is consistent on disk again.
     fn close(&mut self) {
-        if let Some((_, s)) = self.0.take() {
+        if let Some((p, s)) = self.held.take() {
+            self.saw(&p, s.image());
             let _ = s.close();
         }
     }
@@ -456,14 +509,11 @@ impl OnDisk {
     /// after a crash: closing the window then closes it cleanly, §2.4).
     fn hold(&mut self, path: &std::path::Path) {
         self.close();
-        if let Ok(s) = fmstore::session::Session::open_path(path) {
-            self.0 = Some((path.to_path_buf(), s));
+        if let Ok(s) = fmstore::session::Session::open_path(path)
+            && self.check(path, s.image()).is_ok()
+        {
+            self.held = Some((path.to_path_buf(), s));
         }
-    }
-
-    /// Whether a session is open on `path`.
-    fn holds(&self, path: &std::path::Path) -> bool {
-        self.0.as_ref().is_some_and(|(p, _)| p == path)
     }
 }
 
@@ -501,42 +551,6 @@ fn unclean_check(path: &std::path::Path, bytes: &[u8]) -> (bool, Option<String>)
         ),
         None => (false, None),
     }
-}
-
-/// Writes `bytes` to `path` so that a crash leaves either the old file or
-/// the new one, never half of it: a temporary file next to it, flushed,
-/// then renamed over it (an atomic replace on Windows and Unix). Used for
-/// copies, new paths and encrypted files, and for every save with
-/// [`prefs::in_place_saves`] off; otherwise the open file's own writes go
-/// through [`OnDisk`].
-#[cfg(not(target_arch = "wasm32"))]
-fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_if(path, bytes, || Ok(()))
-}
-
-/// [`write_atomic`], given up when `check` fails just before the rename.
-#[cfg(not(target_arch = "wasm32"))]
-fn write_atomic_if(
-    path: &std::path::Path,
-    bytes: &[u8],
-    check: impl FnOnce() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    use std::io::Write;
-    // A rename would replace a read-only file on Unix.
-    if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".basecraft-tmp");
-    let tmp = std::path::PathBuf::from(tmp);
-    let r = std::fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
-        .and_then(|()| check())
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
 }
 
 /// In the browser a file is written only by File › Save (a download):
@@ -768,7 +782,7 @@ impl App {
         self.doc
             .as_ref()
             .and_then(|d| d.path.as_ref())
-            .is_some_and(|q| q == p)
+            .is_some_and(|q| fmstore::session::same_file(q, p))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -791,6 +805,7 @@ impl App {
                 let hold =
                     unclean && writable && prefs::in_place_saves() && !fmp12::ear::is_encrypted(&b);
                 self.disk.close();
+                self.disk.saw(p, &b);
                 self.open(name, b);
                 if let Some(d) = self.doc.as_mut() {
                     if hold {
@@ -885,6 +900,12 @@ impl App {
                     incoming: self.incoming.clone(),
                     others: std::mem::take(&mut self.others),
                     wins: windows::State::new(),
+                    // Read before a password was asked for.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    disk: OnDisk {
+                        held: None,
+                        seen: self.disk.seen.take(),
+                    },
                     cache_number: calc::functions::next_cache_number(),
                     ..Default::default()
                 };
@@ -1018,6 +1039,8 @@ impl App {
         kind: CopyKind,
         keep_open: bool,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let open = self.open_paths();
         let Some(d) = self.doc.as_mut() else { return };
         let scripts = self.engine.as_ref().map(|e| e.scripts.clone());
         let bytes = match saved_bytes(d, scripts.as_deref()) {
@@ -1083,12 +1106,28 @@ impl App {
             let target = match (&d.path, as_copy, target) {
                 (_, true, Some(t)) => Some(t),
                 (Some(p), false, _) if !self.write_failed => Some(p.clone()),
-                _ => rfd::FileDialog::new()
-                    .add_filter("FileMaker", &["fmp12"])
-                    .set_file_name(&file_name)
-                    .save_file(),
+                _ => {
+                    let t = launch::save_file(
+                        rfd::FileDialog::new()
+                            .add_filter("FileMaker", &["fmp12"])
+                            .set_file_name(&file_name),
+                    );
+                    // The dialog asked before replacing what is there.
+                    if t.is_some() && !as_copy {
+                        self.disk.close();
+                        self.disk.seen = None;
+                    }
+                    t
+                }
             };
             let Some(t) = target else { return };
+            // A copy over an open file (this one or another window's), or
+            // this file over another open one, would lose that file.
+            let own = d.path.as_deref();
+            if windows::is_open(&open, &t) && (as_copy || own.is_none_or(|p| !same_file(p, &t))) {
+                self.error = Some(windows::open_already(&t));
+                return;
+            }
             // The file's own pages in place (STO-05, the default); a whole
             // new file swapped in with in-place saves off. Copies, new and
             // encrypted files are always written whole.
@@ -1102,12 +1141,8 @@ impl App {
             };
             let r = match in_place {
                 Ok(true) => Ok(()),
-                Ok(false) => {
-                    if self.disk.holds(&t) {
-                        self.disk.close();
-                    }
-                    write_atomic(&t, &bytes)
-                }
+                Ok(false) if as_copy => write_atomic(&t, &bytes),
+                Ok(false) => self.disk.replace(&t, &bytes),
                 Err(e) => Err(e),
             };
             if let Err(e) = r {
@@ -3628,6 +3663,9 @@ impl script::Host for AppHost<'_> {
     }
     fn file_write(&mut self, path: &str, data: &[u8], folders: bool) -> Result<(), u32> {
         self.disk.write(path, data, folders)
+    }
+    fn file_write_at(&mut self, path: &str, pos: usize, data: &[u8]) -> Result<(), u32> {
+        self.disk.write_at(path, pos, data)
     }
     fn file_delete(&mut self, path: &str) -> Result<(), u32> {
         self.disk.delete(path)

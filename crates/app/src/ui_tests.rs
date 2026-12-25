@@ -4680,6 +4680,99 @@ fn saves_in_place_by_default() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Another program changes the open file: a commit is refused, its bytes
+/// stay, and Save asks for a name; the edit goes there.
+#[test]
+fn file_changed_by_another_program() {
+    let (dir, p, _) = shop_on_disk("changed");
+    let mut app = App::default();
+    app.open_path(&p);
+    let set = |app: &mut App, v: &str| {
+        let d = app.doc.as_mut().unwrap();
+        let t = &d.db.tables[0];
+        let (tid, f) = (t.id, t.field_by_name("Name").unwrap().id);
+        d.db.set_values(tid, 0, &[(f, v.into())]);
+        app.dirty = true;
+        app.flush();
+    };
+    let mut other = App::default();
+    other.open_path(&p);
+    set(&mut other, "theirs");
+    assert!(!other.dirty, "{:?}", other.error);
+    // While the other one holds the file, then once it is closed.
+    for held in [true, false] {
+        if !held {
+            other = App::default();
+        }
+        let theirs = std::fs::read(&p).unwrap();
+        app.write_failed = false;
+        set(&mut app, "mine");
+        assert!(app.dirty && app.write_failed && app.error.is_some());
+        assert!(std::fs::read(&p).unwrap() == theirs, "overwritten");
+    }
+    drop(other);
+    let theirs = std::fs::read(&p).unwrap();
+    let new = dir.join("Mine.fmp12");
+    launch::SAVE_AS.with(|s| *s.borrow_mut() = Some(new.clone()));
+    app.save(&egui::Context::default());
+    assert!(!app.dirty, "{:?}", app.error);
+    assert!(new.exists() && std::fs::read(&p).unwrap() == theirs);
+    // Its own later commits, in place and across a close, are not refused.
+    set(&mut app, "again");
+    app.disk.close();
+    set(&mut app, "and again");
+    assert!(!app.dirty, "{:?}", app.error);
+    drop(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A copy (a clone has no records) or a new database never replaces a file
+/// that a window has open.
+#[test]
+fn open_files_are_not_replaced() {
+    let (dir, p, bytes) = shop_on_disk("onto_itself");
+    let mut app = App::default();
+    app.open_path(&p);
+    let second = dir.join("Second.fmp12");
+    std::fs::write(&second, &bytes).unwrap();
+    app.open_path(&second);
+    assert_eq!(app.others.len(), 1);
+    let ctx = egui::Context::default();
+    let mut targets = vec![p.clone(), dir.join(".").join("Shop.fmp12"), second.clone()];
+    if cfg!(windows) {
+        targets.push(dir.join("SHOP.FMP12"));
+    }
+    for t in targets {
+        app.save_to(&ctx, true, Some(t.clone()), CopyKind::Clone, true);
+        assert!(app.error.take().is_some(), "{}", t.display());
+        assert!(app.create_blank_at(&t).is_err(), "{}", t.display());
+        assert!(std::fs::read(&p).unwrap() == bytes);
+        assert!(std::fs::read(&second).unwrap() == bytes);
+    }
+    // Nor do exported records, which FileMaker's format is offered for.
+    app.open_export();
+    let mut ex = app.m8.export.take().unwrap();
+    for t in [&p, &second] {
+        launch::SAVE_AS.with(|s| *s.borrow_mut() = Some(t.clone()));
+        app.write_export(&ctx, &mut ex);
+        assert!(app.error.take().is_some(), "{}", t.display());
+        assert!(std::fs::read(t).unwrap() == bytes);
+    }
+    let copy = dir.join("Copy.fmp12");
+    app.save_to(&ctx, true, Some(copy.clone()), CopyKind::Clone, true);
+    assert!(app.error.is_none() && copy.exists());
+    // A file waiting for its encryption password is open too.
+    let enc = include_bytes!("../../fmp12/tests/fixtures/ear/blank_abc.fmp12");
+    std::fs::write(&copy, enc).unwrap();
+    app = App::default();
+    app.open_path(&copy);
+    assert!(app.doc.is_none() && app.security.ear.is_some());
+    assert!(app.create_blank_at(&copy).is_err());
+    assert!(std::fs::read(&copy).unwrap() == enc);
+    drop(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// STO-05 v1.1 §2.4.2 through the app's open path: a crashed file is
 /// checked and logged and opens silently; its clean close writes `AC`
 /// (T09); a read-only one is never written (T12); a damaged one is not

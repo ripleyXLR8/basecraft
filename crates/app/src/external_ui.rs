@@ -226,7 +226,7 @@ impl Source {
         // conditional rename), nor is one that read it and keeps no handle
         // on it.
         let (path, mut why) = (full(&self.path), None);
-        let written = crate::write_atomic_if(&path, file.bytes(), || {
+        let written = fmstore::session::write_atomic_if(&path, file.bytes(), || {
             self.unchanged().map_err(|e| {
                 why = Some(e);
                 std::io::ErrorKind::Other.into()

@@ -95,6 +95,17 @@ fn recover_never_writes_the_source() {
     let (ok, r) = cli(&args);
     assert!(ok && r["confirmation"].as_str().is_some(), "{r}");
 
+    // The source under another spelling, and an earlier recovery.
+    let again = dir.join(".").join(if cfg!(windows) {
+        "damaged.FMP12"
+    } else {
+        "Damaged.fmp12"
+    });
+    let (ok, r) = cli(&["recover", s, "-o", again.to_str().unwrap()]);
+    assert!(!ok, "{r}");
+    let (ok, r) = cli(&["recover", s]);
+    assert!(!ok, "{r}");
+
     assert_eq!(std::fs::read(&src).unwrap(), bytes, "source changed");
     let rec = std::fs::read(&out).unwrap();
     assert!(fmstore::recover::check(&rec).ok());

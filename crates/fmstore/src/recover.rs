@@ -275,8 +275,14 @@ struct LeafRef {
 }
 
 /// The index flattened to its leaf entries in key order (descending into
-/// index pages of the level below).
-fn leaf_refs(file: &[u8], page: &Page<'_>, out: &mut Vec<LeafRef>, depth: u8) {
+/// index pages of the level below, each once: `seen`).
+fn leaf_refs(
+    file: &[u8],
+    page: &Page<'_>,
+    out: &mut Vec<LeafRef>,
+    depth: u8,
+    seen: &mut BTreeSet<u32>,
+) {
     let Ok(entries) = index_entries(page) else {
         return;
     };
@@ -286,9 +292,10 @@ fn leaf_refs(file: &[u8], page: &Page<'_>, out: &mut Vec<LeafRef>, depth: u8) {
             Some(c)
                 if page.kind() >= 2
                     && c.kind().checked_add(1) == Some(page.kind())
-                    && depth < 8 =>
+                    && depth < 8
+                    && seen.insert(e.child) =>
             {
-                leaf_refs(file, &c, out, depth + 1);
+                leaf_refs(file, &c, out, depth + 1, seen);
             }
             _ => out.push(LeafRef {
                 parent: page.number(),
@@ -326,7 +333,7 @@ pub fn check(file: &[u8]) -> CheckReport {
                     ),
                 );
             }
-            leaf_refs(file, &root, &mut refs, 0);
+            leaf_refs(file, &root, &mut refs, 0, &mut BTreeSet::new());
         }
         None => charge(
             &mut errors,
@@ -731,7 +738,7 @@ fn analyse_blocks(file: &[u8], lines: &mut Vec<LogLine>, skipped: &mut Skipped) 
     let mut index_type: BTreeMap<u32, String> = BTreeMap::new();
     if let Some(root) = Page::at(file, ROOT_PAGE) {
         let mut refs = Vec::new();
-        leaf_refs(file, &root, &mut refs, 0);
+        leaf_refs(file, &root, &mut refs, 0, &mut BTreeSet::new());
         for r in refs {
             index_type.insert(r.page, data_type(r.start.key()));
         }
@@ -1069,7 +1076,7 @@ fn tree_sound(file: &[u8]) -> bool {
         return false;
     };
     let mut refs = Vec::new();
-    leaf_refs(file, &root, &mut refs, 0);
+    leaf_refs(file, &root, &mut refs, 0, &mut BTreeSet::new());
     refs.iter().all(|r| {
         r.present
             && Page::at(file, r.page).is_some_and(|p| !zero_header(&p) && structure_ok(file, &p))

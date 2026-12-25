@@ -473,7 +473,7 @@ struct FolderDialog {
     options: fmstore::textio::FolderOptions,
 }
 
-struct Export {
+pub(crate) struct Export {
     format: Format,
     /// Export order: (table occurrence, field).
     fields: Vec<(u32, u32)>,
@@ -562,7 +562,7 @@ pub struct Dialogs {
     folder: Option<FolderDialog>,
     xml: Option<XmlDialog>,
     odbc: Option<OdbcDialog>,
-    export: Option<Export>,
+    pub(crate) export: Option<Export>,
     /// Omit Multiple's count; whether it was selected on opening.
     omit: Option<(String, bool)>,
     confirm: Option<Confirm>,
@@ -1739,7 +1739,7 @@ impl App {
 
     /// The save dialog offers every type; the file's extension picks it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn write_export(&mut self, _ctx: &egui::Context, ex: &mut Export) {
+    pub(crate) fn write_export(&mut self, _ctx: &egui::Context, ex: &mut Export) {
         let name = self.doc.as_ref().map_or(String::new(), |d| d.name.clone());
         let mut dlg = rfd::FileDialog::new().set_file_name(format!("{name}.csv"));
         for f in EXPORT_FORMATS {
@@ -1755,8 +1755,12 @@ impl App {
         {
             ex.format = f;
         }
+        if crate::windows::is_open(&self.open_paths(), &p) {
+            self.error = Some(crate::windows::open_already(&p));
+            return;
+        }
         if let Some((_, bytes)) = self.export_bytes(ex)
-            && let Err(e) = std::fs::write(p, bytes)
+            && let Err(e) = fmstore::session::write_atomic(&p, &bytes)
         {
             self.error = Some(e.to_string());
         }

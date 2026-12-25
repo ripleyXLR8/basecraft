@@ -171,6 +171,10 @@ pub fn perform(db: &mut Database, action: Action, (t, rec, field, rep): Target) 
             }
             None => false,
         },
+        Action::Export if !db.can_export() => {
+            db.access.denied = Some(engine::PRIVILEGES);
+            false
+        }
         Action::Export => {
             if let Value::Container(c) = db.value_rep(t, rec, field, rep)
                 && !c.data.is_empty()

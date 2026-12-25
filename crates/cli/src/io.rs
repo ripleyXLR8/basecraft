@@ -230,7 +230,13 @@ pub fn import_file(d: &mut Doc, table: &str, source: Option<&str>, o: &Opts) -> 
         stylesheet: None,
         odbc,
     };
-    let r = import(&mut d.db, tid, &found, rows, &opts)?;
+    let r = import(&mut d.db, tid, &found, rows, &opts);
+    // Records the account may not change are counted as skipped.
+    let code = d.db.last_denied();
+    let r = r.map_err(|e| match code {
+        Some(c) => format!("{e} (error {c})"),
+        None => e,
+    })?;
     let t = d.db.table(tid).ok_or("no table")?;
     Ok(json!({
         "table": t.name,
@@ -261,6 +267,7 @@ pub fn print_pdf(d: &Doc, layout: &str, o: &Opts) -> Res<Json> {
         d.db.layouts
             .iter()
             .find(|l| l.name.eq_ignore_ascii_case(layout) && l.table_occurrence != 0)
+            .filter(|l| d.db.layout_access(l.id) != fmp12::security::NO_ACCESS)
             .ok_or_else(|| format!("no layout named {layout:?}"))?;
     let t =
         d.db.table_of((l.table_occurrence & 0xFFF) as u32)
@@ -346,6 +353,49 @@ mod tests {
         };
         assert!(bad(&["People", &p("in.csv"), "--xsl", &p("in.xsl")]).is_err());
         assert!(bad(&["People", &p("in.csv"), "--odbc-dsn", "Invented"]).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// SEC-02: a read-only account changes no schema, gets no XML copy and
+    /// imports nothing, through any command; the schema of a file opened
+    /// with full access changes.
+    #[test]
+    fn commands_keep_to_the_privileges() {
+        use fmp12::security::{Account, Security, save};
+        let dir = std::env::temp_dir().join(format!("basecraft-priv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |n: &str| dir.join(n).to_str().unwrap().to_string();
+        let blank = include_bytes!("../../fmp12/assets/blank.fmp12").to_vec();
+        let f = fmp12::File::from_bytes(blank).unwrap();
+        let s = Security::load(&f).unwrap();
+        let mut new = s.clone();
+        new.add_account(Account::new("ro", "test123", 3));
+        std::fs::write(
+            p("db.fmp12"),
+            save(&f, &s.login("Admin", "").unwrap(), &new).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(p("in.csv"), "x\r\n").unwrap();
+        let mut admin = Doc::open(&p("db.fmp12"), None).unwrap();
+        let table = admin.db.tables[0].name.clone();
+        run(&mut admin, "schema", &args(&["add-field", &table, "Extra"])).unwrap();
+        let login = crate::Login {
+            account: "ro".into(),
+            password: "test123".into(),
+        };
+        let mut d = Doc::open(&p("db.fmp12"), Some(&login)).unwrap();
+        let before = d.file.bytes().to_vec();
+        for (cmd, a) in [
+            ("schema", vec!["add-field", &*table, "Extra"]),
+            ("schema", vec!["add-table", "Extra"]),
+            ("import", vec![&*table, &p("in.csv")]),
+        ] {
+            let e = run(&mut d, cmd, &args(&a)).unwrap_err();
+            assert!(e.contains(engine::DENIED_MESSAGE), "{cmd}: {e}");
+        }
+        assert!(d.save_xml(&p("out.xml")).is_err());
+        assert!(!dir.join("out.xml").exists());
+        assert_eq!(*d.file.bytes(), before[..]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

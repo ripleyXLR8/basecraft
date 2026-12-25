@@ -1052,7 +1052,10 @@ impl App {
         let Some(d) = self.doc.as_ref() else {
             return Vec::new();
         };
-        m.urls(&found, current, &|f, r| d.db.value(t, r, f).to_text())
+        m.urls(&found, current, &|f, r| {
+            let v = d.db.shown_value(t, r, f, 1, None);
+            v.map_or(String::new(), |v| v.to_text())
+        })
     }
 }
 

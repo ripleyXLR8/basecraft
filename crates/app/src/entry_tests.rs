@@ -707,6 +707,35 @@ fn shortcuts_act_in_the_window_they_are_typed_in() {
     assert_eq!(values(&h, "Bills", "Ville")[3], "Nice");
 }
 
+/// Tab passes an empty portal's creation row where the account may not
+/// modify its field: nothing is made, and no field waits for the focus.
+#[test]
+fn tab_passes_a_creation_row_out_of_reach() {
+    use fmp12::security::{RecordAccess, TableAccess, VIEW_ONLY};
+    let mut app = bills(2, 0, 1);
+    let db = &app.doc.as_ref().unwrap().db;
+    let lines = db.tables.iter().find(|t| t.name == "Lines").unwrap();
+    let (lines, item) = (lines.id, lines.field_by_name("Item").unwrap().id);
+    crate::ui_tests::restrict(&mut app, |s| {
+        let mut a = TableAccess {
+            access: RecordAccess::ALL,
+            ..Default::default()
+        };
+        s.records = Some(RecordAccess::ALL);
+        a.fields.insert(item, VIEW_ONLY);
+        s.tables.insert(lines, a);
+    });
+    let mut h = run(app);
+    enter(&mut h, 100, 0);
+    for _ in 0..8 {
+        key(&mut h, Key::Tab);
+        let waits = |d: &egui::util::IdTypeMap| d.get_temp::<u64>(crate::objects::focus_id());
+        assert_eq!(h.ctx.data(waits), None);
+        assert!(h.ctx.memory(|m| m.focused()).is_some());
+    }
+    assert!(values(&h, "Lines", "Item").is_empty());
+}
+
 /// Tab passes a container and enters an empty portal's creation row; a
 /// field that did not take the focus never costs a later shortcut.
 #[test]

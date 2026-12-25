@@ -412,16 +412,22 @@ impl Engine {
                     _ if ft == Some(t) => (t, r),
                     _ => return Err(error::RECORD_MISSING),
                 };
-                let v = db.value(t, r, f.field).to_text();
+                let v = db.shown_value(t, r, f.field, 1, None);
+                let v = v.map_or(String::new(), |v| v.to_text());
                 self.insert(host, f, &v, o & bit::SELECT != 0)?;
                 Ok(Flow::Next)
             })(),
+            EXPORT_FIELD | SAVE_AS_EXCEL if !host.db().can_export() => Err(engine::PRIVILEGES),
+            // 🔸 Which right governs it: printing, as `print-pdf`.
+            SAVE_AS_PDF if !host.db().can_print() => Err(engine::PRIVILEGES),
             EXPORT_FIELD => (|| {
                 if let Some(r) = self.export_field_stored(host, frame, s) {
                     return r;
                 }
                 let f = s.inline_field().ok_or(error::FIELD_MISSING)?;
-                let text = self.field_value(host, f).ok_or(error::RECORD_MISSING)?;
+                let text = self
+                    .shown_field_value(host, f)
+                    .ok_or(error::RECORD_MISSING)?;
                 ui(UiRequest::ExportField {
                     path: stored_path(p),
                     text,
@@ -1116,7 +1122,9 @@ impl Engine {
             // Pro halts execution of the current script").
             // ponytail: full access asked as for the other design dialogs;
             // FileMaker's own rule for this step is not documented.
-            OPEN_SCRIPT_WORKSPACE if !host.db().full_access() => Err(engine::PRIVILEGES),
+            // In a full-access script too: the dialog then works with the
+            // account's own set.
+            OPEN_SCRIPT_WORKSPACE if !host.db().own_full_access() => Err(engine::PRIVILEGES),
             OPEN_SCRIPT_WORKSPACE => Ok(Flow::Suspend(
                 Suspend::Ui(UiRequest::Dialog(crate::AppDialog::ScriptWorkspace)),
                 Pending::Ui(UiPending::Halt),
@@ -1124,7 +1132,7 @@ impl Engine {
             OPEN_SETTINGS => ui(UiRequest::Dialog(crate::AppDialog::Preferences)),
             OPEN_FIND_REPLACE => ui(UiRequest::Dialog(crate::AppDialog::FindReplace)),
             OPEN_EDIT_SAVED_FINDS => ui(UiRequest::Dialog(crate::AppDialog::EditSavedFinds)),
-            id if DESIGN_DIALOGS.contains(&id) && !host.db().full_access() => {
+            id if DESIGN_DIALOGS.contains(&id) && !host.db().own_full_access() => {
                 Err(engine::PRIVILEGES)
             }
             id if UNSUPPORTED.contains(&id) => Err(error::UNAVAILABLE),
@@ -1485,7 +1493,13 @@ impl Engine {
         s: &Step,
         op: Edit,
     ) -> Result<(), u32> {
-        let v = self.field_value(host, f).ok_or(error::RECORD_MISSING)?;
+        // Cutting or pasting in a text one does not see would lose it.
+        if op != Edit::Copy && !Self::sees(host, f) {
+            return Err(engine::FIELD_DENIED);
+        }
+        let v = self
+            .shown_field_value(host, f)
+            .ok_or(error::RECORD_MISSING)?;
         let len = u32::try_from(v.chars().count()).unwrap_or(u32::MAX);
         let w = host.window();
         let active = (w.field == Some(f)).then(|| {
@@ -1549,8 +1563,8 @@ impl Engine {
             let (Some(t), Some(r)) = (db.table_of(occ), r) else {
                 return String::new();
             };
-            let v = db.value_rep(t.id, r, f, rep.max(1));
-            v.to_text().replace('\r', "\u{b}")
+            let v = db.shown_value(t.id, r, f, rep.max(1), None);
+            v.map_or(String::new(), |v| v.to_text().replace('\r', "\u{b}"))
         };
         let source = |occ: u32, r: usize| {
             if occ == to {

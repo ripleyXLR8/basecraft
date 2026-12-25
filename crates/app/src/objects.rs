@@ -199,7 +199,8 @@ pub fn object_value(
 ) -> calc::Value {
     match (o.field, owner) {
         (Some((_, f, rep)), Some((t, Some(r)))) => {
-            doc.db.value_rep(t, r, f as u32, rep.max(1) as u32)
+            let v = doc.db.shown_value(t, r, f as u32, rep.max(1) as u32, None);
+            v.unwrap_or_else(calc::Value::empty)
         }
         _ => calc::Value::text(o.text.clone().unwrap_or_default()),
     }

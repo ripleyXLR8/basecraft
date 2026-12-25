@@ -603,7 +603,8 @@ impl CustomFunctions {
 pub use external::{ExternalFiles, Origin};
 
 pub use access::{
-    ADMIN_ACCOUNT, Action, DENIED_MESSAGE, FIELD_DENIED, NO_ACCOUNT, PRIVILEGES, RECORD_DENIED,
+    ADMIN_ACCOUNT, Action, DENIED_MESSAGE, FIELD_DENIED, NO_ACCESS_TEXT, NO_ACCOUNT, PRIVILEGES,
+    RECORD_DENIED,
 };
 
 /// Who is logged in (`None`: a database built in memory, no restrictions)
@@ -626,6 +627,9 @@ pub struct Access {
     /// The records (table, index) the account may not view, in a file
     /// another one shows ([`Database::into_external`]).
     pub hidden: BTreeSet<(u32, usize)>,
+    /// A script with full access privileges is running a step (CAL-30
+    /// §2.3): nothing is refused.
+    pub elevated: bool,
 }
 
 /// Names for decompiling calculations into `calc`-parsable source.
@@ -845,6 +849,7 @@ impl Database {
                 pending: Vec::new(),
                 read_only: false,
                 hidden: BTreeSet::new(),
+                elevated: false,
             },
         })
     }
@@ -897,9 +902,18 @@ impl Database {
         file: &mut fmp12::File,
         edit: impl FnOnce(&mut Editor) -> Result<T, EditError>,
     ) -> Result<T, EditError> {
+        self.may_edit_schema()?;
+        self.edit_file(file, edit)
+    }
+
+    fn edit_file<T>(
+        &mut self,
+        file: &mut fmp12::File,
+        edit: impl FnOnce(&mut Editor) -> Result<T, EditError>,
+    ) -> Result<T, EditError> {
         let mut ed = Editor::open(file)?;
         let out = edit(&mut ed)?;
-        self.reload_schema(file, ed.finish()?)?;
+        self.reload(file, ed.finish()?)?;
         Ok(out)
     }
 
@@ -911,6 +925,20 @@ impl Database {
         file: &mut fmp12::File,
         bytes: Vec<u8>,
     ) -> Result<(), EditError> {
+        self.may_edit_schema()?;
+        self.reload(file, bytes)
+    }
+
+    /// SEC-02 §2.1: the schema is changed with full access only, as the
+    /// Manage dialogs and script steps open.
+    pub fn may_edit_schema(&self) -> Result<(), EditError> {
+        if self.full_access() {
+            return Ok(());
+        }
+        Err(EditError::Invalid(DENIED_MESSAGE.into()))
+    }
+
+    fn reload(&mut self, file: &mut fmp12::File, bytes: Vec<u8>) -> Result<(), EditError> {
         let new = file.replaced(bytes)?;
         let kept = self.tables.iter().map(|t| t.id).collect();
         let mut fresh = Database::load_except(&new, self.access.session.clone(), &kept)?;
@@ -978,6 +1006,8 @@ impl Database {
         }
         fresh.external_lists = std::mem::take(&mut self.external_lists);
         fresh.external = std::mem::take(&mut self.external);
+        // A full-access script's step or a layout command may reload twice.
+        fresh.access.elevated = self.access.elevated;
         *self = fresh;
         *file = new;
         for (t, fields) in defined {
@@ -1250,6 +1280,8 @@ impl Database {
         self.edit_schema(file, |ed| ed.add_value_list(name, source))
     }
 
+    /// Changes a value list, one the account may modify: a field's
+    /// « Modifier… » entry needs no full access.
     pub fn set_value_list(
         &mut self,
         file: &mut fmp12::File,
@@ -1257,7 +1289,10 @@ impl Database {
         name: &str,
         source: &fmp12::valuelists::Source,
     ) -> Result<(), EditError> {
-        self.edit_schema(file, |ed| ed.set_value_list(id, name, source))
+        if self.value_list_access(id) != fmp12::security::MODIFIABLE {
+            self.may_edit_schema()?;
+        }
+        self.edit_file(file, |ed| ed.set_value_list(id, name, source))
     }
 
     pub fn delete_value_list(&mut self, file: &mut fmp12::File, id: u32) -> Result<(), EditError> {
@@ -1814,7 +1849,8 @@ impl Database {
         let p = prefix.to_lowercase();
         let n = self.table(table).map_or(0, |t| t.records.len());
         let mut v: Vec<String> = (0..n)
-            .map(|r| self.value(table, r, field).to_text())
+            .filter_map(|r| self.shown_value(table, r, field, 1, None))
+            .map(|v| v.to_text())
             .filter(|s| {
                 let l = s.to_lowercase();
                 !p.is_empty() && l.starts_with(&p) && l != p
@@ -1833,7 +1869,7 @@ impl Database {
         let n = self.table(table).map_or(0, |t| t.records.len());
         let lang = find::text_language(self, table, field);
         let mut v: Vec<(Value, String)> = (0..n)
-            .map(|r| self.value(table, r, field))
+            .filter_map(|r| self.shown_value(table, r, field, 1, None))
             .map(|v| {
                 let t = v.to_text();
                 (v, t)
@@ -1854,17 +1890,30 @@ impl Database {
 
     /// Values of value list `id`: custom values, or the distinct values of
     /// its field (the values stored, sorted by the first or the second
-    /// field).
+    /// field). To show them: none of a list, field or record the account
+    /// has no access to.
     pub fn value_list_values(&self, id: u32) -> Vec<String> {
-        self.value_list_values_from(id, None)
+        if self.value_list_access(id) == fmp12::security::NO_ACCESS {
+            return Vec::new();
+        }
+        self.list_items(id, None, true)
     }
 
-    /// Like [`Database::value_list_values`]; a list of related values only
+    /// Every value of value list `id`, whatever the account sees
+    /// (validation, sort orders, calculations); a list of related values only
     /// takes the records related to `record` (occurrence, record index),
     /// none without it. SCH-06's `ValueListItems`
     /// (`fmstore::valuelists::items_of`) over the records in memory.
     pub fn value_list_values_from(&self, id: u32, record: Option<(u32, usize)>) -> Vec<String> {
-        let view = ValueListView { db: self, record };
+        self.list_items(id, record, false)
+    }
+
+    fn list_items(&self, id: u32, record: Option<(u32, usize)>, shown: bool) -> Vec<String> {
+        let view = ValueListView {
+            db: self,
+            record,
+            shown,
+        };
         let lists = fmstore::valuelists::ValueListFile::value_lists(&view);
         let Some(l) = lists.get(&id) else {
             return Vec::new();
@@ -1892,7 +1941,13 @@ impl Database {
         // `value_list_values_from`).
         let t = self.table_of(*to)?;
         let mut out = BTreeMap::new();
+        if self.value_list_access(id) == fmp12::security::NO_ACCESS {
+            return None;
+        }
         for r in 0..t.records.len() {
+            if !self.can_see(t.id, r, *field) || !self.can_see(t.id, r, *second) {
+                continue;
+            }
             let v = self.value(t.id, r, *field).to_text();
             if !v.is_empty() {
                 out.entry(v)
@@ -2094,8 +2149,8 @@ impl Database {
         values: &[(u32, String)],
         auto: bool,
     ) {
-        if let Some(code) = self.edit_denied(table, record, values) {
-            self.access.denied = Some(code);
+        let keys: Vec<u32> = values.iter().map(|(f, _)| *f).collect();
+        if self.refuse_edit(table, record, &keys) {
             return;
         }
         if self.foreign(table).is_some() {
@@ -2191,6 +2246,10 @@ impl Database {
     /// modification stamps.
     pub fn relookup(&mut self, table: u32, records: &[usize], field: u32) {
         for &r in records {
+            if !self.can(Action::Edit, table, Some(r)) {
+                self.access.denied = Some(RECORD_DENIED);
+                continue;
+            }
             let values = |db: &Self| {
                 db.table(table)
                     .and_then(|t| t.records.get(r))
@@ -2369,7 +2428,6 @@ impl Database {
     fn delete_one_foreign(&mut self, table: u32, record: usize) -> Vec<(u32, u32)> {
         if !self.can(Action::Delete, table, Some(record)) {
             self.access.denied = Some(RECORD_DENIED);
-            return Vec::new();
         }
         // Refused where a relationship of this file would delete its
         // records too: the two files could not be saved as one.
@@ -2626,7 +2684,7 @@ impl Database {
                 })
             };
             if let Some(vl) = f.def.validation_value_list().filter(fixed) {
-                let items = self.value_list_values(vl);
+                let items = self.value_list_values_from(vl, None);
                 let lower = items.iter().map(|s| s.to_ascii_lowercase()).collect();
                 k.lists.insert(vl, lower);
             }
@@ -2728,7 +2786,7 @@ impl Database {
                 match known.and_then(|k| k.lists.get(&vl)) {
                     Some(items) => !items.contains(&text.to_ascii_lowercase()),
                     None => !self
-                        .value_list_values(vl)
+                        .value_list_values_from(vl, None)
                         .iter()
                         .any(|x| x.eq_ignore_ascii_case(text)),
                 }
@@ -3871,6 +3929,8 @@ pub enum Order {
 struct ValueListView<'a> {
     db: &'a Database,
     record: Option<(u32, usize)>,
+    /// Only the values the account may see.
+    shown: bool,
 }
 
 impl fmstore::valuelists::ValueListFile for ValueListView<'_> {
@@ -3963,7 +4023,11 @@ impl fmstore::valuelists::ValueListFile for ValueListView<'_> {
         let Some(t) = self.db.table_of(occurrence) else {
             return String::new();
         };
-        self.db.value(t.id, record as usize, field).to_text()
+        let r = record as usize;
+        if self.shown && !self.db.can_see(t.id, r, field) {
+            return String::new();
+        }
+        self.db.value(t.id, r, field).to_text()
     }
 
     fn related(&self, from: u32, occurrence: u32) -> Vec<fmstore::valuelists::RecordId> {

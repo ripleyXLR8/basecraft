@@ -60,7 +60,7 @@ fn in_field(h: &Harness<'_, App>) -> bool {
     toolbar::last_focus(ctx).is_some_and(|f| ctx.memory(|m| m.has_focus(f.id)))
 }
 
-fn painted(h: &Harness<'_, App>) -> Vec<String> {
+pub(crate) fn painted(h: &Harness<'_, App>) -> Vec<String> {
     h.output()
         .shapes
         .iter()

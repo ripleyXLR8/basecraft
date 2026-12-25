@@ -1102,12 +1102,15 @@ impl Run {
         if let Some(code) = self.early.take() {
             e.session.last_error = code as u16;
         }
+        e.elevate(self, host);
         // The app may have moved to another record while the run waited.
         e.leave_open(host);
         if let Some(p) = self.pending.take() {
             e.answer(self, host, p, answer);
         }
         let st = e.drive(self, host);
+        // Between two runs the account's own privileges hold.
+        host.db().access.elevated = false;
         let at = Engine::place(host);
         e.left.insert(host.window().id, at);
         st
@@ -1124,7 +1127,11 @@ impl Run {
                 Status::Suspended(Suspend::Pause(_) | Suspend::Breakpoint | Suspend::Busy) => {
                     answer = Answer::Continue
                 }
-                Status::Suspended(Suspend::Ui(r)) => answer = host.ui(&r),
+                Status::Suspended(Suspend::Ui(r)) => {
+                    host.db().access.elevated = self.elevates(e, &r);
+                    answer = host.ui(&r);
+                    host.db().access.elevated = false;
+                }
             }
         }
     }
@@ -1140,6 +1147,15 @@ impl Run {
         self.pending = None;
         e.ret(self, host, None, false);
         true
+    }
+
+    /// Whether the host does what `r` asks with [Full Access]: the waiting
+    /// step is a full-access script's (CAL-30 §2.3). The host sets
+    /// [`engine::Access::elevated`] while it does it, and no longer. Not
+    /// for a dialog, which stays open for the user.
+    pub fn elevates(&self, e: &Engine, r: &UiRequest) -> bool {
+        !matches!(r, UiRequest::Dialog(_))
+            && (self.stack.frames.last()).is_some_and(|f| e.full_access.contains(&f.script))
     }
 
     /// Whether the run is waiting for an answer.
@@ -1695,6 +1711,10 @@ impl Engine {
         self.session.launch();
         let mut run = Run::new(Vec::new());
         match self.scripts.iter().position(|s| s.id == id) {
+            // SEC-02 §2.2: not with the account's « Accès refusé ».
+            Some(_) if host.db().script_access(id) == fmp12::security::NO_ACCESS => {
+                run.early = Some(engine::PRIVILEGES)
+            }
             Some(i) => self.push(host, &mut run, i, parameter.unwrap_or_else(Value::empty)),
             None => run.early = Some(error::SCRIPT_MISSING),
         }
@@ -1764,10 +1784,20 @@ impl Engine {
         run.stack.push(Frame::new(script.id, name, body, parameter));
     }
 
+    /// CAL-30 §2.3: a full-access script's steps run with [Full Access],
+    /// those of the scripts it calls with their own setting.
+    fn elevate(&self, run: &mut Run, host: &mut dyn Host) {
+        host.db().access.elevated = run
+            .stack
+            .top_mut()
+            .is_some_and(|f| self.full_access.contains(&f.script));
+    }
+
     /// Runs steps until the run ends or suspends.
     fn drive(&mut self, run: &mut Run, host: &mut dyn Host) -> Status {
         let mut busy = 0;
         loop {
+            self.elevate(run, host);
             if let Some(d) = run.alerts.pop_front() {
                 run.pending = Some(Pending::Alert);
                 return Status::Suspended(Suspend::Dialog(d));
@@ -2240,6 +2270,8 @@ impl Engine {
                 if fmstore::runtime::windowsteps::dialog_commits(&commits, a.button) {
                     for (t, v) in inputs.iter().zip(a.inputs) {
                         match t {
+                            // Shown empty and left so: not a change.
+                            Target::Field(f) if v.is_empty() && !Self::sees(host, *f) => {}
                             Target::Field(f) => {
                                 if let Err(e) = self.set_field(host, *f, Value::text(v)) {
                                     err = e;
@@ -2963,13 +2995,16 @@ impl Engine {
                     };
                     // SCR-13 §2.2 through fmstore::runtime::fieldsteps.
                     let (values, next) = fieldsteps::serials(&initial, increment, w.found.len());
+                    let mut n = 0;
                     for (&r, v) in w.found.iter().zip(values) {
                         let with = ReplaceWith::Value(v);
-                        replace_field_contents(host.db(), table, &[r], f.field, &with, auto_enter)
+                        let db = host.db();
+                        n += replace_field_contents(db, table, &[r], f.field, &with, auto_enter)
                             .map_err(|_| error::FIELD_MISSING)?;
                     }
                     let db = host.db();
                     if p.byte(4) == Some(1)
+                        && n > 0
                         && let Some(fd) = db
                             .tables
                             .iter_mut()
@@ -3301,7 +3336,9 @@ impl Engine {
                         .map(|v| v.to_text())
                         .unwrap_or_default();
                     let (f, value) = match &i.target {
-                        Target::Field(f) => (*f, self.field_value(host, *f).unwrap_or_default()),
+                        Target::Field(f) => {
+                            (*f, self.shown_field_value(host, *f).unwrap_or_default())
+                        }
                         Target::Variable(n) => (
                             FieldRef::default(),
                             datafiles::variable(&self.session.globals, frame, n).to_text(),
@@ -3625,6 +3662,10 @@ impl Engine {
     }
 
     fn go_to_layout(&mut self, host: &mut dyn Host, layout: u32) -> Result<(), u32> {
+        // 🔸 The code (SEC-02 §4): as a script with no access.
+        if host.db().layout_access(layout) == fmp12::security::NO_ACCESS {
+            return Err(engine::PRIVILEGES);
+        }
         self.commit(host)?;
         let current = host.window().layout;
         let db = host.db();
@@ -3723,6 +3764,23 @@ impl Engine {
     fn field_value(&mut self, host: &mut dyn Host, f: FieldRef) -> Option<String> {
         let (t, r) = Self::field_record(host, f).ok()?;
         Some(host.db().value(t, r, f.field).to_text())
+    }
+
+    /// Whether the account may see field `f` of the current record (or
+    /// of its first related record).
+    fn sees(host: &mut dyn Host, f: FieldRef) -> bool {
+        Self::field_key(host, f).is_none_or(|(t, r, key)| host.db().can_see(t, r, key))
+    }
+
+    /// [`Self::field_value`] to give out (clipboard, files): empty where
+    /// the account may not see it.
+    fn shown_field_value(&mut self, host: &mut dyn Host, f: FieldRef) -> Option<String> {
+        let v = self.field_value(host, f)?;
+        Some(if Self::sees(host, f) {
+            v
+        } else {
+            String::new()
+        })
     }
 
     /// Insert Text, Insert Calculated Result, Insert Current Date, Time
@@ -3835,9 +3893,13 @@ impl Engine {
         }
         let (_, r) = Self::field_record(host, f)?;
         let db = host.db();
+        let key = engine::rep_key(f.field, f.repetition.max(1) as u32);
+        // Before the record opens: a refused change leaves nothing behind.
+        if let Some(code) = db.edit_denied(tid, r, &[key]) {
+            return Err(code);
+        }
         // Containers join the table's store (Base64Decode, Insert File…).
         let text = db.store_value(tid, f.field, &v);
-        let key = engine::rep_key(f.field, f.repetition.max(1) as u32);
         if db.foreign(tid).is_some() {
             return self.set_foreign(host, (tid, r, f.field), key, text, &v);
         }
@@ -4121,8 +4183,10 @@ pub fn sort(
             let o = match o {
                 SortOrder::Ascending => Order::Ascending,
                 SortOrder::Descending => Order::Descending,
-                SortOrder::Custom(v) => Order::ValueList(db.value_list_values(*v)),
-                SortOrder::CustomReversed(v) => Order::ReversedValueList(db.value_list_values(*v)),
+                SortOrder::Custom(v) => Order::ValueList(db.value_list_values_from(*v, None)),
+                SortOrder::CustomReversed(v) => {
+                    Order::ReversedValueList(db.value_list_values_from(*v, None))
+                }
             };
             let key = if f.to == from {
                 f.field

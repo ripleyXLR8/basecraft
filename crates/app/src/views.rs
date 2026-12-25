@@ -438,6 +438,10 @@ impl App {
                 );
                 x += w;
                 let (name, is_calc, _) = names.get(&f).cloned().unwrap_or_default();
+                if !d.db.can_see(t, rec, f) {
+                    cell_text(ui, cell, engine::NO_ACCESS_TEXT, &name, f);
+                    continue;
+                }
                 if is_calc || !d.db.can_edit_field(t, rec, f) {
                     // As the window sees it: summaries over the found set.
                     let fs = engine::FoundSet {
@@ -527,7 +531,10 @@ impl App {
                 let v = d
                     .related(layout_to, rec, *to)
                     .first()
-                    .and_then(|r| Some(d.db.value(d.db.table_of(*to)?.id, *r, *f).to_text()))
+                    .and_then(|r| {
+                        let v = d.db.shown_value(d.db.table_of(*to)?.id, *r, *f, 1, None);
+                        Some(v.map_or(engine::NO_ACCESS_TEXT.into(), |v| v.to_text()))
+                    })
                     .unwrap_or_default();
                 cell_text(ui, cell, &v, name, *f);
             }
@@ -575,7 +582,9 @@ impl App {
                 let num = names.get(&f).is_some_and(|n| n.2);
                 let known = shown.totals.borrow().get(&f).cloned();
                 let total = known.unwrap_or_else(|| {
-                    let texts = found.iter().map(|r| d.db.value(t, *r, f).to_text());
+                    // Only the values the account may see count.
+                    let seen = |r: &usize| d.db.shown_value(t, *r, f, 1, None);
+                    let texts = found.iter().filter_map(seen).map(|v| v.to_text());
                     let total = if num {
                         let sum: f64 = texts.filter_map(|s| s.trim().parse::<f64>().ok()).sum();
                         sum.to_string()

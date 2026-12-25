@@ -1812,3 +1812,56 @@ fn pdf_checkbox_set_items() {
     }
     assert!(!has(&bytes, "(Ada) Tj") && !has(&bytes, "(Cinq) Tj"));
 }
+
+/// An account of a copy of [Read-Only Access] changed by `change`.
+fn access(change: impl FnOnce(&mut fmp12::security::PrivilegeSet)) -> engine::Access {
+    use fmp12::security::{Account, Security};
+    let blank = include_bytes!("../../fmp12/assets/blank.fmp12").to_vec();
+    let mut sec = Security::load(&fmp12::File::from_bytes(blank).unwrap()).unwrap();
+    let mut set = sec.sets[2].clone();
+    change(&mut set);
+    let id = sec.add_set(set);
+    sec.add_account(Account::new("v", "test123", id));
+    engine::Access {
+        session: Some(sec.login("v", "test123").unwrap()),
+        ..Default::default()
+    }
+}
+
+/// SEC-02 §2.5: a PDF holds no value the account cannot see, in a field
+/// object nor in a merge field: `<No Access>`, as Browse mode.
+#[test]
+fn pdf_leaves_unseen_values_out() {
+    use fmp12::security::{NO_ACCESS, TableAccess};
+    let mut db = db(&PEOPLE);
+    db.access = access(|s| {
+        let mut t = TableAccess {
+            access: fmp12::security::RecordAccess::ALL,
+            ..Default::default()
+        };
+        t.fields.insert(NAME, NO_ACCESS);
+        t.fields.insert(CITY, NO_ACCESS);
+        s.tables.insert(T, t);
+    });
+    let sort = [(CITY, Order::Ascending)];
+    let found = sorted(&db);
+    let (bytes, _) = pdf(
+        &db,
+        &Charts::new(),
+        1,
+        &found,
+        &sort,
+        &Paper::letter(),
+        None,
+    )
+    .unwrap();
+    for (s, there) in [
+        ("(Ada) Tj", false),
+        ("Rome", false),
+        ("(<No Access>) Tj", true),
+        ("(City: <No Access>) Tj", true),
+        ("(30) Tj", true),
+    ] {
+        assert_eq!(has(&bytes, s), there, "{s}");
+    }
+}

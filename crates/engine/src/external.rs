@@ -406,8 +406,8 @@ impl Database {
             if x.values.is_empty() {
                 continue;
             }
-            if let Some(code) = self.edit_denied(t, r, &x.values) {
-                self.access.denied = Some(code);
+            let keys: Vec<u32> = x.values.iter().map(|(k, _)| *k).collect();
+            if self.refuse_edit(t, r, &keys) {
                 continue;
             }
             self.set_foreign(t, r, &x.values, true);

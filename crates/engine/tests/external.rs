@@ -499,6 +499,48 @@ fn the_other_files_privileges_refuse_changes() {
     assert!(db.foreign_pending());
 }
 
+/// A record the other file's account may delete but not view is refused
+/// here, and stays: a deletion refused leaves nothing pending.
+#[test]
+fn a_hidden_record_of_the_other_file_is_not_deleted() {
+    let o = orders();
+    let t = fmp12::schema::tables(&o).unwrap()[0].id;
+    let s = Security::load(&o).unwrap();
+    let admin = s.login("Admin", "").unwrap();
+    let mut new = s.clone();
+    let mut set = new.sets[1].clone();
+    let mut access = security::RecordAccess::ALL;
+    access.view = security::Level::No;
+    let ta = security::TableAccess {
+        access,
+        ..Default::default()
+    };
+    set.name = "Blind".into();
+    set.tables.insert(t, ta);
+    let sid = new.add_set(set);
+    new.add_account(security::Account::new("blind", "test123", sid));
+    let a = new.accounts.iter_mut().find(|a| a.name == "Admin").unwrap();
+    a.set_password("test123");
+    let o = o
+        .replaced(security::save(&o, &admin, &new).unwrap())
+        .unwrap();
+    let blind = Database::load_as(&o, "blind", "test123").unwrap();
+    // That file alone would let it go.
+    assert!(blind.can(Action::Delete, t, Some(0)));
+    let mut x = two(&o, Err(212));
+    let locale = x.db.locale.clone();
+    let view = Arc::new(blind.into_writable_external(x.other, &locale));
+    x.db.attach_external(&mut x.f, [(x.other, Ok(view))].into())
+        .unwrap();
+    let db = &mut x.db;
+    assert!(db.delete_record(x.ext, 0).is_empty());
+    assert_eq!(db.last_denied(), Some(engine::RECORD_DENIED));
+    assert!(!db.foreign_pending());
+    assert!(db.delete_records(x.ext, &[0, 1]).is_empty());
+    assert!(!db.foreign_pending());
+    assert_eq!(db.table(x.ext).unwrap().records.len(), 4);
+}
+
 /// The other file's auto-enter, calculations and validation apply, its
 /// values in its own formats.
 #[test]

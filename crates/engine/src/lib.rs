@@ -2428,6 +2428,7 @@ impl Database {
     fn delete_one_foreign(&mut self, table: u32, record: usize) -> Vec<(u32, u32)> {
         if !self.can(Action::Delete, table, Some(record)) {
             self.access.denied = Some(RECORD_DENIED);
+            return Vec::new();
         }
         // Refused where a relationship of this file would delete its
         // records too: the two files could not be saved as one.

@@ -271,10 +271,20 @@ impl App {
             script::Mode::Preview => Mode::Preview,
             script::Mode::Browse => Mode::Browse,
         });
-        if let Some(t) = self.table() {
-            self.found.insert(t, window.found);
-            self.current.insert(t, window.current);
-            self.sorted.insert(t, window.sorted);
+        self.take_found(window);
+    }
+
+    /// Records `del` (sorted indexes) of table `t` are gone: the back
+    /// windows' found sets follow.
+    pub(crate) fn back_windows_forget(&mut self, t: u32, del: &[usize]) {
+        if let (Some(e), Some(d)) = (self.engine.as_mut(), self.doc.as_ref()) {
+            e.records_removed(&d.db, t, del);
+        }
+        for x in self.wins.extras.values_mut() {
+            if let Some(f) = x.found.get_mut(&t) {
+                let at = x.current.entry(t).or_default();
+                script::renumber_set(f, at, &|r| script::after_removal(del, r));
+            }
         }
     }
 
@@ -297,7 +307,7 @@ impl App {
     /// Exchanges the front window with background window `i`. Twice with
     /// the same `i` gives the windows back as they were.
     fn swap_with(&mut self, i: usize) -> bool {
-        let Some(front) = self.script_window() else {
+        let Some(front) = self.whole_window() else {
             return false;
         };
         let front_name = front.name.clone();
@@ -353,7 +363,7 @@ impl App {
         // is the one saved in the file, without the source window's
         // unsaved changes (🔸 in APP-13 §5); saving one window's layout
         // then the other's keeps the last.
-        let (Some(front), Some(d)) = (self.script_window(), self.doc.as_ref()) else {
+        let (Some(front), Some(d)) = (self.whole_window(), self.doc.as_ref()) else {
             return;
         };
         let fresh = design::Designer::new(d, self.layout);

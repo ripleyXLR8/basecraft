@@ -106,7 +106,7 @@ fn record_commit_and_load() {
     assert_eq!(global(&e, "$$log"), "A");
     assert_eq!(global(&e, "$$err"), "20");
     assert_eq!(h.h.win.current, 0, "the step was canceled");
-    assert!(e.open.is_some(), "still uncommitted");
+    assert!(!e.open.is_empty(), "still uncommitted");
 
     let mut h = host(&on);
     let mut e = engine(main, true);

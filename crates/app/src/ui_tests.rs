@@ -5113,3 +5113,58 @@ fn manage_steps_pause_and_error_104_alerts() {
     assert_eq!(a.len(), 1);
     assert_eq!(a[0].buttons, ["OK"]);
 }
+
+/// SCR-11 §2.1 through the app: a script that goes to another table's
+/// layout and back leaves the record the user was on; a record deleted in
+/// one window (Records › Delete Record, confirmed) leaves the found set
+/// and the current record of the window behind right.
+#[test]
+fn found_sets_across_layouts_and_windows() {
+    let mut app = shop_app();
+    let d = app.doc.as_mut().unwrap();
+    let on = |n: &str| d.layouts.iter().position(|l| l.name == n).unwrap();
+    let (clients, invoices) = (on("Clients"), on("Invoices"));
+    let ids = [clients, invoices].map(|l| d.layouts[l].id);
+    let ct = d.db.tables.iter().find(|t| t.name == "Clients").unwrap().id;
+    d.db.new_record(ct).unwrap();
+    app.layout = clients;
+    app.found.insert(ct, vec![1, 2]);
+    app.current.insert(ct, 1);
+    let go = |l: u32| {
+        let mut s = Step::new(id::GO_TO_LAYOUT);
+        s.params = StepParams::GoToLayout {
+            dest: fmp12::scripts::LayoutDest::Layout(l),
+            animation: Default::default(),
+        };
+        s
+    };
+    let mut h = harness_for(app);
+    h.run_steps(3);
+    let app = h.state_mut();
+    let scripts = &mut app.engine.as_mut().unwrap().scripts;
+    scripts.push(fmp12::scripts::Script {
+        id: 961,
+        name: "There and back".into(),
+        options: 0,
+        steps: vec![go(ids[1]), go(ids[0])],
+    });
+    app.pending_script = Some(961);
+    h.run_steps(4);
+    let app = h.state_mut();
+    assert_eq!(app.layout, clients);
+    assert_eq!((&app.found[&ct], app.current[&ct]), (&vec![1, 2], 1));
+    // A second window on the same records deletes Bob.
+    let first = app.front_name();
+    app.new_window();
+    app.current.insert(ct, 0);
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::E);
+    h.run_steps(2);
+    h.get_by_label("Delete").click();
+    h.run_steps(3);
+    let app = h.state_mut();
+    assert_eq!(app.found[&ct], [1]);
+    app.select_window(&first);
+    // Of Ada and the new record, the latter is found, and current.
+    assert_eq!((&app.found[&ct], app.current[&ct]), (&vec![1], 0));
+}

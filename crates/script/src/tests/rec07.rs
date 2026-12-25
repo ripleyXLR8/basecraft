@@ -873,6 +873,37 @@ fn rec07_v13() {
     }
 }
 
+/// v1.4 X67–X69: Insert Calculated Result and Paste are data entry too,
+/// Set Field is not.
+#[test]
+fn rec07_v14_data_entry_steps() {
+    let mut h = host13();
+    let n0 = h.db.tables[0].records.len();
+    let icr = raw_step(id::INSERT_CALCULATED_RESULT, T, VD, &[c("50")], 0x1000);
+    let paste = raw_step(id::PASTE, T, VD, &[], 0x1000);
+    for (label, s, want) in [
+        ("X68", icr, 503),
+        ("X69", paste, 503),
+        ("X67", set_field(VD, "50"), 0),
+    ] {
+        let steps = vec![
+            step(id::SET_ERROR_CAPTURE, StepParams::Switch(true)),
+            open(),
+            plain(id::NEW_RECORD),
+            s,
+            var_c(&h, "$$step", "Get ( LastError )"),
+            commit(),
+            exit_c(&h, "$$step & \"/\" & Get ( LastError )"),
+        ];
+        let mut e = Engine::new(vec![script(1, steps)]);
+        e.clipboard = Some("50".into());
+        let o = e.perform(&mut h, 1, None);
+        assert_eq!(o.result.to_text(), format!("0/{want}"), "{label}");
+        let saved = usize::from(want == 0);
+        assert_eq!(h.db.tables[0].records.len(), n0 + saved, "{label}");
+    }
+}
+
 /// X24, X25: Commit Transaction needs its Open; Revert stands anywhere.
 #[test]
 fn rec07_v13_editor_check() {

@@ -3623,10 +3623,10 @@ fn shape(step: u16) -> Option<Shape> {
             related: true,
             layout: true,
             flags: &[
-                (0x100, "Show only related records", false),
+                (0x200_0000, "Show only related records", false),
                 (0x200, "Match all records in current found set", false),
                 (0x2_0000, "Show in new window", false),
-                (0x200_0000, "Use external table's layouts", false),
+                (0x100, "Use external table's layouts", false),
             ],
             calcs: GEOMETRY,
             note: Some("The new window's style is kept as stored."),

@@ -461,7 +461,7 @@ fn go_to_related_record() {
             .insert((vec![128], 17), vec![3, 0xD0, (lo >> 8) as u8, lo as u8]);
         s
     };
-    let (_, o) = go(&mut h, vec![gtrr(0x100)]);
+    let (_, o) = go(&mut h, vec![gtrr(0x200_0000)]);
     assert_eq!(o.last_error, 0);
     assert_eq!(h.win.layout, clients);
     // Only the related client (Ada), not Bob.
@@ -469,7 +469,7 @@ fn go_to_related_record() {
     // From Clients back to Invoices on the current layout: 414.
     let back = {
         let lo = (ito - 128) as u16;
-        let mut s = rawp(sid::GO_TO_RELATED_RECORD, &[], 0x100, 1);
+        let mut s = rawp(sid::GO_TO_RELATED_RECORD, &[], 0x200_0000, 1);
         s.raw_params
             .kv
             .insert((vec![128], 17), vec![3, 0xD0, (lo >> 8) as u8, lo as u8]);
@@ -485,7 +485,7 @@ fn go_to_related_record() {
             .unwrap()
             .id;
     h.win = Window::new(&h.db, invoices);
-    let (e, o) = go(&mut h, vec![gtrr(0x2_0100)]);
+    let (e, o) = go(&mut h, vec![gtrr(0x202_0000)]);
     assert_eq!(o.last_error, 0);
     assert_eq!(e.windows.len(), 1);
     assert_eq!(e.windows[0].layout, invoices);

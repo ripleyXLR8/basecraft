@@ -706,7 +706,7 @@ did not know; those steps were left out below.
 | Set Error Logging | 0 | `0x2_0000` On, `0x1_0000` always, `0x4000` with a calculation | [128] custom debug information |
 | Set Layout Object Animation, Allow User Abort | 0 | `0x2_0000` On | — |
 | Go to Portal Row | 1 first, 2 last, 3 previous, 4 next, 5 by calculation | `0x1000` select, `0x2000` exit after last, `0x80` no dialog | [128] row calculation; [128] key 3 `ffffffff` |
-| Go to Related Record | 1 current layout, 5 layout (inline) | `0x100` show only related records, `0x200` match all records of the found set, `0x2_0000` new window, `0x200_0000` use external table's layouts, `0x8` with a layout | [128] key 17 the related occurrence (`03 D0 hi lo`); new window: [128] key 3 style, [128] name, [129] height, [130] width, [131] top, [132] left |
+| Go to Related Record | 1 current layout, 5 layout (inline) | `0x200_0000` show only related records, `0x200` match all records of the found set, `0x2_0000` new window, `0x100` use external table's layouts (SCR-11 §2.5, N18), `0x8` with a layout | [128] key 17 the related occurrence (`03 D0 hi lo`); new window: [128] key 3 style, [128] name, [129] height, [130] width, [131] top, [132] left |
 | Cut, Copy, Paste, Clear | 0 | `0x1000` select entire contents, `0x200` Paste without style | inline field (none: the active field; Copy with none copies the record) |
 | Set Selection | 0 | `0x4000` | inline field; [128] start, [129] end |
 | Undo/Redo | 1 undo, 2 redo, 3 toggle | — | — |

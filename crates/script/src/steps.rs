@@ -137,9 +137,10 @@ pub(crate) mod bit {
     pub const EXIT_AFTER_LAST: u32 = 0x2000;
     /// Set Layout Object Animation and other switches: On.
     pub const ON: u32 = 0x2_0000;
-    /// Go to Related Record: show only related records, match all
-    /// records of the found set, show in a new window.
-    pub const ONLY_RELATED: u32 = 0x100;
+    /// Go to Related Record (SCR-11 §2.5, N18): show only related
+    /// records, match all records of the found set, show in a new window.
+    /// `0x100` is « use external table's layouts ».
+    pub const ONLY_RELATED: u32 = 0x200_0000;
     pub const MATCH_ALL: u32 = 0x200;
     pub const NEW_WINDOW: u32 = 0x2_0000;
 }
@@ -270,14 +271,9 @@ impl Engine {
             // Editing.
             CUT | sid::COPY | CLEAR => self.cut_copy_clear(host, s),
             SELECT_ALL => {
-                // No active field: nothing to select (3 without a record).
+                // SCR-12 §2.5 (Q): 3 with no active field.
                 let Some(f) = host.window().field else {
-                    let none = Self::context(host).2.is_none();
-                    return Some(if none {
-                        Err(error::UNAVAILABLE)
-                    } else {
-                        Ok(Flow::Next)
-                    });
+                    return Some(Err(error::UNAVAILABLE));
                 };
                 let len = self.field_value(host, f).map_or(0, |v| v.chars().count());
                 host.window().selection = (0, len);
@@ -405,7 +401,7 @@ impl Engine {
             // Records.
             OPEN_RECORD => {
                 let r =
-                    fmstore::runtime::recordsteps::open_record(&mut crate::Recs { e: self, host });
+                    fmstore::runtime::recordsteps::open_record(&mut crate::Recs::new(self, host));
                 crate::recordsteps::code(r).map(|()| Flow::Next)
             }
             COPY_RECORD | COPY_ALL_RECORDS => self.copy_records(host, s.id == COPY_ALL_RECORDS),
@@ -425,16 +421,18 @@ impl Engine {
                     .ok_or(err::TABLE_MISSING)?
                     .records
                     .len();
-                self.close_open();
+                self.close_open(host.window().id);
                 let all: Vec<usize> = (0..n).collect();
                 if dialog {
                     return Ok(confirm_delete(
                         "Permanently delete ALL records in this table?",
                         table,
                         all,
+                        false,
                     ));
                 }
-                delete_records(host, table, &all);
+                // 🔸 Whether FileMaker deletes the related records here.
+                self.delete_records(host, table, &all, false)?;
                 Ok(Flow::Next)
             })(),
             // With a stored file and no dialog they run as stored.
@@ -998,7 +996,13 @@ impl Engine {
                     return Ok(Flow::Next);
                 }
                 self.commit(host)?;
-                let w = host.window().clone();
+                let mut found = Vec::new();
+                let front = host.window().clone();
+                for w in std::iter::once(&front).chain(&self.windows) {
+                    if let Some((to, t)) = layout_table(host.db(), w.layout) {
+                        found.push((w.id, to, w.found_state(t.id)));
+                    }
+                }
                 let records = host
                     .db()
                     .tables
@@ -1007,8 +1011,7 @@ impl Engine {
                     .collect();
                 self.transaction = Some(crate::Transaction {
                     records,
-                    found: w.found,
-                    current: w.current,
+                    found,
                     level: 0,
                     skip_auto: o & 0x1000 != 0,
                     skip_validation: o & 0x100 != 0,
@@ -1164,9 +1167,10 @@ impl Engine {
                 "Permanently delete this related record?",
                 table,
                 vec![r],
+                true,
             ));
         }
-        delete_records(host, table, &[r]);
+        self.delete_records(host, table, &[r], true)?;
         host.window().portal_row = 0;
         Ok(Flow::Next)
     }
@@ -1522,6 +1526,7 @@ impl Engine {
             Err(e) if e.keeps_found_set() => return Err(u32::from(e.code())),
             Err(e) => {
                 w.found.clear();
+                w.unsort_empty();
                 return Err(u32::from(e.code()));
             }
         };

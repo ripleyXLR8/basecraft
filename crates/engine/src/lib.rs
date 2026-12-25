@@ -2212,27 +2212,47 @@ impl Database {
     /// records related through relationships set to delete them (and so
     /// on). Returns the deleted records as (table, record id).
     pub fn delete_record(&mut self, table: u32, record: usize) -> Vec<(u32, u32)> {
-        let Some(id) = self
-            .table(table)
-            .and_then(|t| t.records.get(record))
-            .map(|r| r.id)
-        else {
+        if self.table(table).is_none_or(|t| record >= t.records.len()) {
             return Vec::new();
-        };
+        }
         if !self.can(Action::Delete, table, Some(record)) {
             self.access.denied = Some(RECORD_DENIED);
             return Vec::new();
         }
-        let mut gone: Vec<(u32, u32)> = vec![(table, id)];
+        self.remove_records(table, &[record], true)
+            .into_iter()
+            .map(|(t, _, id)| (t, id))
+            .collect()
+    }
+
+    /// Removes `records` (indexes) of `table`, with `cascade` also the
+    /// records their relationships delete, and so on; the account's
+    /// privileges are the caller's to check. Returns each record removed
+    /// as (table, index it had, record id).
+    pub fn remove_records(
+        &mut self,
+        table: u32,
+        records: &[usize],
+        cascade: bool,
+    ) -> Vec<(u32, usize, u32)> {
+        let mut gone: Vec<(u32, usize, u32)> = Vec::new();
+        let mut at: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        let mut add = |gone: &mut Vec<(u32, usize, u32)>, t: &Table, r: usize| {
+            if let Some(rec) = t.records.get(r)
+                && at.entry(t.id).or_default().insert(r)
+            {
+                gone.push((t.id, r, rec.id));
+            }
+        };
+        if let Some(t) = self.tables.iter().find(|t| t.id == table) {
+            for &r in records {
+                add(&mut gone, t, r);
+            }
+        }
+        // Nothing moves until the end: indexes stay good while following.
         let mut i = 0;
-        while let Some(&(t, rid)) = gone.get(i) {
+        while let Some(&(t, idx, _)) = gone.get(i).filter(|_| cascade) {
             i += 1;
-            let Some(idx) = self
-                .table(t)
-                .and_then(|x| x.records.iter().position(|r| r.id == rid))
-            else {
-                continue;
-            };
             for rel in &self.relationships {
                 for (a, b, delete) in [
                     (rel.left, rel.right, rel.right_cascade_delete()),
@@ -2246,16 +2266,19 @@ impl Database {
                         continue;
                     };
                     for j in self.hop(a, &[idx], b, rel) {
-                        let k = (tb.id, tb.records[j].id);
-                        if !gone.contains(&k) {
-                            gone.push(k);
-                        }
+                        add(&mut gone, tb, j);
                     }
                 }
             }
         }
         for t in self.tables.iter_mut() {
-            t.records.retain(|r| !gone.contains(&(t.id, r.id)));
+            if let Some(del) = at.get(&t.id) {
+                let mut n = 0;
+                t.records.retain(|_| {
+                    n += 1;
+                    !del.contains(&(n - 1))
+                });
+            }
         }
         gone
     }

@@ -1286,6 +1286,7 @@ impl App {
             view: self.view,
             page: self.page,
             pages: self.pages,
+            saved: BTreeMap::new(),
             ..self.win.clone()
         };
         window.layout = d.layouts.get(self.layout)?.id;
@@ -1352,6 +1353,52 @@ impl App {
         Some(window)
     }
 
+    /// [`App::script_window`] with the found sets of the other tables, for
+    /// the layouts a script goes to (SCR-11 §2.1).
+    // ponytail: the app keeps one found set per table, the script engine
+    // one per occurrence: two occurrences of one table share theirs between
+    // runs.
+    fn whole_window(&mut self) -> Option<script::Window> {
+        let mut w = self.script_window()?;
+        let t = self.table()?;
+        let db = &self.doc.as_ref()?.db;
+        for l in &db.layouts {
+            let to = (l.table_occurrence & 0xFFF) as u32;
+            let Some(b) = db.table_of(to).map(|x| x.id).filter(|b| *b != t) else {
+                continue;
+            };
+            let Some(found) = self.found.get(&b) else {
+                continue;
+            };
+            w.saved.entry(to).or_insert_with(|| {
+                let sort = self.win.saved.get(&to).filter(|s| s.found == *found);
+                std::sync::Arc::new(script::FoundState {
+                    table: b,
+                    found: found.clone(),
+                    current: self.current.get(&b).copied().unwrap_or(0),
+                    sorted: self.sorted.get(&b).copied().unwrap_or(false),
+                    sort: sort.map(|s| s.sort.clone()).unwrap_or_default(),
+                })
+            });
+        }
+        Some(w)
+    }
+
+    /// Takes a window's found sets back: its layout's and those it kept.
+    fn take_found(&mut self, window: script::Window) {
+        let t = self.table();
+        for s in window.saved.values().filter(|s| Some(s.table) != t) {
+            self.found.insert(s.table, s.found.clone());
+            self.current.insert(s.table, s.current);
+            self.sorted.insert(s.table, s.sorted);
+        }
+        if let Some(t) = t {
+            self.found.insert(t, window.found);
+            self.current.insert(t, window.current);
+            self.sorted.insert(t, window.sorted);
+        }
+    }
+
     /// The active portal row: its occurrence, record and row number.
     fn active_row(&mut self) -> Option<(u32, usize, usize)> {
         let (pto, _, _) = self.m8.portal_row?;
@@ -1380,7 +1427,7 @@ impl App {
         f: impl FnOnce(&mut script::Engine, &mut AppHost) -> R,
     ) -> Option<R> {
         let mode = self.mode();
-        let window = self.script_window()?;
+        let window = self.whole_window()?;
         let other_windows = self.other_windows();
         let row = self.active_row();
         let d = self.doc.as_mut()?;
@@ -1446,24 +1493,16 @@ impl App {
                 .map(|r| (r.criteria.iter().cloned().collect(), r.omit))
                 .collect();
         }
-        if let Some(t2) = self.table() {
-            self.found.insert(t2, window.found);
-            self.current.insert(t2, window.current);
-            self.sorted.insert(t2, window.sorted);
-        }
+        let (sorted, sort) = (window.sorted, window.sort.clone());
+        self.take_found(window);
         // LAY-12 §2.4: the script's sort is the found set's (sub-summaries
         // in List view and Preview).
-        if !window.sorted {
+        if !sorted {
             self.last_sort.clear();
-        } else if self
-            .last_sort
-            .iter()
-            .map(|k| k.0)
-            .ne(window.sort.iter().copied())
-        {
-            // ponytail: `window.sort` has no directions; the groups only
-            // need the fields.
-            self.last_sort = window.sort.iter().map(|f| (*f, Order::Ascending)).collect();
+        } else if self.last_sort.iter().map(|k| k.0).ne(sort.iter().copied()) {
+            // ponytail: `sort` has no directions; the groups only need the
+            // fields.
+            self.last_sort = sort.iter().map(|f| (*f, Order::Ascending)).collect();
         }
         // FND-08: the script's Perform Finds join the recent finds (🔸
         // §5; fmstore's runtime records them too), on the layout now front.

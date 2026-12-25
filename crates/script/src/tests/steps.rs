@@ -531,7 +531,7 @@ fn perform_find_related_field() {
         );
         let (_, o) = go(&mut h, vec![find]);
         assert_eq!(o.last_error, err, "{omit} {t}");
-        assert_eq!(h.win.found, want, "{omit} {t}");
+        assert_eq!(*h.win.found, want, "{omit} {t}");
     }
 }
 

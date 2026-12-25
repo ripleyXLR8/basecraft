@@ -9,7 +9,7 @@
 //! target field's repetitions, or into separate records with
 //! [`Options::split_repetitions`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use fmp12::schema::{DataType, FieldKind};
@@ -493,6 +493,29 @@ pub fn import(
     }
     let loc = db.locale.clone();
     let mut report = Report::default();
+    let mut known = db.known(table);
+    // Update mode: the found set's positions by match values, in order, so
+    // that a row does not look at every record.
+    let key_of = |vals: &BTreeMap<u32, String>| -> Vec<String> {
+        match_ids
+            .iter()
+            .map(|f| {
+                vals.get(f)
+                    .map_or_else(String::new, |s| s.to_ascii_lowercase())
+            })
+            .collect()
+    };
+    let mut by_key: HashMap<Vec<String>, BTreeSet<usize>> = HashMap::new();
+    let mut place: HashMap<usize, Vec<usize>> = HashMap::new();
+    if matches!(opts.mode, Mode::Update { .. }) {
+        for (i, &r) in found.iter().enumerate() {
+            by_key
+                .entry(key_of(&db.tables[ti].records[r].values))
+                .or_default()
+                .insert(i);
+            place.entry(r).or_default().push(i);
+        }
+    }
     for (k, row) in rows.iter().enumerate() {
         let line = lines[k];
         // (field, repetitions, stored text per repetition)
@@ -536,19 +559,14 @@ pub fn import(
         let dest: Vec<usize> = match &opts.mode {
             Mode::Add => Vec::new(),
             Mode::Update { .. } if no_match => Vec::new(),
-            Mode::Update { .. } => found
-                .iter()
-                .copied()
-                .filter(|&r| {
-                    match_ids.iter().all(|&f| {
-                        let have = db.tables[ti].records[r]
-                            .values
-                            .get(&f)
-                            .map_or("", |s| s.as_str());
-                        have.eq_ignore_ascii_case(get(f))
-                    })
-                })
-                .collect(),
+            Mode::Update { .. } => {
+                let key: Vec<String> = match_ids
+                    .iter()
+                    .map(|&f| get(f).to_ascii_lowercase())
+                    .collect();
+                let hits = by_key.get(&key).into_iter().flatten();
+                hits.map(|&i| found[i]).collect()
+            }
             Mode::Replace { .. } => found.get(k).copied().into_iter().collect(),
         };
         let add = dest.is_empty()
@@ -596,8 +614,10 @@ pub fn import(
             // Stored calculations follow the values imported (CAL-03).
             let keys = crate::stored::changed_keys(&before, &db.tables[ti].records[r].values);
             db.recalc(table, r, &keys);
+            let old = (!new).then_some(&before);
+            known.moved(old, Some(&db.tables[ti].records[r].values));
             let mut rejected = false;
-            for e in db.validate(table, r) {
+            for e in db.validate_known(table, r, &known) {
                 rejected |= e.always;
                 report.errors.push(RowError {
                     row: line,
@@ -608,12 +628,23 @@ pub fn import(
             }
             if rejected {
                 skipped_row = true;
+                known.moved(Some(&db.tables[ti].records[r].values), old);
                 if new {
                     db.tables[ti].records.remove(r);
                 } else {
                     db.tables[ti].records[r].values = before;
                 }
                 continue;
+            }
+            // A lookup or an auto-enter calculation may write a match field.
+            if let Some(at) = place.get(&r) {
+                let (was, is) = (key_of(&before), key_of(&db.tables[ti].records[r].values));
+                if was != is {
+                    for i in at {
+                        by_key.entry(was.clone()).or_default().remove(i);
+                        by_key.entry(is.clone()).or_default().insert(*i);
+                    }
+                }
             }
             let id = db.tables[ti].records[r].id;
             if new {

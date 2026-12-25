@@ -335,7 +335,7 @@ mod native {
             let tid = host.db().table_of(to).ok_or(error::FIELD_MISSING)?.id;
             let w = host.window().clone();
             let records: Vec<usize> = if tid == table {
-                w.found.clone()
+                w.found.to_vec()
             } else {
                 match w.record() {
                     Some(r) => host.db().related(layout_to, r, to),

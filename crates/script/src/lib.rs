@@ -115,8 +115,9 @@ pub struct Window {
     pub layout: u32,
     pub mode: Mode,
     /// Found set: record indexes into the layout table's `records`, in
-    /// display order.
-    pub found: Vec<usize>,
+    /// display order. A copy of the window (each calculation takes one)
+    /// shares it.
+    pub found: engine::Tracked<Vec<usize>>,
     /// Current record: index into `found`.
     pub current: usize,
     pub sorted: bool,
@@ -186,7 +187,7 @@ pub struct Window {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FoundState {
     pub table: u32,
-    pub found: Vec<usize>,
+    pub found: engine::Tracked<Vec<usize>>,
     pub current: usize,
     pub sorted: bool,
     pub sort: Vec<u32>,
@@ -247,7 +248,7 @@ impl Window {
             (navsteps::Entered::Saved, Some(s)) => self.show_found(Arc::unwrap_or_clone(s)),
             (navsteps::Entered::Kept, _) => {}
             _ => self.show_found(FoundState {
-                found: (0..n).collect(),
+                found: (0..n).collect::<Vec<_>>().into(),
                 ..Default::default()
             }),
         }
@@ -287,7 +288,7 @@ impl Window {
 
     /// The found set in another order: the current record stays current
     /// (FND-05 §2.5).
-    fn reorder(&mut self, found: Vec<usize>) {
+    fn reorder(&mut self, found: engine::Tracked<Vec<usize>>) {
         let r = self.record();
         self.found = found;
         let at = self.found.iter().position(|x| Some(*x) == r);
@@ -367,7 +368,7 @@ impl Default for Window {
             id: 0,
             layout: 0,
             mode: Mode::Browse,
-            found: Vec::new(),
+            found: Default::default(),
             current: 0,
             sorted: false,
             sort: Vec::new(),
@@ -409,7 +410,7 @@ impl Window {
             ..Default::default()
         };
         if let Some(t) = layout_table(db, layout) {
-            w.found = (0..t.1.records.len()).collect();
+            w.found = (0..t.1.records.len()).collect::<Vec<_>>().into();
         }
         w
     }
@@ -1343,12 +1344,12 @@ pub struct Timer {
 /// record before it, and the call level of the script that opened it (0
 /// until the step ends). Serial numbers, record ids and globals are not
 /// in it: a revert keeps them (X02, X13).
-// ponytail: the change set is a copy of the records, not fmstore's undo
+// ponytail: the change set is the records as they were, not fmstore's undo
 // log (`fmstore::transactions::Transaction` writes file bytes; the engine
-// holds its records in memory). Copying every table at Open costs memory
-// on big files.
+// holds its records in memory). They are shared until a table is written,
+// which copies that table once per transaction.
 struct Transaction {
-    records: Vec<(u32, Vec<engine::Record>)>,
+    records: Vec<(u32, engine::Tracked<Vec<engine::Record>>)>,
     /// The windows, with the occurrence and table of their layout, for
     /// their found sets.
     found: Vec<(u32, u32, Window)>,
@@ -3023,7 +3024,7 @@ impl Engine {
                 let records: Vec<usize> = if current_only {
                     w.found.get(w.current).copied().into_iter().collect()
                 } else {
-                    w.found.clone()
+                    w.found.to_vec()
                 };
                 let db = host.db();
                 let mut fields: Vec<u32> = db
@@ -3377,16 +3378,14 @@ impl Engine {
                     return Ok(confirm_delete(
                         "Permanently delete ALL records in the found set?",
                         table,
-                        found,
+                        found.into_inner(),
                         true,
                     ));
                 }
                 self.delete_records(host, table, &found, true)?;
             }
             (_, id::REVERT_RECORD) => {
-                let mut r = Recs::new(self, host);
-                r.reverting = true;
-                recordsteps::code(rs::revert_record(&mut r))?
+                recordsteps::code(rs::revert_record(&mut Recs::new(self, host)))?
             }
             (
                 StepParams::Commit {
@@ -3477,7 +3476,7 @@ impl Engine {
                 let (all, current) = engine::show_all(host.db(), table, &found, current);
                 let w = host.window();
                 w.mode = Mode::Browse;
-                w.found = all;
+                w.found = all.into();
                 w.current = current;
                 w.sorted = false;
                 w.sort.clear();
@@ -3488,7 +3487,7 @@ impl Engine {
                 let found = host.window().found.clone();
                 let found = engine::show_omitted(host.db(), table, &found);
                 let w = host.window();
-                w.found = found;
+                w.found = found.into();
                 w.current = 0;
                 w.sorted = false;
                 w.sort.clear();

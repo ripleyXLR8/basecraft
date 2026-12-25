@@ -265,10 +265,11 @@ impl Export<'_> {
 
     /// `all_reps`: every repetition of a repeating field, empty ones included.
     fn cells_with(&self, all_reps: bool) -> Vec<Vec<Vec<String>>> {
+        let sums = crate::Summaries::default();
         let row = |r: usize| -> Vec<Vec<String>> {
             self.columns
                 .iter()
-                .map(|c| self.texts(r, c, all_reps))
+                .map(|c| self.texts(r, c, all_reps, &sums))
                 .collect()
         };
         if self.group_by.is_empty() {
@@ -305,6 +306,20 @@ impl Export<'_> {
             .collect()
     }
 
+    /// [`values_through`] for a column, its summaries kept in `sums`.
+    fn through(&self, record: usize, c: &Column, sums: &crate::Summaries) -> Vec<Value> {
+        let summary = c.to == self.to
+            && self
+                .db
+                .table(c.table)
+                .and_then(|t| t.field(c.field))
+                .is_some_and(|f| f.kind == FieldKind::Summary);
+        if summary {
+            return vec![sums.at(self.db, (c.table, c.field), record, self.found, &[])];
+        }
+        values_through(self.db, self.to, record, c.to, c.field, self.found)
+    }
+
     /// The data format of the current layout's first object showing the
     /// column's field, when the export applies the layout's formatting.
     fn layout_format(&self, c: &Column) -> Option<&fmp12::formats::Format> {
@@ -334,14 +349,20 @@ impl Export<'_> {
                 .is_some_and(|f| repetitions(f) > 1)
     }
 
-    fn texts(&self, record: usize, c: &Column, all_reps: bool) -> Vec<String> {
+    fn texts(
+        &self,
+        record: usize,
+        c: &Column,
+        all_reps: bool,
+        sums: &crate::Summaries,
+    ) -> Vec<String> {
         let loc = &self.db.locale;
         let fmt = self.layout_format(c);
         let text = |v: &Value| match fmt.and_then(|f| crate::format::apply(f, v, loc)) {
             Some((s, _)) => s,
             None => stored_text(v, loc),
         };
-        let through = || values_through(self.db, self.to, record, c.to, c.field, self.found);
+        let through = || self.through(record, c, sums);
         let (Some(t), true) = (self.db.table(c.table), c.to == self.to) else {
             return through().iter().map(text).collect();
         };

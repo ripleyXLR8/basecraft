@@ -223,6 +223,7 @@ fn db(people: &[(&str, &str, &str)]) -> Database {
         external_lists: Default::default(),
         external: Default::default(),
         origin: None,
+        joins: Default::default(),
         layouts: vec![layout(1, "People"), layout(2, "People List")],
         themes: vec![],
         accounts: vec![],
@@ -1527,6 +1528,7 @@ fn perf_script_loop() {
 mod datafiles;
 mod foundsets;
 mod front;
+mod large;
 #[cfg(not(target_arch = "wasm32"))]
 mod net;
 mod rec07;
@@ -2052,7 +2054,7 @@ fn record_steps_write_another_file() {
     assert_eq!(last(&mut h, plain(id::NEW_RECORD)), 0);
     assert_eq!(h.win.found.len(), 5);
     assert_eq!(last(&mut h, plain(id::REVERT_RECORD)), 0);
-    assert_eq!(h.win.found, [0, 1, 2, 3]);
+    assert_eq!(*h.win.found, [0, 1, 2, 3]);
     assert_eq!((shown(&h).len(), h.saved.len()), (4, 1));
 
     h.win.current = 1;
@@ -2066,7 +2068,7 @@ fn record_steps_write_another_file() {
     h.saves = Ok(());
     assert_eq!(last(&mut h, delete_step()), 0);
     assert_eq!(h.saved.last().unwrap(), &["x", "Cid", "Dee"]);
-    assert_eq!(h.win.found, [0, 1, 2]);
+    assert_eq!(*h.win.found, [0, 1, 2]);
     assert!(h.db.tables.is_empty());
 }
 

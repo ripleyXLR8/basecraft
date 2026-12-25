@@ -565,7 +565,7 @@ fn base_letter(c: char) -> char {
 }
 
 /// Case- and accent-insensitive key ("Straße" = "STRASSE").
-fn base_key(s: &str) -> String {
+pub fn base_key(s: &str) -> String {
     s.chars()
         .flat_map(|c| match base_letter(c) {
             'ß' => vec!['s', 's'],

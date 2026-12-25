@@ -805,7 +805,7 @@ fn save_records_as_jsonl() {
             "People::Age",
         ],
     );
-    h.h.win.found = vec![2, 0];
+    h.h.win.found = vec![2, 0].into();
     assert_eq!(run(&mut e, &mut h, s), 0);
     let out = std::fs::read_to_string(dir.join("ft.jsonl")).unwrap();
     assert_eq!(

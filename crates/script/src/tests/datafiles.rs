@@ -611,10 +611,10 @@ fn list_of_records_persistent_data_and_inserts() {
     };
     let l = format!("\"{}¶{}\"", ids[2], ids[0]);
     assert_eq!(run(&mut e, &mut h, list(&l)), 0);
-    assert_eq!(h.h.win.found, [2, 0]);
+    assert_eq!(*h.h.win.found, [2, 0]);
     let l = format!("\"{}¶999¶{}\"", ids[1], ids[1]);
     assert_eq!(run(&mut e, &mut h, list(&l)), 101);
-    assert_eq!(h.h.win.found, [1]);
+    assert_eq!(*h.h.win.found, [1]);
     assert_eq!(run(&mut e, &mut h, list("\"999\"")), 401);
     assert!(h.h.win.found.is_empty());
     assert_eq!(run(&mut e, &mut h, list("\"\"")), 401);

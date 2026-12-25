@@ -337,6 +337,43 @@ fn column(db: &Database, field: &str) -> Vec<String> {
     t.records.iter().map(v).collect()
 }
 
+/// Several records of the other file go in one call, each once, whatever
+/// moves meanwhile; the relationship's index and the data's stamp follow
+/// that file's changes.
+#[test]
+fn many_deletions_and_the_index_follow_the_other_file() {
+    let o = orders();
+    let mut x = writable(&o, Database::load(&o).unwrap());
+    let (ext, cust) = (x.ext, field(&x, x.ext, "Cust"));
+    let rows = |x: &Two| {
+        x.db.related(x.here, 0, x.to);
+        x.db.related(x.here, 0, x.to)
+    };
+    assert_eq!(rows(&x), [0, 2, 3]);
+    let before = x.db.data_stamp();
+    x.db.set_values(ext, 1, &[(cust, "1".into())]);
+    assert_ne!(x.db.data_stamp(), before);
+    assert_eq!(rows(&x), [0, 1, 2, 3]);
+    x.db.revert_foreign();
+    assert_eq!(rows(&x), [0, 2, 3]);
+    let ids = |x: &Two| -> Vec<u32> {
+        let t = x.db.table(ext).unwrap();
+        t.records.iter().map(|r| r.id).collect()
+    };
+    let was = ids(&x);
+    let gone = x.db.delete_records(ext, &[2, 0, 2, 9]);
+    assert_eq!(gone, [(ext, was[2]), (ext, was[0])]);
+    assert_eq!(ids(&x), [was[1], was[3]]);
+    assert_eq!(rows(&x), [1]);
+    x.db.revert_foreign();
+    assert_eq!(ids(&x), was);
+    // Nor any where that file is only read.
+    let mut x = related(&o);
+    assert!(x.db.delete_records(ext, &[0, 1]).is_empty());
+    assert_eq!(x.db.last_denied(), Some(engine::RECORD_DENIED));
+    assert_eq!(ids(&x), was);
+}
+
 /// Changes go to the other file alone, once committed; a revert drops
 /// them; this file's bytes never change.
 #[test]

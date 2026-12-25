@@ -443,6 +443,7 @@ impl Remote {
             external_lists: Default::default(),
             external: Default::default(),
             origin: None,
+            joins: Default::default(),
         };
         let mut layouts = Vec::new();
         for name in names {

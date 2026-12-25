@@ -743,7 +743,7 @@ impl App {
 
     /// Deletes records (indexes into the current table) and the related
     /// records their relationships delete; found sets keep the rest.
-    fn delete_records(&mut self, records: &[usize]) {
+    pub(crate) fn delete_records(&mut self, records: &[usize]) {
         let Some(t) = self.table() else { return };
         // OnWindowTransaction reads the records before they go.
         self.window_transaction("Deleted", t, records);

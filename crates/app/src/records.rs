@@ -719,6 +719,9 @@ impl App {
 
     pub(crate) fn restore_found(&mut self, ids: BTreeMap<u32, Vec<u32>>) {
         let Some(d) = self.doc.as_ref() else { return };
+        // Other files' records move without [`App::back_windows_forget`].
+        let own = |t: u32| fmp12::graph::external_source(t).is_none();
+        self.win.saved.retain(|_, s| own(s.table));
         for (t, list) in ids {
             let Some(tbl) = d.db.table(t) else { continue };
             let idx: BTreeMap<u32, usize> = tbl

@@ -302,10 +302,11 @@ impl App {
     }
 
     /// Records `del` (sorted indexes) of table `t` are gone: the back
-    /// windows' found sets follow.
+    /// windows' found sets and those the front one keeps follow.
     pub(crate) fn back_windows_forget(&mut self, t: u32, del: &[usize]) {
         if let (Some(e), Some(d)) = (self.engine.as_mut(), self.doc.as_ref()) {
             e.records_removed(&d.db, t, del);
+            self.win.records_removed(&d.db, t, del);
         }
         for x in self.wins.extras.values_mut() {
             if let Some(f) = x.found.get_mut(&t) {

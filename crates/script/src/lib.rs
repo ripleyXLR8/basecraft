@@ -176,6 +176,9 @@ pub struct FoundState {
     pub current: usize,
     pub sorted: bool,
     pub sort: Vec<u32>,
+    /// When it was put aside ([`stack_stamp`]): of a table's sets, the one
+    /// shown last has the highest.
+    pub left: u64,
 }
 
 /// Records of a found set's table moved: `f` gives each index its new
@@ -211,6 +214,28 @@ impl Window {
             current: self.current,
             sorted: self.sorted,
             sort: self.sort.clone(),
+            left: stack_stamp(),
+        }
+    }
+
+    /// From a layout on occurrence and table `old` to one on `to`, whose
+    /// table `table` has `n` records. SCR-11 §2.1: the found set left is
+    /// kept, the one of the layout entered comes back.
+    fn change_occurrence(&mut self, old: Option<(u32, u32)>, (to, table, n): (u32, u32, usize)) {
+        if let Some((from, t)) = old {
+            let set = Arc::new(self.found_state(t));
+            self.saved.insert(from, set);
+        }
+        let saved = self.saved.remove(&to);
+        let here = old.map_or(u32::MAX, |o| o.1);
+        let how = navsteps::entered(saved.as_ref().map(|s| s.table), table, here);
+        match (how, saved) {
+            (navsteps::Entered::Saved, Some(s)) => self.show_found(Arc::unwrap_or_clone(s)),
+            (navsteps::Entered::Kept, _) => {}
+            _ => self.show_found(FoundState {
+                found: (0..n).collect(),
+                ..Default::default()
+            }),
         }
     }
 
@@ -231,6 +256,12 @@ impl Window {
             let s = Arc::make_mut(s);
             renumber_set(&mut s.found, &mut s.current, f);
         }
+    }
+
+    /// The application removed records `del` (sorted indexes) of `table`.
+    pub fn records_removed(&mut self, db: &Database, table: u32, del: &[usize]) {
+        let shown = layout_table(db, self.layout).map(|(_, t)| t.id);
+        self.renumber(shown, table, &|r| after_removal(del, r));
     }
 
     /// The found set in another order: the current record stays current
@@ -1035,10 +1066,15 @@ impl Run {
         if let Some(code) = self.early.take() {
             e.session.last_error = code as u16;
         }
+        // The app may have moved to another record while the run waited.
+        e.leave_open(host);
         if let Some(p) = self.pending.take() {
             e.answer(self, host, p, answer);
         }
-        e.drive(self, host)
+        let st = e.drive(self, host);
+        let at = Engine::place(host);
+        e.left.insert(host.window().id, at);
+        st
     }
 
     /// Runs to the end, answering dialogs with [`Host::dialog`] and
@@ -1249,6 +1285,9 @@ pub struct Engine {
     /// record it is when that record is new.
     host_open: bool,
     host_new: Option<(u32, usize)>,
+    /// The table and record id each window was on when a run last gave it
+    /// back to the app ([`Engine::leave_open`]).
+    left: BTreeMap<u32, Option<(u32, u32)>>,
     /// SCH-08: `Get ( CustomMenuSetName )` of each menu set id, from
     /// `fmstore::menus::custom_menu_set_name` at load.
     pub menu_sets: BTreeMap<u32, String>,
@@ -1282,8 +1321,9 @@ pub struct Timer {
 // on big files.
 struct Transaction {
     records: Vec<(u32, Vec<engine::Record>)>,
-    /// The found set each window showed: window id, occurrence, set.
-    found: Vec<(u32, u32, FoundState)>,
+    /// The windows, with the occurrence and table of their layout, for
+    /// their found sets.
+    found: Vec<(u32, u32, Window)>,
     level: usize,
     /// Open Transaction's "Skip auto-enter options" (`0x1000`) and "Skip
     /// data entry validation" (`0x100`).
@@ -1483,6 +1523,7 @@ impl Engine {
             fetch: Default::default(),
             host_open: false,
             host_new: None,
+            left: BTreeMap::new(),
             menu_sets: BTreeMap::new(),
             default_menu_set: fmstore::menus::STANDARD_SET,
             installed_menu_set: None,
@@ -1490,10 +1531,49 @@ impl Engine {
         }
     }
 
+    /// The table and id of the window's current record.
+    fn place(host: &mut dyn Host) -> Option<(u32, u32)> {
+        let (table, _, r) = Self::context(host);
+        let r = host.db().table(table)?.records.get(r?)?;
+        Some((table, r.id))
+    }
+
+    /// The records a run left open in this window were committed when the
+    /// app went to another record: they are open no more.
+    fn leave_open(&mut self, host: &mut dyn Host) {
+        let me = host.window().id;
+        let now = Self::place(host);
+        if self.left.get(&me).is_some_and(|was| *was != now) {
+            self.host_committed(host.db(), me, None);
+        }
+    }
+
+    /// The app committed what is open in window `me`; `own` is the record
+    /// it edited itself, whose modification it counts. Whether a script
+    /// had left records open.
+    pub fn host_committed(
+        &mut self,
+        db: &mut Database,
+        me: u32,
+        own: Option<(u32, usize)>,
+    ) -> bool {
+        let open = self.opened(me);
+        for o in &open {
+            if o.2.is_none() || own != Some((o.0, o.1)) {
+                self.settle(db, o);
+            }
+        }
+        self.close_open(me);
+        self.host_open = false;
+        self.host_new = None;
+        !open.is_empty()
+    }
+
     /// Takes the app's open record ([`HostInfo::record_open`]) as the one
     /// the run has open, or drops the one taken earlier once the app has
     /// closed it.
     fn adopt_open(&mut self, host: &mut dyn Host) {
+        self.leave_open(host);
         let open = host.window().host.record_open;
         if open == 0 {
             if std::mem::take(&mut self.host_open) {
@@ -1813,20 +1893,25 @@ impl Engine {
                 self.renumber(host, id, &f);
             }
         }
-        // Each window gets back the found set it showed: on the layout it
-        // is on, or kept for the one it left.
-        for (id, to, set) in t.found {
-            let back = self.windows.iter_mut().find(|w| w.id == id);
-            if back.is_none() && host.window().id != id {
+        // Each window gets its layouts' found sets back, whichever layout
+        // it is on now: a layout first shown in the block starts anew, on
+        // the record it shows.
+        for (to, table, was) in t.found {
+            let back = self.windows.iter_mut().find(|w| w.id == was.id);
+            if back.is_none() && host.window().id != was.id {
                 continue;
             }
             let layout = back.as_ref().map_or(host.window().layout, |w| w.layout);
-            let shown = layout_table(host.db(), layout).map(|x| x.0);
+            let now = layout_table(host.db(), layout).map(|(o, t)| (o, t.id, t.records.len()));
             let w = back.unwrap_or_else(|| host.window());
-            if shown == Some(to) {
-                w.show_found(set);
-            } else if let Some(s) = w.saved.get_mut(&to) {
-                *s = Arc::new(set);
+            let at = w.record();
+            w.show_found(was.found_state(table));
+            w.saved = was.saved;
+            if let Some(now) = now.filter(|n| n.0 != to) {
+                w.change_occurrence(Some((to, table)), now);
+                if let Some(i) = w.found.iter().position(|r| Some(*r) == at) {
+                    w.current = i;
+                }
             }
         }
         Some(t.level)
@@ -2166,12 +2251,10 @@ impl Engine {
                         table,
                         records,
                         cascade,
-                    } => {
-                        self.close_open(host.window().id);
-                        self.delete_records(host, table, &records, cascade)
-                            .err()
-                            .unwrap_or(0)
-                    }
+                    } => self
+                        .delete_records(host, table, &records, cascade)
+                        .err()
+                        .unwrap_or(0),
                     _ => recordsteps::code(rs::delete_record(&mut Recs::new(self, host)))
                         .err()
                         .unwrap_or(0),
@@ -2516,30 +2599,34 @@ impl Engine {
             self.check_commit(host, *table, *r, skip)?;
         }
         self.commit_foreign(host, skip)?;
-        for (table, r, old) in open {
-            // Counted when an existing record changed (`old` is `None` for
-            // a record this edit created).
-            // CAL-33 v1.2 §2.4: one per commit of a record a step wrote to,
-            // even with the value it had.
-            let wrote = self.written.iter().any(|w| (w.0, w.1) == (table, r));
-            let now = host.db().table(table).and_then(|t| t.records.get(r));
-            match old {
-                Some(o) if wrote || now.is_some_and(|n| n.values != o.values) => {
-                    host.db().commit_record(table, r);
-                }
-                Some(_) => {}
-                // A new record takes its on-commit serials (REC-06 §2.1),
-                // unless auto-enter is skipped.
-                None if self.auto_enter() => {
-                    host.db().assign_serials(table, r, engine::When::Commit)
-                }
-                None => {}
-            }
-            self.last_visited = Some((table, r));
+        for o in &open {
+            self.settle(host.db(), o);
         }
         self.close_open(me);
         self.edits.clear();
         Ok(())
+    }
+
+    /// What the commit of an open record leaves on it.
+    fn settle(&mut self, db: &mut Database, (table, r, old): &Opened) {
+        let (table, r) = (*table, *r);
+        // Counted when an existing record changed (`old` is `None` for
+        // a record this edit created).
+        // CAL-33 v1.2 §2.4: one per commit of a record a step wrote to,
+        // even with the value it had.
+        let wrote = self.written.iter().any(|w| (w.0, w.1) == (table, r));
+        let now = db.table(table).and_then(|t| t.records.get(r));
+        match old {
+            Some(o) if wrote || now.is_some_and(|n| n.values != o.values) => {
+                db.commit_record(table, r);
+            }
+            Some(_) => {}
+            // A new record takes its on-commit serials (REC-06 §2.1),
+            // unless auto-enter is skipped.
+            None if self.auto_enter() => db.assign_serials(table, r, engine::When::Commit),
+            None => {}
+        }
+        self.last_visited = Some((table, r));
     }
 
     /// The validation a commit makes of open record `r` of `table`: the
@@ -3211,7 +3298,6 @@ impl Engine {
                 }
             }
             (StepParams::Records { dialog, .. }, id::DELETE_ALL_RECORDS) => {
-                self.close_open(host.window().id);
                 let (table, _, _) = Self::context(host);
                 let found = host.window().found.clone();
                 if *dialog {
@@ -3468,7 +3554,7 @@ impl Engine {
         let current = host.window().layout;
         let db = host.db();
         let (to, new) = layout_table(db, layout).ok_or(error::LAYOUT_MISSING)?;
-        let new = (new.id, new.records.len());
+        let new = (to, new.id, new.records.len());
         let old = layout_table(db, current).map(|(to, t)| (to, t.id));
         if layout == current {
             return Ok(());
@@ -3479,23 +3565,7 @@ impl Engine {
         if old.map(|o| o.0) == Some(to) {
             return Ok(());
         }
-        // SCR-11 §2.1: the found set left is kept, the one of the layout
-        // entered comes back.
-        if let Some((from, table)) = old {
-            let set = Arc::new(w.found_state(table));
-            w.saved.insert(from, set);
-        }
-        let saved = w.saved.remove(&to);
-        let here = old.map_or(u32::MAX, |o| o.1);
-        let how = navsteps::entered(saved.as_ref().map(|s| s.table), new.0, here);
-        match (how, saved) {
-            (navsteps::Entered::Saved, Some(s)) => w.show_found(Arc::unwrap_or_clone(s)),
-            (navsteps::Entered::Kept, _) => {}
-            _ => w.show_found(FoundState {
-                found: (0..new.1).collect(),
-                ..Default::default()
-            }),
-        }
+        w.change_occurrence(old, new);
         Ok(())
     }
 

@@ -5134,6 +5134,147 @@ fn manage_steps_pause_and_error_104_alerts() {
     assert_eq!(a[0].buttons, ["OK"]);
 }
 
+/// Two occurrences of one table keep their own found sets through a
+/// script's dialog, and after the script the app shows the set found last,
+/// not the one of the occurrence with the highest id.
+#[test]
+fn found_sets_of_two_occurrences() {
+    for suspend in [true, false] {
+        let mut app = shop_app();
+        let d = app.doc.as_mut().unwrap();
+        let ct = d.db.tables.iter().find(|t| t.name == "Clients").unwrap().id;
+        let on = |n: &str| d.layouts.iter().position(|l| l.name == n).unwrap();
+        let (clients, invoices) = (on("Clients"), on("Invoices"));
+        // Clients 2: a higher occurrence of the same table.
+        let mut o =
+            d.db.occurrences
+                .iter()
+                .find(|o| o.name == "Clients")
+                .unwrap()
+                .clone();
+        o.id = d.db.occurrences.iter().map(|o| o.id).max().unwrap() + 1;
+        o.name = "Clients 2".into();
+        let mut l = d.layouts[clients].clone();
+        l.id = 77;
+        l.name = "Clients 2".into();
+        l.table_occurrence = 0x104000 | u64::from(o.id);
+        d.db.occurrences.push(o);
+        d.db.layouts.push(l.clone());
+        d.layouts.push(l);
+        let ids = [clients, invoices].map(|l| d.layouts[l].id);
+        app.layout = invoices;
+        app.found.insert(ct, vec![0, 1]);
+        let go = |l: u32| {
+            let mut s = Step::new(id::GO_TO_LAYOUT);
+            s.params = StepParams::GoToLayout {
+                dest: fmp12::scripts::LayoutDest::Layout(l),
+                animation: Default::default(),
+            };
+            s
+        };
+        let mut h = harness_for(app);
+        h.run_steps(3);
+        let dialog = (id::SHOW_CUSTOM_DIALOG, "\"T\"", "\"M\"");
+        let count = |n: &'static str| (id::SET_VARIABLE, n, "Get ( FoundCount )");
+        add_script(
+            &mut h,
+            962,
+            "Two",
+            &[dialog, count("$$one"), dialog, count("$$two")],
+        );
+        let scripts = &mut h.state_mut().engine.as_mut().unwrap().scripts;
+        let s = &mut scripts.iter_mut().find(|s| s.id == 962).unwrap().steps;
+        let [d1, one, d2, two] = <[Step; 4]>::try_from(std::mem::take(s)).unwrap();
+        let mut omit = Step::new(id::OMIT_RECORD);
+        omit.params = StepParams::None;
+        *s = vec![go(ids[0]), omit, go(ids[1])];
+        if suspend {
+            s.push(d1);
+        }
+        // Back on Clients, then on Clients 2 and back, its set apart.
+        s.extend([go(ids[0]), one, go(77)]);
+        if suspend {
+            s.push(d2);
+        }
+        s.extend([go(ids[0]), two, go(ids[1])]);
+        h.state_mut().pending_script = Some(962);
+        h.run_steps(4);
+        for _ in 0..2 * usize::from(suspend) {
+            h.get_all_by_label("OK").last().unwrap().click();
+            h.run_steps(4);
+        }
+        assert!(h.state().active.is_none());
+        let g = |n: &str| global(&h, n);
+        assert_eq!(
+            (g("$$one"), g("$$two")),
+            (Some("1".into()), Some("1".into()))
+        );
+        assert_eq!(h.state().found[&ct], [1]);
+        // Clients 2 still has both for the next script.
+        let w = h.state_mut().whole_window().unwrap();
+        let mut sizes: Vec<usize> = w.saved.values().map(|s| s.found.len()).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [1, 2]);
+    }
+}
+
+/// A record a script left open, then edited and committed in the app: a
+/// later script's Revert Record, there or on another record, keeps it.
+#[test]
+fn a_commit_in_the_app_closes_what_scripts_left_open() {
+    let mut app = shop_app();
+    let d = app.doc.as_mut().unwrap();
+    let clients = d.layouts.iter().position(|l| l.name == "Clients").unwrap();
+    let to = (d.layouts[clients].table_occurrence & 0xFFF) as u32;
+    let t = d.db.table_of(to).unwrap();
+    let (ct, name) = (t.id, t.field_by_name("Name").unwrap().id);
+    app.layout = clients;
+    let mut h = harness_for(app);
+    h.run_steps(3);
+    let mut set = Step::new(id::SET_FIELD);
+    set.params = StepParams::SetField {
+        field: Some(fmp12::scripts::FieldRef {
+            to,
+            field: name,
+            repetition: 1,
+        }),
+        value: Some({
+            let d = h.state().doc.as_ref().unwrap();
+            let names = script::text::Names {
+                db: &d.db,
+                scripts: &[],
+            };
+            names.compile("\"Script\"").unwrap()
+        }),
+        repetition: None,
+    };
+    let revert = Step::new(id::REVERT_RECORD);
+    let app = h.state_mut();
+    let e = app.engine.as_mut().unwrap();
+    for (i, steps) in [(963, vec![set.clone()]), (964, vec![set, revert])] {
+        e.scripts.push(fmp12::scripts::Script {
+            id: i,
+            name: format!("S{i}"),
+            options: 0,
+            steps,
+        });
+    }
+    for next in [0, 1] {
+        app.current.insert(ct, 0);
+        app.start_run(false, |e, h| e.start(h, 963, None));
+        // The user types over it and leaves the record.
+        let db = &mut app.doc.as_mut().unwrap().db;
+        db.set_values(ct, 0, &[(name, "User".into())]);
+        app.editing = Some((ct, 0));
+        assert!(app.commit_record());
+        app.current.insert(ct, next);
+        app.start_run(false, |e, h| e.start(h, 964, None));
+        let db = &app.doc.as_ref().unwrap().db;
+        let v = [0, 1].map(|r| db.value(ct, r, name).to_text());
+        assert_eq!(v, ["User", "Bob"], "then on record {next}");
+    }
+}
+
 /// SCR-11 §2.1 through the app: a script that goes to another table's
 /// layout and back leaves the record the user was on; a record deleted in
 /// one window (Records › Delete Record, confirmed) leaves the found set

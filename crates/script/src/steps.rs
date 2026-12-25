@@ -421,7 +421,6 @@ impl Engine {
                     .ok_or(err::TABLE_MISSING)?
                     .records
                     .len();
-                self.close_open(host.window().id);
                 let all: Vec<usize> = (0..n).collect();
                 if dialog {
                     return Ok(confirm_delete(
@@ -1000,7 +999,7 @@ impl Engine {
                 let front = host.window().clone();
                 for w in std::iter::once(&front).chain(&self.windows) {
                     if let Some((to, t)) = layout_table(host.db(), w.layout) {
-                        found.push((w.id, to, w.found_state(t.id)));
+                        found.push((to, t.id, w.clone()));
                     }
                 }
                 let records = host

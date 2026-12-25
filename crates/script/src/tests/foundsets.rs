@@ -279,6 +279,74 @@ fn related_set_field_keeps_the_record_open() {
     assert_eq!(o.last_error, 509);
 }
 
+/// Records a run left open are committed once the app goes to another
+/// record: a later Revert Record gives back only what its own run changed.
+#[test]
+fn revert_leaves_what_an_earlier_run_changed() {
+    let mut h = TestHost::new(PEOPLE);
+    let mut e = Engine::new(vec![
+        script(1, vec![set_field(NAME, "\"New\"")]),
+        script(
+            2,
+            vec![set_field(NAME, "\"Bad\""), plain(id::REVERT_RECORD)],
+        ),
+    ]);
+    let names = |h: &TestHost| [0, 1].map(|r| h.db.value(T, r, NAME).to_text());
+    e.perform(&mut h, 1, None);
+    h.win.current = 1;
+    let o = e.perform(&mut h, 2, None);
+    assert_eq!(o.last_error, 0);
+    assert_eq!(names(&h), ["New", "Bob"]);
+    // Without a move the record is still open: it goes back.
+    e.perform(&mut h, 1, None);
+    e.perform(&mut h, 2, None);
+    assert_eq!(names(&h), ["New", "Bob"]);
+}
+
+/// A delete the account may not make, or cancelled, leaves the open record
+/// open: Commit Records still validates it, Revert Record undoes it.
+#[test]
+fn a_refused_delete_keeps_the_record_open() {
+    let mut h = TestHost::new(PEOPLE);
+    let mut ask = delete(id::DELETE_ALL_RECORDS);
+    ask.params = StepParams::Records {
+        dialog: true,
+        count: None,
+    };
+    h.answers.push_back(DialogAnswer {
+        button: 2,
+        inputs: vec![],
+    });
+    let steps = vec![set_field(NAME, "\"Bad\""), ask, plain(id::REVERT_RECORD)];
+    go(&mut h, steps);
+    assert_eq!(h.names(), ["Ann", "Bob", "Cid", "Dee"]);
+}
+
+/// Revert Transaction gives back the found set of the layout the block went
+/// to as well, with the records deleted there.
+#[test]
+fn revert_a_delete_on_another_layout() {
+    // The Invoices layout with a found set of its own, then never shown.
+    for seen in [true, false] {
+        let (mut h, [inv, _, cl, il]) = cascade_host();
+        let mut steps = vec![];
+        if seen {
+            steps.extend([to_layout(il), plain(id::OMIT_RECORD), to_layout(cl)]);
+        }
+        steps.extend([
+            rawp(sid::OPEN_TRANSACTION, &[], 0, 0),
+            to_layout(il),
+            delete(id::DELETE_RECORD),
+            rawp(sid::REVERT_TRANSACTION, &[], 0, 0),
+            rawp(sid::COMMIT_TRANSACTION, &[], 0, 0),
+        ]);
+        go(&mut h, steps);
+        assert_eq!((h.win.layout, count(&h, inv)), (il, 2));
+        let want: &[usize] = if seen { &[1] } else { &[0, 1] };
+        assert_eq!(h.win.found, want);
+    }
+}
+
 /// FND-05 §2.5 (O10, O26): a sort, and an unsort, keep the current record.
 #[test]
 fn sort_keeps_the_current_record() {

@@ -1257,6 +1257,7 @@ impl App {
                 self.committed(t);
             }
             self.editing = None;
+            self.scripts_committed((t, r));
             // APP-04 §2.2: a commit empties the field's history.
             self.edits.undo.clear();
             self.window_transaction("Modified", t, &[r]);
@@ -1264,6 +1265,17 @@ impl App {
         }
         self.invalid(&errs);
         false
+    }
+
+    /// The commit of record `own` takes the records scripts left open with
+    /// it: a later script's Revert Record gives none of them back.
+    fn scripts_committed(&mut self, own: (u32, usize)) {
+        let me = self.win.id;
+        if let (Some(e), Some(d)) = (self.engine.as_mut(), self.doc.as_mut())
+            && e.host_committed(&mut d.db, me, Some(own))
+        {
+            self.committed(own.0);
+        }
     }
 
     /// The alert for fields (table, record) that fail validation.
@@ -1401,38 +1413,66 @@ impl App {
     /// [`App::script_window`] with the found sets of the other tables, for
     /// the layouts a script goes to (SCR-11 §2.1).
     // ponytail: the app keeps one found set per table, the script engine
-    // one per occurrence: two occurrences of one table share theirs between
-    // runs.
+    // one per occurrence ([`script::Window::saved`], kept in `win`): once
+    // the user changes a table's set, its occurrences share it.
     fn whole_window(&mut self) -> Option<script::Window> {
         let mut w = self.script_window()?;
-        let t = self.table()?;
-        let db = &self.doc.as_ref()?.db;
+        let t = self.table();
+        let d = self.doc.as_ref()?;
+        let db = &d.db;
+        let here = (d.layouts.get(self.layout)?.table_occurrence & 0xFFF) as u32;
+        // Each table's set as the last run left it: the one then shown, or
+        // the last one put aside.
+        let mut last: BTreeMap<u32, (u32, &Vec<usize>)> = BTreeMap::new();
+        for (to, s) in in_order(&self.win.saved) {
+            last.insert(s.table, (to, &s.found));
+        }
+        if let Some(l) = db.layouts.iter().find(|l| l.id == self.win.layout) {
+            let to = (l.table_occurrence & 0xFFF) as u32;
+            if let Some(b) = db.table_of(to) {
+                last.insert(b.id, (to, &self.win.found));
+            }
+        }
         for l in &db.layouts {
             let to = (l.table_occurrence & 0xFFF) as u32;
-            let Some(b) = db.table_of(to).map(|x| x.id).filter(|b| *b != t) else {
+            if to == here || w.saved.contains_key(&to) {
+                continue;
+            }
+            let Some(b) = db.table_of(to).map(|x| x.id) else {
                 continue;
             };
             let Some(found) = self.found.get(&b) else {
                 continue;
             };
-            w.saved.entry(to).or_insert_with(|| {
-                let sort = self.win.saved.get(&to).filter(|s| s.found == *found);
+            let own = self.win.saved.get(&to).filter(|s| s.table == b);
+            // The last one is the app's, with its current record.
+            let kept = own.filter(|_| last.get(&b).is_some_and(|l| l.0 != to && l.1 == found));
+            // Another occurrence of the layout's table without one takes the
+            // window's when it is shown.
+            if kept.is_none() && Some(b) == t {
+                continue;
+            }
+            let set = kept.cloned().unwrap_or_else(|| {
+                let sort = own.filter(|s| s.found == *found);
                 std::sync::Arc::new(script::FoundState {
                     table: b,
                     found: found.clone(),
                     current: self.current.get(&b).copied().unwrap_or(0),
                     sorted: self.sorted.get(&b).copied().unwrap_or(false),
                     sort: sort.map(|s| s.sort.clone()).unwrap_or_default(),
+                    left: script::stack_stamp(),
                 })
             });
+            w.saved.insert(to, set);
         }
         Some(w)
     }
 
-    /// Takes a window's found sets back: its layout's and those it kept.
+    /// Takes a window's found sets back: its layout's and, of the other
+    /// tables, the last one shown.
     fn take_found(&mut self, window: script::Window) {
         let t = self.table();
-        for s in window.saved.values().filter(|s| Some(s.table) != t) {
+        for (_, s) in in_order(&window.saved).filter(|(_, s)| Some(s.table) != t) {
             self.found.insert(s.table, s.found.clone());
             self.current.insert(s.table, s.current);
             self.sorted.insert(s.table, s.sorted);
@@ -3517,6 +3557,16 @@ fn data_fingerprint(db: &Database) -> u64 {
     h.finish()
 }
 
+/// The found sets a window keeps ([`script::Window::saved`]), the one shown
+/// last at the end.
+fn in_order(
+    saved: &BTreeMap<u32, std::sync::Arc<script::FoundState>>,
+) -> impl Iterator<Item = (u32, &script::FoundState)> {
+    let mut v: Vec<_> = saved.iter().map(|(to, s)| (*to, &**s)).collect();
+    v.sort_by_key(|s| s.1.left);
+    v.into_iter()
+}
+
 /// The app as a script host. Dialogs and pauses suspend the run (see
 /// `App::start_run`), so `Host::dialog` is not used.
 struct AppHost<'a> {
@@ -5261,7 +5311,11 @@ impl App {
                 self.alert = None;
                 match i {
                     0 => self.revert_record(),
-                    1 if can_override && self.save_foreign() => self.editing = None,
+                    1 if can_override && self.save_foreign() => {
+                        if let Some(own) = self.editing.take() {
+                            self.scripts_committed(own);
+                        }
+                    }
                     _ => {}
                 }
             }

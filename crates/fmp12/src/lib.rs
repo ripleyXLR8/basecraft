@@ -222,7 +222,7 @@ impl File {
     }
 
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
-        Self::from_bytes(std::fs::read(path)?)
+        Self::from_bytes(fmstore::session::read_path(path)?)
     }
 
     /// Opens a file protected by encryption at rest (FORMAT.md, "Encryption
@@ -231,7 +231,7 @@ impl File {
         path: impl AsRef<std::path::Path>,
         password: &str,
     ) -> Result<Self, Error> {
-        Self::from_encrypted_bytes(std::fs::read(path)?, password)
+        Self::from_encrypted_bytes(fmstore::session::read_path(path)?, password)
     }
 
     /// [`File::from_bytes`] for an encrypted image: decrypts it in memory.

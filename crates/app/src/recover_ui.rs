@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use fmstore::recover::{self, IndexTiming, Locks, Mode, Options};
 use fmstore::runtime::RealFs;
-use fmstore::session::{same_file, write_atomic};
+use fmstore::session::{read_path, same_file, write_atomic};
 
 use crate::{App, i18n};
 
@@ -166,7 +166,7 @@ impl App {
     }
 
     fn check_file(&mut self, p: &Path) {
-        let r = match std::fs::read(p) {
+        let r = match read_path(p) {
             Ok(b) => recover::check(&b),
             Err(e) => {
                 self.messages
@@ -194,7 +194,7 @@ impl App {
             self.messages.push((title, t(why).into()));
             return;
         }
-        let bytes = match std::fs::read(src) {
+        let bytes = match read_path(src) {
             Ok(b) => b,
             Err(e) => {
                 self.messages

@@ -3736,7 +3736,7 @@ fn merge_fields(
                 *doc.related(layout_to, rec?, to).first()?
             };
             let v = doc.db.shown_value(tbl.id, r, f, 1, None);
-            Some(v.map_or(engine::NO_ACCESS_TEXT.into(), |v| v.to_text()))
+            Some(v.map_or(tr(engine::NO_ACCESS_TEXT).into(), |v| v.to_text()))
         });
         out.push_str(&value.unwrap_or_default());
         rest = &rest[a + b + 2..];
@@ -4607,7 +4607,7 @@ fn draw_field(
         (Mode::Find | Mode::Layout | Mode::Preview, _) | (Mode::Browse, None) => {}
         // FileMaker draws <No Access> for a field the account cannot see.
         (Mode::Browse, Some(rec)) if !doc.db.can_see(t, rec, field) => {
-            text(painter, engine::NO_ACCESS_TEXT, lk);
+            text(painter, tr(engine::NO_ACCESS_TEXT), lk);
         }
         (Mode::Browse, Some(rec)) if is_container => {
             let v = doc.db.value_rep(t, rec, field, rep);

@@ -584,7 +584,7 @@ impl Database {
 
     /// Takes out the `records` of `table` the account may not view, as
     /// FileMaker does from every found set (same page).
-    pub(crate) fn retain_viewable(&self, table: u32, records: &mut Vec<usize>) {
+    pub fn retain_viewable(&self, table: u32, records: &mut Vec<usize>) {
         if for_file() || self.full_access() && fmp12::graph::external_source(table).is_none() {
             return;
         }
@@ -1071,9 +1071,12 @@ mod tests {
             mapping: Mapping::ByOrder(vec!["City".into()]),
             ..Default::default()
         };
-        assert!(import(&mut db, T, &[], vec![vec!["x".into()]], &o).is_err());
-        assert_eq!(db.last_denied(), Some(FIELD_DENIED));
         assert_eq!(format!("{:?}", db.tables), before);
+        // FileMaker 26: the record is added, the field left empty.
+        let r = import(&mut db, T, &[], vec![vec!["x".into()]], &o).unwrap();
+        assert_eq!((r.added.len(), db.last_denied()), (1, None));
+        let last = db.tables[0].records.last().unwrap();
+        assert_eq!(last.values.get(&CITY), None);
     }
 
     /// SEC-02 §2.2, §2.5: what the account may not see is in no list, no
@@ -1461,6 +1464,65 @@ mod tests {
         })
         .session;
         assert_eq!(db.delete_records(T, &[0]).len(), 3);
+    }
+
+    /// FileMaker 26: Import leaves the mapped fields the account may not
+    /// modify as they are, without an error, and matches no hidden record;
+    /// Replace Field Contents changes the others and gives 201.
+    #[test]
+    fn import_and_replace_pass_over_what_is_denied() {
+        use crate::import::{Mode, Options, import};
+        use crate::replace::{ReplaceWith, replace_field_contents};
+        use crate::tests::{AMOUNT, CITY, NAME, T};
+        let rows = |r: &[[&str; 3]]| -> Vec<Vec<String>> {
+            r.iter().map(|r| r.map(String::from).to_vec()).collect()
+        };
+        let names = [NAME, CITY, AMOUNT];
+        let opts = |db: &Database, mode| Options {
+            first_row_names: false,
+            mapping: crate::import::Mapping::ByOrder(
+                names
+                    .iter()
+                    .map(|&f| db.table(T).unwrap().field(f).unwrap().name.clone())
+                    .collect(),
+            ),
+            mode,
+            ..Default::default()
+        };
+        let update = Mode::Update {
+            match_fields: vec!["Name".into()],
+            add_remaining: false,
+        };
+        let all: Vec<usize> = (0..5).collect();
+        // City is denied.
+        let (mut db, _) = romans_hidden(true);
+        let o = opts(&db, Mode::Add);
+        let r = import(&mut db, T, &all, rows(&[["Zed", "Rome", "7"]]), &o).unwrap();
+        assert_eq!((r.added.len(), db.last_denied()), (1, None));
+        assert!(db.access.open.is_empty(), "committed");
+        let v = &db.tables[0].records[5].values;
+        assert_eq!((&*v[&NAME], v.get(&CITY), &*v[&AMOUNT]), ("Zed", None, "7"));
+        let nice = ReplaceWith::Value("Nice".into());
+        assert_eq!(
+            replace_field_contents(&mut db, T, &all, CITY, &nice, true),
+            Ok(0)
+        );
+        assert_eq!(db.last_denied(), Some(FIELD_DENIED));
+        // The first record is hidden, the second is not.
+        let (mut db, _) = romans_hidden(false);
+        let name = |r: usize| db.tables[0].records[r].values[&NAME].clone();
+        let two = rows(&[[&name(0), "Bari", "7"], [&name(1), "Bari", "8"]]);
+        let o = opts(&db, update);
+        let r = import(&mut db, T, &all, two, &o).unwrap();
+        assert_eq!((r.updated.len(), r.added.len()), (1, 0));
+        let city = |db: &Database, r: usize| db.tables[0].records[r].values[&CITY].clone();
+        assert_eq!((&*city(&db, 0), &*city(&db, 1)), ("Rome", "Bari"));
+        assert_eq!(
+            replace_field_contents(&mut db, T, &all, CITY, &nice, true),
+            Ok(2)
+        );
+        assert_eq!(db.last_denied(), Some(FIELD_DENIED));
+        assert_eq!((&*city(&db, 0), &*city(&db, 1)), ("Rome", "Nice"));
     }
 
     /// Full access costs no more reads than no login at all.

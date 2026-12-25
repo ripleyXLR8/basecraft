@@ -39,6 +39,7 @@ pub fn tr(key: &'static str) -> &'static str {
         return key;
     }
     match key {
+        "<No Access>" => "<Accès refusé>",
         "File" => "Fichier",
         "Edit" => "Edition",
         "View" => "Affichage",

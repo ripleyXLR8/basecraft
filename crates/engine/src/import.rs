@@ -449,10 +449,15 @@ pub fn import(
         Mode::Add => true,
         Mode::Update { add_remaining, .. } | Mode::Replace { add_remaining } => *add_remaining,
     };
-    // 🔸 What FileMaker does with a mapped field that may not be modified.
-    let fixed =
-        |(f, ..): &(u32, DataType, u32)| db.field_access(table, *f) != fmp12::security::MODIFIABLE;
-    let denied = if targets.iter().flatten().any(fixed) {
+    // A mapped field that may not be modified is left as it is, with no
+    // message (FileMaker 26). 🔸 A match field with no access is refused:
+    // the rows that match would tell its values.
+    let access = |f: u32| db.field_access(table, f);
+    let fixed: BTreeSet<u32> = (targets.iter().flatten().map(|x| x.0))
+        .filter(|&f| access(f) != fmp12::security::MODIFIABLE)
+        .collect();
+    let no_access = |&f: &u32| access(f) == fmp12::security::NO_ACCESS;
+    let denied = if match_ids.iter().any(no_access) {
         Some(crate::FIELD_DENIED)
     } else {
         (db.foreign(table).is_some() || adds && !db.can(crate::Action::Create, table, None))
@@ -607,6 +612,7 @@ pub fn import(
                 continue;
             }
             let before = db.tables[ti].records[r].values.clone();
+            values.retain(|v| !fixed.contains(&v.0));
             for (f, reps, texts) in &values {
                 for n in 1..=*reps {
                     let key = rep_key(*f, n);

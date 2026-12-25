@@ -5483,7 +5483,7 @@ fn unseen_values_are_drawn_nowhere() {
         let shown = crate::lay02_tests::painted(h);
         let has = |s: &str| shown.iter().any(|x| x.contains(s));
         assert!(
-            !has("10:00") && has(engine::NO_ACCESS_TEXT),
+            !has("10:00") && has(tr(engine::NO_ACCESS_TEXT)),
             "{what}: {shown:?}"
         );
     };
@@ -5525,7 +5525,7 @@ fn records_through_a_layout_need_its_privilege() {
             let shown = crate::lay02_tests::painted(&h);
             let has = |s: &str| shown.iter().any(|x| x.contains(s));
             assert_eq!(
-                (has("10:00"), has(engine::NO_ACCESS_TEXT)),
+                (has("10:00"), has(tr(engine::NO_ACCESS_TEXT))),
                 (seen, !seen),
                 "{view:?}: {shown:?}"
             );
@@ -5739,6 +5739,8 @@ fn full_access_script_saves_every_value() {
         let at = |c: Option<usize>| c.and_then(|c| rows[1].get(c)).cloned().unwrap_or_default();
         assert!(!at(col("T")).is_empty(), "{tm}: {rows:?}");
         assert_eq!(!at(col("TS")).is_empty(), full, "{rows:?}");
+        // Its column stays, without its name.
+        assert_eq!(col(tr(engine::NO_ACCESS_TEXT)).is_none(), full, "{rows:?}");
         // The rights go with the step.
         assert!(!h.state().doc.as_ref().unwrap().db.full_access());
     }

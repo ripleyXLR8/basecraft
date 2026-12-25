@@ -372,6 +372,10 @@ pub fn replace_field_contents(
     let mut n = 0;
     for (i, &r) in records.iter().enumerate() {
         if db.refuse_edit(table, r, &[field]) {
+            // FileMaker 26: 201 for a hidden record, the others changed.
+            if !db.can(crate::Action::View, table, Some(r)) {
+                db.access.denied = Some(crate::FIELD_DENIED);
+            }
             continue;
         }
         n += 1;

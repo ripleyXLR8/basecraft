@@ -314,7 +314,8 @@ fn preview_lays_the_pages_out_once() {
         break_field: Some((i.big.1, i.name)),
         ..Default::default()
     });
-    app.last_sort = vec![(i.name, Order::Ascending)];
+    app.last_sort
+        .insert(i.big.0, vec![(i.name, Order::Ascending)]);
     app.sorted.insert(i.big.0, true);
     app.mode = Some(Mode::Preview);
     let (first, mut h) = reads(|| shown_as(app, View::Form));
@@ -388,6 +389,7 @@ fn large_timings() {
             i.big.1,
             &mut all,
             &[(owner, engine::fmfind::sort::Order::Ascending)],
+            false,
         )
     });
     let all: Vec<usize> = (0..n).collect();

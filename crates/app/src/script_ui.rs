@@ -627,7 +627,7 @@ impl App {
             &print::Charts::new(),
             l.id,
             &found,
-            &self.last_sort,
+            self.current_sort(),
             &crate::preview::pdf_paper(c.setup.unwrap_or(d.page_setup), l),
             existing,
             &opts,

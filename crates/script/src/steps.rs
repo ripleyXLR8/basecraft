@@ -1005,12 +1005,13 @@ impl Engine {
                 };
                 let (table, to, _) = Self::context(host);
                 let mut found = host.window().found.clone();
-                sort(host.db(), to, &mut found, &[(f, o)]);
+                sort(host.db(), to, &mut found, &[(f, o)], false);
                 let fields = crate::sort_fields(host.db(), table, std::iter::once(f));
                 let w = host.window();
                 w.found = found;
                 w.current = 0;
                 w.sorted = true;
+                w.sorted_now = true;
                 w.sort = fields;
                 Ok(Flow::Next)
             })(),

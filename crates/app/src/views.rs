@@ -88,15 +88,13 @@ impl App {
         if !self.commit() {
             return;
         }
-        let Some(t) = self.table() else { return };
-        let mut found = self.found(t).clone();
-        if let Some(d) = &self.doc {
-            engine::sort(&d.db, t, &mut found, &[(f, order)]);
-        }
-        self.last_sort = vec![(f, order)];
-        self.found.insert(t, found);
-        self.sorted.insert(t, true);
-        self.current.insert(t, 0);
+        let o = match order {
+            Order::Ascending => fmp12::scripts::SortOrder::Ascending,
+            Order::Descending => fmp12::scripts::SortOrder::Descending,
+        };
+        let kept = self.table().and_then(|t| self.kept_sorts.get(&t));
+        let keep = kept.is_some_and(|k| k.keep);
+        self.sort_records(vec![(f, o)], false, keep);
         self.views.sorted_by = Some((f, order));
     }
 
@@ -341,14 +339,10 @@ impl App {
             action = Some(Box::new(|a: &mut App| a.open_manage_database()));
         }
         // Rows.
-        let sort_keys: Vec<u32> = if sorted {
-            self.last_sort.iter().map(|(f, _)| *f).collect()
-        } else {
-            Vec::new()
-        };
-        let last_sort: &[(u32, Order)] = if sorted { &self.last_sort } else { &[] };
+        let last_sort = self.current_sort().to_vec();
+        let sort_keys: Vec<u32> = last_sort.iter().map(|(f, _)| *f).collect();
         let Some(d) = self.doc.as_mut() else { return };
-        let shown = d.shown(t, found, last_sort);
+        let shown = d.shown(t, found, &last_sort);
         // Summary fields among the columns: worked out once.
         let sums: Vec<u32> = (d.db.table(t).iter())
             .flat_map(|x| &x.fields)
@@ -508,6 +502,9 @@ impl App {
                     && let Some(tb) = d.db.table_mut(t, rec)
                 {
                     tb.changed();
+                }
+                if r.has_focus() {
+                    ui.data_mut(|x| x.insert_temp(crate::editing::cell_id(), edit_id));
                 }
                 if changed {
                     crate::typed(ui, t, &mut dirty);

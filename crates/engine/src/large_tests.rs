@@ -101,7 +101,7 @@ fn a_find_and_a_sort_on_a_related_field_read_each_record_a_few_times() {
 
     let mut found: Vec<usize> = (0..n).collect();
     let key = [(related_key(PETS, 2), fmfind::sort::Order::Ascending)];
-    let (reads, ()) = work::reads(|| crate::sort_from(&db, T, &mut found, &key));
+    let (reads, ()) = work::reads(|| crate::sort_from(&db, T, &mut found, &key, false));
     assert!(reads < 12 * (n + m) as u64, "{reads} values read");
     // A record written: the next lookups see it.
     let mut db = db;

@@ -124,6 +124,8 @@ pub struct Window {
     /// Fields of the layout's table the found set is sorted by, in order
     /// (GetSummary needs its break field among them); empty when unsorted.
     pub sort: Vec<u32>,
+    /// A script sorted the found set since the host last read the window.
+    pub sorted_now: bool,
     /// Find requests (Find mode) and the current one.
     pub requests: Vec<Request>,
     pub current_request: usize,
@@ -191,6 +193,8 @@ pub struct FoundState {
     pub current: usize,
     pub sorted: bool,
     pub sort: Vec<u32>,
+    /// [`Window::sorted_now`].
+    pub sorted_now: bool,
     /// When it was put aside ([`stack_stamp`]): of a table's sets, the one
     /// shown last has the highest.
     pub left: u64,
@@ -229,6 +233,7 @@ impl Window {
             current: self.current,
             sorted: self.sorted,
             sort: self.sort.clone(),
+            sorted_now: self.sorted_now,
             left: stack_stamp(),
         }
     }
@@ -259,6 +264,7 @@ impl Window {
         self.current = s.current;
         self.sorted = s.sorted;
         self.sort = s.sort;
+        self.sorted_now = s.sorted_now;
     }
 
     /// [`renumber_set`] on every found set of `table`; `shown`: the table
@@ -372,6 +378,7 @@ impl Default for Window {
             current: 0,
             sorted: false,
             sort: Vec::new(),
+            sorted_now: false,
             requests: Vec::new(),
             current_request: 0,
             name: String::new(),
@@ -1573,22 +1580,17 @@ impl Engine {
         let me = host.window().id;
         let now = Self::place(host);
         if self.left.get(&me).is_some_and(|was| *was != now) {
-            self.host_committed(host.db(), me, None);
+            self.host_committed(host.db(), me, &[]);
         }
     }
 
-    /// The app committed what is open in window `me`; `own` is the record
+    /// The app committed what is open in window `me`; `own` are the records
     /// it edited itself, whose modification it counts. Whether a script
     /// had left records open.
-    pub fn host_committed(
-        &mut self,
-        db: &mut Database,
-        me: u32,
-        own: Option<(u32, usize)>,
-    ) -> bool {
+    pub fn host_committed(&mut self, db: &mut Database, me: u32, own: &[(u32, usize)]) -> bool {
         let open = self.opened(me);
         for o in &open {
-            if o.2.is_none() || own != Some((o.0, o.1)) {
+            if o.2.is_none() || !own.contains(&(o.0, o.1)) {
                 self.settle(db, o);
             }
         }
@@ -3526,11 +3528,12 @@ impl Engine {
                 if !keys.is_empty() {
                     let (table, to, _) = Self::context(host);
                     let mut found = host.window().found.clone();
-                    sort(host.db(), to, &mut found, keys);
+                    sort(host.db(), to, &mut found, keys, false);
                     let fields = sort_fields(host.db(), table, keys.iter().map(|k| k.0));
                     let w = host.window();
                     w.reorder(found);
                     w.sorted = true;
+                    w.sorted_now = true;
                     w.sort = fields;
                 }
                 // With dialog: the Sort Records dialog, on the stored order.
@@ -4102,8 +4105,15 @@ pub fn sort_fields(db: &Database, table: u32, keys: impl Iterator<Item = FieldRe
 /// Sorts a found set of the table of occurrence `from` (the layout's) by
 /// stored sort keys through [`engine::sort_from`]: fields of `from`, and
 /// fields of other occurrences as related fields followed from `from`
-/// (FND-04 §2.5). Custom orders follow the value list.
-pub fn sort(db: &Database, from: u32, found: &mut [usize], keys: &[(FieldRef, SortOrder)]) {
+/// (FND-04 §2.5). Custom orders follow the value list. `blanks_last`: empty
+/// values last in ascending order too (FND-04 §2.2).
+pub fn sort(
+    db: &Database,
+    from: u32,
+    found: &mut [usize],
+    keys: &[(FieldRef, SortOrder)],
+    blanks_last: bool,
+) {
     use engine::fmfind::sort::Order;
     let keys: Vec<(u32, Order)> = keys
         .iter()
@@ -4122,7 +4132,7 @@ pub fn sort(db: &Database, from: u32, found: &mut [usize], keys: &[(FieldRef, So
             (key, o)
         })
         .collect();
-    engine::sort_from(db, from, found, &keys);
+    engine::sort_from(db, from, found, &keys, blanks_last);
 }
 
 #[cfg(test)]

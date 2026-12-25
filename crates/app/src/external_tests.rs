@@ -1006,6 +1006,17 @@ fn a_new_records_serial_is_kept_when_only_the_portal_is_typed_into() {
     let no = db.tables[0].field_by_name("No").unwrap();
     assert_eq!(db.value(t, 1, no.id).to_text(), "7");
     assert_eq!(no.def.serial_next, "8");
+    // Revert Record takes back the new record and the portal's typing.
+    assert!(j.menu(&["Records", "New Record"]));
+    j.run(3);
+    edit(&mut j, "350", "360");
+    assert!(j.app().foreign_pending() && j.app().created.is_some());
+    j.h.state_mut().revert_record();
+    j.run(3);
+    assert!(!j.app().foreign_pending() && j.app().created.is_none());
+    assert_eq!(j.db().tables[0].records.len(), 2);
+    assert!(shows(&j, "350"), "{:?}", painted(&j));
+    assert_eq!(amounts(&other), ["350", "502", "103"]);
     j.finish();
 }
 

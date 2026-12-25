@@ -66,6 +66,13 @@ pub struct State {
     /// APP-04: the history of the field being edited (shared with
     /// scripts' step 45 while they run).
     pub undo: script::FieldHistory,
+    /// A shortcut kept for the next frame, the field being ended first
+    /// ([`App::end_field_first`]), and its window ([`script::Window::id`]).
+    /// Dropped when a trigger's False keeps the field.
+    pub held: Option<(u32, Vec<egui::Event>)>,
+    /// The refused entry to go back to once its alert is gone: its editor
+    /// and where its text ends.
+    pub back: Option<(egui::Id, usize)>,
     /// APP-04 §2.3: the layout history kept over a trip to Browse mode
     /// (layout id, history).
     pub layout: Option<(u32, crate::design::LayoutUndo)>,
@@ -77,6 +84,11 @@ pub struct State {
     /// Insert › From Index…: the field, its values, the one picked,
     /// *Mots un par un*.
     index: Option<(Focus, Vec<String>, Option<usize>, bool)>,
+}
+
+/// The Table view cell being edited.
+pub(crate) fn cell_id() -> egui::Id {
+    egui::Id::NULL.with("bc_table_cell")
 }
 
 fn new_edits_id() -> egui::Id {
@@ -143,6 +155,70 @@ impl App {
         }
     }
 
+    /// A shortcut that leaves the record or its mode while a field is
+    /// being edited: the field is left first, as Tab leaves it (its text
+    /// read, lookups, a refusal), and the shortcut acts on the next frame.
+    /// `keys`: this window takes the keyboard. A refused entry drops the
+    /// shortcut.
+    pub(crate) fn end_field_first(&mut self, ctx: &egui::Context, keys: bool) {
+        use egui::{Event, Key, Modifiers as M};
+        const LEAVE: [Key; 13] = [
+            Key::N,
+            Key::D,
+            Key::T,
+            Key::J,
+            Key::R,
+            Key::F,
+            Key::U,
+            Key::L,
+            Key::S,
+            Key::W,
+            Key::Q,
+            Key::ArrowUp,
+            Key::ArrowDown,
+        ];
+        // Only in the window it was typed in: every window of the file is
+        // drawn through here.
+        let window = self.win.id;
+        if let Some((_, held)) = self.edits.held.take_if(|h| h.0 == window)
+            && keys
+            && !crate::entry_refused(ctx)
+        {
+            ctx.input_mut(|i| i.events.extend(held));
+        }
+        if !keys || self.mode() != Mode::Browse || self.active.is_some() {
+            return;
+        }
+        let focus = ctx.memory(|m| m.focused());
+        let cell = ctx.data(|d| d.get_temp::<egui::Id>(cell_id()));
+        let field = last_focus(ctx).filter(|f| f.record.is_some()).map(|f| f.id);
+        let Some(id) = focus.filter(|f| Some(*f) == field || Some(*f) == cell) else {
+            return;
+        };
+        let leaves = |e: &Event| {
+            matches!(e, Event::Key { key, pressed: true, modifiers, .. }
+                if LEAVE.contains(key) && modifiers.matches_exact(M::COMMAND))
+        };
+        let held: Vec<Event> = ctx.input_mut(|i| {
+            let (held, rest) = std::mem::take(&mut i.events).into_iter().partition(leaves);
+            i.events = rest;
+            held
+        });
+        if held.is_empty() {
+            return;
+        }
+        self.edits.held = Some((window, held));
+        ctx.request_repaint();
+        // Text typed in this very frame goes into the field first.
+        if !ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, Event::Text(_) | Event::Paste(_) | Event::Ime(_)))
+        }) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
+
     /// Undo or Redo of the field being edited: its text and selection
     /// come back, and it keeps the focus.
     pub(crate) fn undo_redo(&mut self, ctx: &egui::Context, redo: bool) {
@@ -159,7 +235,7 @@ impl App {
         *s = text;
         d.db.touch(t, rec);
         self.changed(t);
-        self.editing = Some((t, rec));
+        self.editing = self.layout_record().or(Some((t, rec)));
         if let Some(f) = last_focus(ctx).filter(|f| f.record == Some((t, rec, key))) {
             use egui::text::{CCursor, CCursorRange};
             let mut st = egui::TextEdit::load_state(ctx, f.id).unwrap_or_default();

@@ -1054,3 +1054,76 @@ fn a_scripts_sort_ends_the_kept_one_of_its_table() {
     assert_eq!(w.saved[&b.id].sort, [ville]);
     assert!(!w.saved[&b.id].sorted_now);
 }
+
+/// OnRecordRevert's script deletes the record being reverted: the next
+/// record keeps its values, and what was typed in the portal is settled,
+/// not left to that record's Revert.
+#[test]
+fn a_revert_trigger_may_delete_the_record() {
+    use fmp12::scripts::{Script, Step, StepParams, id};
+    let mut app = bills(3, 1, 3);
+    let mut delete = Step::new(id::DELETE_RECORD);
+    delete.params = StepParams::Records {
+        dialog: false,
+        count: None,
+    };
+    app.engine.as_mut().unwrap().scripts.push(Script {
+        id: 90,
+        name: "Delete".into(),
+        options: 0,
+        steps: vec![delete],
+    });
+    let d = app.doc.as_mut().unwrap();
+    let t = crate::trigger_tests::trigger(event::RECORD_REVERT, 90);
+    d.triggers.layouts.insert(d.layouts[app.layout].id, vec![t]);
+    let mut h = run(app);
+    enter(&mut h, 111, 0);
+    retype(&mut h, "Too long");
+    enter(&mut h, 111, 1);
+    typed(&mut h, "New");
+    enter(&mut h, 100, 0);
+    retype(&mut h, "Bad");
+    h.state_mut().revert_record();
+    assert_eq!(values(&h, "Bills", "Nom"), ["B2", "B3"]);
+    assert_eq!(values(&h, "Lines", "Item"), ["L1", "New"]);
+    assert_eq!(values(&h, "Lines", "Ser"), ["", "7"], "committed");
+    let a = h.state();
+    assert!(a.editing.is_none() && a.m8.lines.is_empty());
+}
+
+/// A deletion the account may not do leaves the record open, with its
+/// portal lines, and announces nothing.
+#[test]
+fn a_refused_deletion_keeps_the_record_open() {
+    use fmp12::security::{Account, Level, RecordAccess, Security, TableAccess};
+    let mut app = bills(2, 1, 3);
+    let bills = app.table().unwrap();
+    let d = app.doc.as_mut().unwrap();
+    d.triggers.file = vec![crate::trigger_tests::trigger(event::WINDOW_TRANSACTION, 90)];
+    let mut h = run(app);
+    enter(&mut h, 111, 0);
+    retype(&mut h, "Bad");
+    enter(&mut h, 100, 0);
+    retype(&mut h, "Bad");
+    let a = h.state_mut();
+    let mut access = RecordAccess::ALL;
+    access.delete = Level::No;
+    let d = a.doc.as_mut().unwrap();
+    let mut s = Security::load(&d.file).unwrap();
+    let mut set = s.sets[1].clone();
+    set.name = "Keeps".into();
+    let ta = TableAccess {
+        access,
+        ..Default::default()
+    };
+    set.tables.insert(bills, ta);
+    let sid = s.add_set(set);
+    s.add_account(Account::new("clerk", "test123", sid));
+    d.db.access.session = Some(s.login("clerk", "test123").unwrap());
+    a.delete_records(&[0]);
+    assert!(a.trigger_queue.is_empty());
+    assert_eq!(a.editing, Some((bills, 0)));
+    a.revert_record();
+    assert_eq!(values(&h, "Bills", "Nom"), ["B1", "B2"]);
+    assert_eq!(values(&h, "Lines", "Item"), ["L1"]);
+}

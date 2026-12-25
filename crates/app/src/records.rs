@@ -876,11 +876,45 @@ impl App {
     pub(crate) fn delete_records(&mut self, records: &[usize]) {
         let Some(t) = self.table() else { return };
         // OnWindowTransaction reads the records before they go.
-        self.window_transaction("Deleted", t, records);
-        self.editing = None;
-        self.created = None;
-        self.m8.lines.clear();
+        let may = self.deletable(t, records);
+        if !may.is_empty() {
+            self.window_transaction("Deleted", t, &may);
+        }
         self.remove_records(t, records);
+    }
+
+    /// Those of `records` the account may delete.
+    fn deletable(&self, t: u32, records: &[usize]) -> Vec<usize> {
+        let Some(d) = self.doc.as_ref() else {
+            return Vec::new();
+        };
+        let may = |r: &usize| d.db.can(engine::Action::Delete, t, Some(*r));
+        records.iter().copied().filter(may).collect()
+    }
+
+    /// The record being edited was deleted: the related records changed
+    /// with it that stay are committed alone, and no later record's Revert
+    /// takes them. An invalid one, with no record left to go back to for
+    /// its alert, gets its values back.
+    pub(crate) fn settle_lines(&mut self) {
+        if self.editing.is_some() || self.created.is_some() || self.m8.lines.is_empty() {
+            return;
+        }
+        for (t, i, new) in self.open_lines() {
+            let Some(d) = self.doc.as_mut() else { return };
+            if !d.db.validate(t, i).is_empty() {
+                continue;
+            }
+            if new {
+                d.db.assign_serials(t, i, engine::When::Commit);
+            } else {
+                d.db.commit_record(t, i);
+            }
+            let id = d.db.table(t).and_then(|x| Some(x.records.get(i)?.id));
+            self.m8.lines.retain(|l| (l.0, Some(l.1)) != (t, id));
+            self.committed(t);
+        }
+        self.revert_lines(None);
     }
 
     /// Removes the records of `t` the account may delete; every window's
@@ -888,12 +922,8 @@ impl App {
     pub(crate) fn remove_records(&mut self, t: u32, records: &[usize]) {
         let ids = self.found_ids();
         let open = self.open_ids();
+        let may = self.deletable(t, records);
         let Some(d) = self.doc.as_mut() else { return };
-        let may: Vec<usize> = records
-            .iter()
-            .copied()
-            .filter(|&r| d.db.can(engine::Action::Delete, t, Some(r)))
-            .collect();
         if may.len() < records.len() {
             d.db.access.denied = Some(engine::RECORD_DENIED);
         }
@@ -903,7 +933,8 @@ impl App {
         }
         self.find_open(open);
         self.restore_found(ids);
-        self.dirty = true;
+        self.settle_lines();
+        self.dirty |= !gone.is_empty();
     }
 
     /// Records › Delete Record…: asks first, as FileMaker does. With a

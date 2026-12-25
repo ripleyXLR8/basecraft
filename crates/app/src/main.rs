@@ -1650,6 +1650,7 @@ impl App {
         }
         self.take_found(window);
         self.find_open(open);
+        self.settle_lines();
         // FND-08: the script's Perform Finds join the recent finds (🔸
         // §5; fmstore's runtime records them too), on the layout now front.
         for (reqs, n) in finds {

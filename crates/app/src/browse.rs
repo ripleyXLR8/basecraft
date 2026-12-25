@@ -1929,15 +1929,25 @@ recherche enregistrée ou en modifier les critères de recherche.",
         }
     }
 
+    /// There is something for Revert Record to give back.
+    fn revertible(&self) -> bool {
+        if let Some(new) = self.created {
+            return self.editing.is_none_or(|e| e == new);
+        }
+        let snapshot = self.m5.snapshot.as_ref().map(|s| (s.0, s.1));
+        self.editing.is_some() && self.editing == snapshot || self.foreign_pending()
+    }
+
     /// Puts back the values the record had before its first change.
     pub fn revert_record(&mut self) {
+        // OnRecordRevert's script may move, commit or delete the record.
+        if !self.revertible() || !self.record_revert() || !self.revertible() {
+            return;
+        }
         // Other files' records go back with it (a portal's rows), or alone.
         let foreign = self.foreign_pending();
         // SCR-14 §2: a new record is removed.
         if let Some(new) = self.created {
-            if self.editing.is_some_and(|e| e != new) || !self.record_revert() {
-                return;
-            }
             if foreign {
                 self.revert_foreign();
             }
@@ -1949,15 +1959,13 @@ recherche enregistrée ou en modifier les critères de recherche.",
             self.fire(fmp12::triggers::event::RECORD_LOAD);
             return;
         }
-        let own = self.editing.zip(self.m5.snapshot.clone());
-        let own = own.filter(|(e, s)| *e == (s.0, s.1));
-        if own.is_none() && !foreign || !self.record_revert() {
-            return;
-        }
         if foreign {
             self.revert_foreign();
         }
         self.revert_lines(None);
+        // Read last: the record moves when added lines of its table go.
+        let own = self.editing.zip(self.m5.snapshot.clone());
+        let own = own.filter(|(e, s)| *e == (s.0, s.1));
         let Some(((t, r), (.., rec))) = own else {
             self.editing = None;
             return;

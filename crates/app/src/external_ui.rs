@@ -408,13 +408,17 @@ impl App {
             return;
         };
         let ids = self.found_ids();
+        // Queued while the record can be read; refused, nothing went.
+        let queued = self.trigger_queue.len();
         self.window_transaction("Deleted", t, &[r]);
         let Some(d) = self.doc.as_mut() else { return };
         d.db.delete_record(t, r);
         if d.db.access.denied.is_some() {
+            self.trigger_queue.truncate(queued);
             return;
         }
         if let Err(e) = self.write_foreign() {
+            self.trigger_queue.truncate(queued);
             self.revert_foreign();
             self.messages.push((String::new(), e.text));
         }

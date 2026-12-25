@@ -431,11 +431,10 @@ impl Database {
                 let Some(l) = set.limit(table, action as usize) else {
                     return false;
                 };
-                let id = |r: usize| Some(self.table(table)?.records.get(r)?.id);
                 if matches!(action, Action::View | Action::Edit)
-                    && !self.access.made.is_empty()
-                    && (record.and_then(id))
-                        .is_some_and(|id| self.access.made.contains(&(table, id)))
+                    && !self.access.open.is_empty()
+                    && (record.and_then(|r| self.id_of(table, r)))
+                        .is_some_and(|id| self.access.open.contains(&(table, id)))
                 {
                     return true;
                 }
@@ -532,6 +531,28 @@ impl Database {
     /// [`Database::into_external`].)
     fn guarded(&self, table: u32) -> bool {
         !for_file() && !self.full_access() && fmp12::graph::external_source(table).is_none()
+    }
+
+    /// Record `record` is open: the account made it, or a change of it was
+    /// allowed (the caller checked). What a full-access script opens gives
+    /// the account nothing.
+    pub fn hold(&mut self, table: u32, record: usize) {
+        if self.guarded(table)
+            && let Some(id) = self.id_of(table, record)
+        {
+            self.access.open.insert((table, id));
+        }
+    }
+
+    /// Record `record` is committed or reverted.
+    pub fn release(&mut self, table: u32, record: usize) {
+        if let Some(id) = self.id_of(table, record) {
+            self.access.open.remove(&(table, id));
+        }
+    }
+
+    fn id_of(&self, table: u32, record: usize) -> Option<u32> {
+        Some(self.table(table)?.records.get(record)?.id)
     }
 
     /// Whether a value is hidden from who reads it now.

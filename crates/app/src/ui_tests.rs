@@ -5628,6 +5628,67 @@ fn read_only_account_types_into_a_global() {
     calc::functions::set_use_system_formats(true);
 }
 
+/// FileMaker 26: typing what ends a limited edit right goes on, and is
+/// kept when the field is left; after the commit the record is closed.
+#[test]
+fn typing_keeps_the_edit_right_until_the_commit() {
+    use fmp12::security::{
+        LAYOUTS, Level, MODIFIABLE, RecordAccess, TableAccess, VIEW_ONLY, limit,
+    };
+    let (mut app, t, [_, ts, _]) = dates_app();
+    let at = app.layout;
+    // Without a format the boxes are edit boxes before a click too.
+    for o in &mut app.doc.as_mut().unwrap().layouts[at].objects {
+        o.format = None;
+    }
+    let db = &app.doc.as_ref().unwrap().db;
+    let names = fmp12::calc::FileNames {
+        tables: db.tables.iter().map(engine::Table::schema).collect(),
+        occurrences: db.occurrences.clone(),
+        custom_functions: Vec::new(),
+    };
+    let name = db.table(t).unwrap().name.clone();
+    let src = format!("Length ( {name}::TS ) > 5");
+    let mut a = TableAccess {
+        access: RecordAccess {
+            edit: Level::Limited,
+            ..RecordAccess::ALL
+        },
+        ..Default::default()
+    };
+    a.limits[engine::Action::Edit as usize] = Some(limit(&src, t, &names).unwrap());
+    restrict(&mut app, |s| {
+        s.set_item(LAYOUTS, None, VIEW_ONLY, MODIFIABLE);
+        s.tables.insert(t, a);
+    });
+    calc::functions::set_use_system_formats(false);
+    let mut h = harness_for(app);
+    h.run_steps(3);
+    let may = |h: &Harness<'_, App>| {
+        let db = &h.state().doc.as_ref().unwrap().db;
+        db.can_edit_field(t, 0, ts)
+    };
+    assert!(may(&h));
+    click_input(&mut h, 1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("1".into()));
+    h.run_steps(3);
+    assert!(may(&h), "still typing");
+    h.event(egui::Event::Text("/1".into()));
+    h.run_steps(3);
+    let raw = |h: &Harness<'_, App>| {
+        let db = &h.state().doc.as_ref().unwrap().db;
+        db.table(t).unwrap().raw(0, ts).cloned().unwrap_or_default()
+    };
+    assert_eq!(raw(&h), "1/1");
+    h.state_mut().revert_record();
+    h.run_steps(2);
+    assert!(may(&h) && raw(&h).len() > 5, "{}", raw(&h));
+    let db = &h.state().doc.as_ref().unwrap().db;
+    assert!(db.access.open.is_empty());
+    calc::functions::set_use_system_formats(true);
+}
+
 /// CAL-30 §2.3: the files a full-access script saves hold every value;
 /// the account's own script, and its own export, leave out those it cannot
 /// see.

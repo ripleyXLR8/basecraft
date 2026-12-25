@@ -5367,6 +5367,10 @@ fn commit_field(
     let key = egui::Id::NULL.with(("modified", t, rec, field));
     if changed {
         ui.data_mut(|d| d.insert_temp(key, true));
+        // The field could be modified before; a global opens no record.
+        if db.table(t).is_some_and(|x| !x.is_global(field)) {
+            db.hold(t, rec);
+        }
     }
     if !left || !ui.data_mut(|d| d.remove_temp::<bool>(key)).unwrap_or(false) {
         return None;

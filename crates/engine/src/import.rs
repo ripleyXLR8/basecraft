@@ -630,6 +630,7 @@ pub fn import(
             db.recalc(table, r, &keys);
             let old = (!new).then_some(&before);
             known.moved(old, Some(&db.tables[ti].records[r].values));
+            db.release(table, r);
             let mut rejected = false;
             for e in db.validate_known(table, r, &known) {
                 rejected |= e.always;

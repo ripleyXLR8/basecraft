@@ -2727,6 +2727,7 @@ impl Engine {
             None if self.auto_enter() => db.assign_serials(table, r, engine::When::Commit),
             None => {}
         }
+        db.release(table, r);
         self.last_visited = Some((table, r));
     }
 
@@ -3929,6 +3930,7 @@ impl Engine {
             self.lock(host, tid, r).map_err(u32::from)?;
             // The record it was reached from stays open with it.
             let was = host.db().tables[ti].records[r].clone();
+            host.db().hold(tid, r);
             self.reopen(tid, r, was);
         } else {
             // REC-02 v1.2 J02–J06: relationships see it at once, even with

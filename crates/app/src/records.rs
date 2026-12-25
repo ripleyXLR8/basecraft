@@ -852,6 +852,7 @@ impl App {
             let Some(i) = index_of(&d.db, t, id) else {
                 continue;
             };
+            d.db.release(t, i);
             match was {
                 Some(was) => {
                     if let Some(tb) = d.db.table_mut(t, i) {

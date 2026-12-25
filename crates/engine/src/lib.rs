@@ -318,7 +318,7 @@ impl Table {
         self.fields.iter().find(|f| f.id == id)
     }
 
-    fn schema(&self) -> fmp12::schema::Table {
+    pub fn schema(&self) -> fmp12::schema::Table {
         fmp12::schema::Table {
             id: self.id,
             name: self.name.clone(),
@@ -635,10 +635,10 @@ pub struct Access {
     /// `None` while a script runs (Claris help: layout privileges do not
     /// protect the data from scripts).
     pub layout: Option<u32>,
-    /// The records (table, record id) this account made and has not
-    /// committed: it views and edits them whatever a privilege's
-    /// calculation says of a record still being filled in (🔸).
-    pub made: BTreeSet<(u32, u32)>,
+    /// The records (table, record id) this account made, or was let edit,
+    /// and has not committed: a limited right is judged on the committed
+    /// record, not on the open edit (FileMaker 26; 🔸 for a new record).
+    pub open: BTreeSet<(u32, u32)>,
 }
 
 /// Names for decompiling calculations into `calc`-parsable source.
@@ -860,7 +860,7 @@ impl Database {
                 hidden: BTreeSet::new(),
                 elevated: false,
                 layout: None,
-                made: BTreeSet::new(),
+                open: BTreeSet::new(),
             },
         })
     }
@@ -2127,10 +2127,7 @@ impl Database {
         }
         let ti = self.tables.iter().position(|t| t.id == table)?;
         let r = self.tables[ti].new_record();
-        if !self.full_access() {
-            let id = self.tables[ti].records[r].id;
-            self.access.made.insert((table, id));
-        }
+        self.hold(table, r);
         if auto {
             self.assign_serials(table, r, When::Create);
             let fields = self.tables[ti].fields.clone();
@@ -2601,7 +2598,7 @@ impl Database {
             return;
         };
         if when == When::Commit {
-            self.access.made.remove(&(table, rec.id));
+            self.access.open.remove(&(table, rec.id));
         }
         let mut fields: Vec<fmstore::records::AutoField> = t
             .fields
@@ -2642,6 +2639,7 @@ impl Database {
     /// count goes up (the commit that creates a record does not count;
     /// callers skip it).
     pub fn commit_record(&mut self, table: u32, record: usize) {
+        self.release(table, record);
         if let Some(r) = self
             .tables
             .iter_mut()

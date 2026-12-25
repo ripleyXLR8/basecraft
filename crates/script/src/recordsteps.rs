@@ -109,6 +109,9 @@ impl Records for Recs<'_> {
                 .table(table)
                 .and_then(|t| t.records.get(r))
                 .cloned();
+            if self.may(RecordOp::Edit).is_ok() {
+                self.host.db().hold(table, r);
+            }
             self.e.open.push((table, r, old));
         }
         Ok(0)
@@ -153,6 +156,7 @@ impl Records for Recs<'_> {
             self.drop_missing();
         }
         for (table, r, rec) in open {
+            self.host.db().release(table, r);
             if let Some(rec) = rec
                 && let Some(t) = self.host.db().tables.iter_mut().find(|t| t.id == table)
                 && let Some(x) = t.records.get_mut(r)

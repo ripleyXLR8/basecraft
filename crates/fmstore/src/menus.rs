@@ -1348,9 +1348,21 @@ fn title_of(mn: &Menu, eval: Eval<'_>) -> String {
     }))
 }
 
+/// Where a menu stops opening its sub-menus.
+const MAX_BAR_ITEMS: usize = 10_000;
+
 /// The installed items of `mn`; a custom sub-menu's own items down to
-/// `depth` levels (a menu holding itself stops there).
-fn bar_items(menus: &BTreeMap<u32, Menu>, mn: &Menu, eval: Eval<'_>, depth: u8) -> Vec<BarItem> {
+/// `depth` levels (a menu holding itself stops there) while fewer than
+/// [`MAX_BAR_ITEMS`] are out (`count`): damaged menus that hold each other
+/// many times would never end.
+fn bar_items(
+    menus: &BTreeMap<u32, Menu>,
+    mn: &Menu,
+    eval: Eval<'_>,
+    depth: u8,
+    count: &mut usize,
+) -> Vec<BarItem> {
+    *count += mn.items.len();
     mn.items
         .iter()
         .filter(|i| installed(eval, &i.install))
@@ -1371,7 +1383,9 @@ fn bar_items(menus: &BTreeMap<u32, Menu>, mn: &Menu, eval: Eval<'_>, depth: u8) 
                 (None, None, None) => "<inconnu>".to_string(),
             };
             let items = match target {
-                Some(t) if !t.standard && depth > 0 => bar_items(menus, t, eval, depth - 1),
+                Some(t) if !t.standard && depth > 0 && *count < MAX_BAR_ITEMS => {
+                    bar_items(menus, t, eval, depth - 1, count)
+                }
                 _ => Vec::new(),
             };
             BarItem {
@@ -1416,7 +1430,7 @@ pub fn menu_bar(
         .map(|mn| BarMenu {
             id: mn.id,
             title: title_of(mn, eval),
-            items: bar_items(menus, mn, eval, 8),
+            items: bar_items(menus, mn, eval, 8, &mut 0),
         })
         .collect();
     if full_access {
@@ -1568,5 +1582,32 @@ mod tests {
             (COPY, Some(3), false)
         );
         assert!(Item::build(true, 0, false, 128).is_none());
+    }
+
+    /// Menus that hold each other sixty times: 60^8 items if each opened.
+    #[test]
+    fn menus_that_multiply() {
+        let to = |id: u8| {
+            let mut bytes = [0u8; ITEM_LEN];
+            (bytes[0], bytes[25]) = (0x40, id);
+            Item {
+                bytes,
+                name: None,
+                install: None,
+            }
+        };
+        let menu = |id: u8, other: u8| Menu {
+            id: id.into(),
+            items: vec![to(other); 60],
+            ..Default::default()
+        };
+        let menus = BTreeMap::from([(1, menu(1, 2)), (2, menu(2, 1))]);
+        let set = MenuSet {
+            menus: vec![1],
+            ..Default::default()
+        };
+        let bar = menu_bar(&menus, &set, opt::BROWSE, false, &constant_value);
+        assert_eq!(bar[0].items[0].items.len(), 60);
+        assert_eq!(bar[0].items.len(), 61, "with Quitter");
     }
 }

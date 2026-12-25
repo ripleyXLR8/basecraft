@@ -1254,6 +1254,12 @@ impl Database {
                     for c in &calcs {
                         for n in 1..=repetitions(c) {
                             let v = stored_text(&self.value_rep(t.id, i, c.id, n), &self.locale);
+                            // Refused by the writer below, but only after
+                            // the others (up to 65535, minutes).
+                            if n > import::LAST_REPETITION && !v.is_empty() {
+                                let (field, rep) = (c.id, n);
+                                return Err(fmp12::Error::Repetition { field, rep });
+                            }
                             values.insert(rep_key(c.id, n), v);
                         }
                     }

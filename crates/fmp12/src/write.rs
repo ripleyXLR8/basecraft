@@ -196,14 +196,16 @@ fn encode_item(item: &Item, out: &mut Vec<u8>) {
 /// Key bytes an item sorts by, as written (no opcode); empty for a node
 /// marker or an empty node.
 fn item_key(b: &[u8]) -> &[u8] {
-    match b.first() {
-        Some(0x1B) if b.get(1) == Some(&0) => &b[2..3],
-        Some(0x00..=0x07) => &b[1..2],
-        Some(0x08..=0x0F) => &b[1..3],
-        Some(0x10..=0x17) => &b[1..4],
-        Some(0x19..=0x1F) => &b[2..2 + b[1] as usize],
-        _ => &[],
-    }
+    let range = match b.first() {
+        Some(0x1B) if b.get(1) == Some(&0) => 2..3,
+        Some(0x00..=0x07) => 1..2,
+        Some(0x08..=0x0F) => 1..3,
+        Some(0x10..=0x17) => 1..4,
+        Some(0x19..=0x1F) if b.len() > 1 => 2..2 + usize::from(b[1]),
+        _ => return &[],
+    };
+    // A damaged page can end in the middle of an item.
+    b.get(range).unwrap_or_default()
 }
 
 /// FileMaker's store order: path elements, then the item's key, compared

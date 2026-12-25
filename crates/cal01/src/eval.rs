@@ -394,6 +394,18 @@ impl<'c> Eval<'c> {
         r
     }
 
+    /// `a op b`, with `a` evaluated; `and` and `or` short-circuit (§2.4).
+    fn apply(&mut self, op: BinOp, a: R, b: &Expr) -> R {
+        match op {
+            BinOp::And => Ok(Value::boolean(self.truth_r(a)? && self.test(b)?)),
+            BinOp::Or => Ok(Value::boolean(self.truth_r(a)? || self.test(b)?)),
+            _ => {
+                let b = self.eval(b);
+                self.binary(op, a, b)
+            }
+        }
+    }
+
     /// Records the code of an error value: the first one met stays.
     fn record(&mut self, r: &R) {
         if let Err(c) = *r
@@ -445,19 +457,20 @@ impl<'c> Eval<'c> {
                 let v = self.eval(x);
                 self.unary(*op, v)
             }
-            // Short-circuit (§2.4).
-            Expr::Binary(BinOp::And, a, b) => {
-                let r = self.test(a)? && self.test(b)?;
-                Ok(Value::boolean(r))
-            }
-            Expr::Binary(BinOp::Or, a, b) => {
-                let r = self.test(a)? || self.test(b)?;
-                Ok(Value::boolean(r))
-            }
-            Expr::Binary(op, a, b) => {
-                let a = self.eval(a);
-                let b = self.eval(b);
-                self.binary(*op, a, b)
+            // `a & b & c …` is a tree one level deep per operator, on the
+            // left: a loop, for a long one would overflow the stack.
+            Expr::Binary(op, first, last) => {
+                let (mut first, mut chain) = (first, Vec::new());
+                while let Expr::Binary(op, a, b) = &**first {
+                    chain.push((*op, b));
+                    first = a;
+                }
+                let mut r = self.eval(first);
+                for (op, b) in chain.into_iter().rev() {
+                    r = self.apply(op, r, b);
+                    self.record(&r);
+                }
+                self.apply(*op, r, last)
             }
             Expr::Call(f, args) => self.call(f, args),
             Expr::Custom { .. } => self.run(e),

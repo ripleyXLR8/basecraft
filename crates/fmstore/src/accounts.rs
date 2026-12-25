@@ -150,7 +150,7 @@ impl SetTime {
             year: u16::try_from(d >> 10).ok()?,
             month: ((d >> 6) & 15) as u8,
             day: (d & 63) as u8,
-            seconds: num(i).saturating_mul(10u32.pow(int.saturating_sub(i.len()) as u32)),
+            seconds: num(i).saturating_mul(10u32.checked_pow(int.saturating_sub(i.len()) as u32)?),
             micros: num(f) * 10u32.pow(6 - f.len() as u32),
         })
     }
@@ -976,5 +976,12 @@ mod tests {
             (3, &[1u8, 2, 3][..])
         );
         assert!(a.active() && a.change_required() && !a.is_guest());
+    }
+
+    /// 255 integer digits with one stored: no value, not an overflow.
+    #[test]
+    fn damaged_set_time() {
+        let v = [6, 0x9F, 0xAB, 0x06, 0x80, 0xFF, 0x20];
+        assert_eq!(SetTime::decode(&v), None);
     }
 }

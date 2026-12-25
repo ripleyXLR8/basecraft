@@ -1109,9 +1109,7 @@ fn parse(entries: &[Entry]) -> Security {
             name: localize(&text_at(&m, &[], 0x10)),
             description: text_at(&m, &[], 3),
             records: get(&m, &[], 2).map(|v| RecordAccess::decode(v)),
-            flags: get(&m, &[], 0x0A)
-                .map_or(0, |v| u16::from_be_bytes([v[0], *v.get(1).unwrap_or(&0)]))
-                ^ 0x6000,
+            flags: get(&m, &[], 0x0A).map_or(0, |v| be16(v)) ^ 0x6000,
             expire_days: get(&m, &[], 0x0C).map_or(0, |v| be16(v)),
             min_password: get(&m, &[], 0x0D).map_or(0, |v| be16(v)),
             ..Default::default()

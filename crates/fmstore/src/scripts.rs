@@ -2162,7 +2162,9 @@ fn parse_criterion_key(k: &[u8]) -> Option<FieldRef> {
 fn requests_of(m: &Items, sp: &[Key]) -> Option<Vec<StoredRequest>> {
     let base = join(sp, &[&[REQUESTS], &[REQUESTS]]);
     let n = parse_id_value(get(m, join(&base, &[&[0]]))?)?;
-    let mut out = vec![StoredRequest::default(); usize::try_from(n).ok()?];
+    // A damaged count: a request may be empty, so the items do not bound it.
+    let n = usize::try_from(n).ok().filter(|n| *n <= 10_000)?;
+    let mut out = vec![StoredRequest::default(); n];
     for k in m.keys().filter(|k| {
         k.kind == ItemKind::Value && k.full.len() == base.len() + 2 && k.full.starts_with(&base)
     }) {

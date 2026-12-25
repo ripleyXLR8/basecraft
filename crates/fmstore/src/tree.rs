@@ -16,7 +16,7 @@
 //! Choices where the spec is silent are marked "spec silent".
 
 use crate::header::{Damage, Header, HeaderError};
-use crate::pages::{KIND_LEAF, Page, ROOT_PAGE, ascending_from};
+use crate::pages::{KIND_LEAF, Page, ROOT_PAGE, ascending_from, page_count};
 use crate::stream::{
     EncodeError, Event, FileError, FullKey, Instr, Key, decode, decode_index, encode_event,
 };
@@ -245,6 +245,7 @@ pub fn leaf_starts(file: &[u8]) -> Result<Vec<(Start, u32)>, FileError> {
     let root = Page::read(file, ROOT_PAGE)?;
     let mut kind = root.kind();
     let mut pages = vec![root];
+    let mut seen = vec![false; page_count(file)];
     loop {
         let mut level = Vec::new();
         for p in &pages {
@@ -263,6 +264,10 @@ pub fn leaf_starts(file: &[u8]) -> Result<Vec<(Start, u32)>, FileError> {
                     kind: p.kind(),
                     expected: kind,
                 });
+            }
+            // Named twice, its entries would double at each level.
+            if std::mem::replace(&mut seen[c as usize], true) {
+                return Err(FileError::Shared { page: c });
             }
             pages.push(p);
         }

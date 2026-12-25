@@ -93,7 +93,14 @@ pub enum StreamErrorKind {
     UnknownOp(u8),
     /// The key or value runs past the end of the data (§2.7 step 5).
     Truncated,
+    /// A path deeper than [`MAX_DEPTH`].
+    TooDeep,
 }
+
+/// 🔸 Our own limit: the specs give no maximum, and the deepest path seen
+/// is 8 (STO-03b). Every item holds its whole path, so without a limit one
+/// damaged page would decode to about 100 MB.
+pub const MAX_DEPTH: usize = 64;
 
 /// *Damaged, needs recovery* (§2.7 step 5, STO-02 §2.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +233,9 @@ fn decode_with(stream: &[u8], index: bool) -> Result<Vec<Instr>, StreamError> {
             _ if b & 0x20 != 0 => {
                 if b & 7 != 0 {
                     return Err(err(StreamErrorKind::UnknownOp(op)));
+                }
+                if path.0.len() >= MAX_DEPTH {
+                    return Err(err(StreamErrorKind::TooDeep));
                 }
                 let key = r.key(form).ok_or(err(StreamErrorKind::Truncated))?;
                 Event::Push { key, flags }

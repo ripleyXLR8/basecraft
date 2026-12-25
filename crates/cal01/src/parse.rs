@@ -407,6 +407,10 @@ type P<T> = Result<T, SyntaxError>;
 /// recursive parser and evaluators off the end of the stack).
 const MAX_DEPTH: usize = 200;
 
+/// The tallest tree built, for the same reason: `1+1+1+…` nests one level
+/// per operator without passing through [`MAX_DEPTH`].
+const MAX_HEIGHT: usize = 2000;
+
 struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
@@ -418,6 +422,8 @@ struct Parser<'a> {
     english: bool,
     /// Nesting of [`Parser::unary`].
     depth: usize,
+    /// Height of the tree read so far in the current [`Parser::expr`].
+    height: usize,
 }
 
 /// Parses a formula read with `loc`'s `Num.Decimal` and `Text.Sep`,
@@ -464,6 +470,7 @@ fn parse_scoped(
         scope: params.iter().map(|n| n.to_lowercase()).collect(),
         english,
         depth: 0,
+        height: 0,
     };
     // A formula made only of comments (or nothing) is empty.
     if p.peek() == &Tok::Eof {
@@ -509,6 +516,7 @@ impl Parser<'_> {
     }
 
     fn expr(&mut self, min: u8) -> P<Expr> {
+        let outer = std::mem::take(&mut self.height);
         let mut lhs = self.unary()?;
         while let Some((op, lvl)) = binop(self.peek()) {
             if lvl < min {
@@ -517,8 +525,13 @@ impl Parser<'_> {
             self.bump();
             // Every level is left-associative, `^` included (§2.2).
             let rhs = self.expr(lvl + 1)?;
+            self.height += 1;
+            if self.height > MAX_HEIGHT {
+                return self.err(1200, self.pos);
+            }
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
+        self.height = self.height.max(outer);
         Ok(lhs)
     }
 
@@ -531,6 +544,7 @@ impl Parser<'_> {
         self.depth += 1;
         let r = self.unary_inner();
         self.depth -= 1;
+        self.height += 1;
         r
     }
 

@@ -139,7 +139,8 @@ impl App {
     /// The same, *Type* ODBC chosen when `odbc` (SCH-05 §2.6's « Ajouter
     /// source de données ODBC... »).
     pub(crate) fn open_data_sources_as(&mut self, ctx: &egui::Context, odbc: bool) {
-        if self.doc.is_some() {
+        // Editing a source reads its file again: nothing left pending in it.
+        if self.doc.is_some() && self.commit_record() {
             let d = Dialog {
                 odbc: odbc.then(Odbc::default),
                 editing: odbc,
@@ -209,6 +210,14 @@ impl App {
             fmstore::update::Layout,
         ) -> Result<(), fmstore::occurrences::GraphError>,
     ) -> Result<(), String> {
+        // The source's file is let go of ([`App::forget_external`]).
+        if self.foreign_pending() {
+            return Err(l(
+                "Des modifications d'un autre fichier ne sont pas enregistrées.",
+                "Changes to another file are not saved yet.",
+            )
+            .into());
+        }
         let d = self.doc.as_mut().ok_or("no file")?;
         let (user, account) = crate::author_names(d);
         let who = fmstore::tables::Author {

@@ -142,6 +142,12 @@ struct RelatedCache(std::cell::RefCell<(u64, RelatedSets)>);
 type RelatedSets = BTreeMap<(u32, usize, u32), Vec<usize>>;
 
 impl Doc {
+    /// What the related records depend on: this file's data and the other
+    /// files'.
+    fn revision(&self) -> u64 {
+        data_fingerprint(&self.db).wrapping_add(self.db.foreign_revision())
+    }
+
     /// [`Database::related`] for drawing, cached until the data changes.
     fn related(&self, from: u32, record: usize, to: u32) -> Vec<usize> {
         let key = (from, record, to);
@@ -151,7 +157,7 @@ impl Doc {
         let v = self.db.related(from, record, to);
         let mut c = self.related_cache.0.borrow_mut();
         if c.1.is_empty() {
-            c.0 = data_fingerprint(&self.db);
+            c.0 = self.revision();
         }
         c.1.insert(key, v.clone());
         v
@@ -161,7 +167,7 @@ impl Doc {
     /// cost while nothing is cached).
     fn refresh_related(&self) {
         let mut c = self.related_cache.0.borrow_mut();
-        if !c.1.is_empty() && c.0 != data_fingerprint(&self.db) {
+        if !c.1.is_empty() && c.0 != self.revision() {
             c.1.clear();
         }
     }
@@ -502,6 +508,16 @@ fn unclean_check(path: &std::path::Path, bytes: &[u8]) -> (bool, Option<String>)
 /// through [`OnDisk`].
 #[cfg(not(target_arch = "wasm32"))]
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_if(path, bytes, || Ok(()))
+}
+
+/// [`write_atomic`], given up when `check` fails just before the rename.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_atomic_if(
+    path: &std::path::Path,
+    bytes: &[u8],
+    check: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write;
     // A rename would replace a read-only file on Unix.
     if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
@@ -512,6 +528,7 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = std::path::PathBuf::from(tmp);
     let r = std::fs::File::create(&tmp)
         .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| check())
         .and_then(|()| std::fs::rename(&tmp, path));
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -1198,9 +1215,9 @@ impl App {
             // A new record left without typing is committed too.
             if let (Some((t, r)), Some(d)) = (self.created.take(), self.doc.as_mut()) {
                 d.db.assign_serials(t, r, engine::When::Commit);
-                self.dirty = true;
+                self.changed(t);
             }
-            return true;
+            return self.commit_foreign();
         }
         // OnRecordCommit runs before the commit, the record still open: a
         // False result keeps it open and uncommitted, as in FileMaker.
@@ -1210,18 +1227,31 @@ impl App {
         }
         // The trigger's script may have committed or reverted it.
         let Some((t, r)) = self.editing else {
-            return true;
+            return self.commit_foreign();
         };
         let Some(d) = self.doc.as_mut() else {
             return true;
         };
-        let errs = d.db.validate(t, r);
+        let own = d.db.validate(t, r).into_iter().map(|e| (t, r, e));
+        let errs: Vec<_> = own.chain(d.db.validate_foreign(true)).collect();
         if errs.is_empty() {
+            // Only other files' records were typed into (a portal's rows).
+            let elsewhere = self.foreign_pending() && !self.dirty;
+            // The other files first: refused, the record stays open.
+            if !self.save_foreign() {
+                return false;
+            }
+            let Some(d) = self.doc.as_mut() else {
+                return true;
+            };
             if self.created.take() != Some((t, r)) {
-                d.db.commit_record(t, r);
+                if !elsewhere {
+                    d.db.commit_record(t, r);
+                }
             } else {
                 // REC-06 §2.1: a new record's serials on commit.
                 d.db.assign_serials(t, r, engine::When::Commit);
+                self.changed(t);
             }
             self.editing = None;
             // APP-04 §2.2: a commit empties the field's history.
@@ -1229,10 +1259,18 @@ impl App {
             self.window_transaction("Modified", t, &[r]);
             return true;
         }
-        let tbl = d.db.table(t);
+        self.invalid(&errs);
+        false
+    }
+
+    /// The alert for fields (table, record) that fail validation.
+    fn invalid(&mut self, errs: &[(u32, usize, engine::Invalid)]) {
+        let Some(d) = self.doc.as_ref() else { return };
         let msg: Vec<String> = errs
             .iter()
-            .map(|e| {
+            .map(|(t, r, e)| {
+                let (t, r) = (*t, *r);
+                let tbl = d.db.table(t);
                 // A custom message replaces FileMaker's.
                 if let Some(m) = d.db.validation_message(t, r, e.field) {
                     return m;
@@ -1273,8 +1311,12 @@ impl App {
                 format!("\u{201C}{name}\u{201D} {rule}")
             })
             .collect();
-        self.alert = Some((msg.join("\n"), errs.iter().all(|e| e.can_override)));
-        false
+        self.alert = Some((msg.join("\n"), errs.iter().all(|e| e.2.can_override)));
+    }
+
+    /// Records of other files have changes not saved.
+    pub(crate) fn foreign_pending(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.db.foreign_pending())
     }
 
     /// The window as scripts see it: layout, mode, found set, record.
@@ -1383,6 +1425,7 @@ impl App {
         let window = self.script_window()?;
         let other_windows = self.other_windows();
         let row = self.active_row();
+        let open_files = self.open_paths();
         let d = self.doc.as_mut()?;
         d.db.windows.portal_row = row.map(|(to, r, _)| (to, r));
         let mut engine = self.engine.take()?;
@@ -1405,12 +1448,15 @@ impl App {
             other_windows,
             raised: Vec::new(),
             closed: Vec::new(),
+            external: std::mem::take(&mut self.external),
+            open_files,
         };
         // Step 45 works on the field history the user's typing fills.
         engine.edits = std::mem::take(&mut self.edits.undo);
         let out = f(&mut engine, &mut host);
         self.edits.undo = std::mem::take(&mut engine.edits);
         self.steps_ui.disk = host.disk;
+        self.external = host.external;
         let finds = host.finds;
         let window = host.window;
         let (raised, closed) = (host.raised, host.closed);
@@ -1577,6 +1623,12 @@ impl App {
                 // A user's abort (Esc, Cancel: 1) is no error to show.
                 if o.last_error > 1 && o.halted {
                     self.error = Some(format!("{} {}", tr("Script error"), o.last_error));
+                }
+                // Other files' records the script left uncommitted: saved,
+                // or the alert says why not. Under a record still open
+                // they go with its commit.
+                if self.editing.is_none() && self.held.is_empty() && self.foreign_pending() {
+                    self.commit_foreign();
                 }
                 self.unhold(now);
             }
@@ -1798,6 +1850,9 @@ impl App {
                     other_windows,
                     raised: Vec::new(),
                     closed: Vec::new(),
+                    // Nothing is committed here.
+                    external: Default::default(),
+                    open_files: Vec::new(),
                 };
                 self.watches
                     .iter()
@@ -2056,7 +2111,7 @@ impl App {
         let n = f.len();
         self.current.insert(t, n - 1);
         self.created = Some((t, r));
-        self.dirty = true;
+        self.changed(t);
         // As FileMaker: typing goes into the new record's first field.
         self.find_focus = true;
         self.fire(event::RECORD_LOAD);
@@ -2902,7 +2957,7 @@ impl App {
                                             (o.id, layout_to, from, pto),
                                         );
                                         match made {
-                                            Some(true) => self.dirty = true,
+                                            Some(true) => typed(ui, ptable, &mut self.dirty),
                                             Some(false) => self.messages.push((
                                                 String::new(),
                                                 tr("This operation could not be completed because the target field is not modifiable.")
@@ -3443,11 +3498,18 @@ struct AppHost<'a> {
     /// and files Close File closed, for [`App::other_files_changed`].
     raised: Vec<(String, String, u64)>,
     closed: Vec<std::path::PathBuf>,
+    /// The other files a commit writes, and the files open in BaseCraft.
+    external: external_ui::State,
+    open_files: Vec<std::path::PathBuf>,
 }
 
 impl script::Host for AppHost<'_> {
     fn db(&mut self) -> &mut Database {
         self.db
+    }
+    fn save_external(&mut self) -> Result<(), (u32, String)> {
+        let r = self.external.save(self.db, &self.open_files);
+        r.map_err(|e| (e.code, e.text))
     }
     fn error_alerts(&mut self, _: &fmp12::scripts::Step, code: u32) -> Vec<script::Dialog> {
         script_ui::error_alerts(code)
@@ -4232,13 +4294,7 @@ fn draw_field(
             let info = menus::context::field_info(&doc.db, t, field);
             // APP-11: the value's style runs, drawn, and kept while typing.
             let styled = doc.db.styled_rep(t, rec, field, rep);
-            if let Some(s) = doc
-                .db
-                .tables
-                .iter_mut()
-                .find(|x| x.id == t)
-                .and_then(|x| x.raw_mut(rec, key))
-            {
+            if let Some(s) = doc.db.table_mut(t, rec).and_then(|x| x.raw_mut(rec, key)) {
                 let before = s.clone();
                 start = Some(before.clone());
                 match choices {
@@ -4624,9 +4680,9 @@ fn draw_field(
                 }
             }
             if changed {
-                *dirty = true;
+                self::typed(ui, t, dirty);
                 // APP-11: the runs follow the text typed.
-                if let Some(tb) = doc.db.tables.iter_mut().find(|x| x.id == t) {
+                if let Some(tb) = doc.db.table_mut(t, rec) {
                     let st = tb.styled(rec, key);
                     tb.set_styled(rec, key, st);
                 }
@@ -4654,6 +4710,20 @@ fn draw_field(
             commit_entry(ui, &mut doc.db, (t, rec, key), state, edit);
         }
     }
+}
+
+/// A record of table `t` was typed into: this file is to be written, or,
+/// for another file's record, its commit writes that file.
+pub(crate) fn typed(ui: &egui::Ui, t: u32, dirty: &mut bool) {
+    if fmp12::graph::external_source(t).is_some() {
+        ui.data_mut(|d| d.insert_temp(foreign_typed_id(), true));
+    } else {
+        *dirty = true;
+    }
+}
+
+fn foreign_typed_id() -> egui::Id {
+    egui::Id::NULL.with("bc_foreign_typed")
 }
 
 /// Set by a field drawn this frame when its typing went to a global.
@@ -4745,11 +4815,7 @@ pub(crate) fn commit_entry(
         .or(edit_before)
         .or_else(|| ui.data(|d| d.get_temp::<String>(edit_id.with("before"))))
         .unwrap_or_default();
-    let raw = db
-        .tables
-        .iter_mut()
-        .find(|x| x.id == t)
-        .and_then(|x| x.raw_mut(rec, key));
+    let raw = db.table_mut(t, rec).and_then(|x| x.raw_mut(rec, key));
     let typed = raw.as_ref().map_or(0, |s| s.chars().count());
     if let (Some(s), Some((dt, loc))) = (raw, sys_loc) {
         // Under the system's settings the record keeps its text; the edit
@@ -4959,7 +5025,7 @@ impl App {
         if let Some((name, bytes)) = picked {
             self.open_more(name, bytes);
         }
-        self.external_tables();
+        self.external_tables(&ctx);
         // Get ( CacheFileName ) and Get ( EncryptionState ) of this file,
         // for every calculation.
         calc::functions::set_cache_number(self.cache_number.max(1));
@@ -5153,7 +5219,7 @@ impl App {
                 self.alert = None;
                 match i {
                     0 => self.revert_record(),
-                    1 if can_override => self.editing = None,
+                    1 if can_override && self.save_foreign() => self.editing = None,
                     _ => {}
                 }
             }
@@ -5203,7 +5269,7 @@ impl App {
         if let Some(s) = self
             .doc
             .as_mut()
-            .and_then(|d| d.db.tables.iter_mut().find(|x| x.id == t))
+            .and_then(|d| d.db.table_mut(t, rec))
             .and_then(|x| x.raw_mut(rec, key))
         {
             *s = rf.was;
@@ -5526,8 +5592,10 @@ impl App {
             let global = ui
                 .ctx()
                 .data_mut(|d| d.remove_temp::<bool>(global_typed_id()));
-            if self.dirty
-                && global.is_none()
+            let foreign = ui
+                .ctx()
+                .data_mut(|d| d.remove_temp::<bool>(foreign_typed_id()));
+            if (self.dirty && global.is_none() || foreign.is_some())
                 && self.mode() == Mode::Browse
                 && let (Some(t), Some(r)) = (self.table(), self.current_record())
             {

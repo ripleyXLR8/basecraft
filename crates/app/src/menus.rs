@@ -2286,7 +2286,7 @@ impl App {
                 "Rétablir l'enregistrement…",
                 "Revert Record…",
                 "",
-                browse && self.editing.is_some(),
+                browse && (self.editing.is_some() || self.foreign_pending()),
                 Act::Revert,
             ),
         ]

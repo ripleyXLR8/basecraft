@@ -583,13 +583,13 @@ impl App {
     /// Stores runs `st` as value `key` of record `rec`.
     fn store_styled(&mut self, t: u32, rec: usize, key: u32, st: Styled) -> Option<()> {
         let d = self.doc.as_mut()?;
-        let tb = d.db.tables.iter_mut().find(|x| x.id == t)?;
+        let tb = d.db.table_mut(t, rec)?;
         let global = tb.is_global(key);
         tb.set_styled(rec, key, Some(st));
         if !global {
             d.db.touch(t, rec);
         }
-        self.dirty = true;
+        self.changed(t);
         Some(())
     }
 

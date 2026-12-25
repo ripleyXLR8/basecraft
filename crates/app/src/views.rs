@@ -434,12 +434,7 @@ impl App {
                         .map(|x| (x, d.db.locale.clone()));
                 let edit_id = ui.scope_id().with(("cell", rec, f));
                 let refusing = crate::refusing(ui, edit_id);
-                let Some(s) =
-                    d.db.tables
-                        .iter_mut()
-                        .find(|x| x.id == t)
-                        .and_then(|x| x.raw_mut(rec, f))
-                else {
+                let Some(s) = d.db.table_mut(t, rec).and_then(|x| x.raw_mut(rec, f)) else {
                     continue;
                 };
                 let focused = ui.memory(|m| m.has_focus(edit_id));
@@ -470,7 +465,7 @@ impl App {
                     });
                 }
                 if changed {
-                    dirty = true;
+                    crate::typed(ui, t, &mut dirty);
                     d.db.touch(t, rec);
                 }
                 let read = !system || edit_before.is_some();

@@ -699,7 +699,7 @@ impl App {
     }
 
     /// Record ids of every found set, to rebuild them after deletions.
-    fn found_ids(&self) -> BTreeMap<u32, Vec<u32>> {
+    pub(crate) fn found_ids(&self) -> BTreeMap<u32, Vec<u32>> {
         let Some(d) = self.doc.as_ref() else {
             return BTreeMap::new();
         };
@@ -717,7 +717,7 @@ impl App {
             .collect()
     }
 
-    fn restore_found(&mut self, ids: BTreeMap<u32, Vec<u32>>) {
+    pub(crate) fn restore_found(&mut self, ids: BTreeMap<u32, Vec<u32>>) {
         let Some(d) = self.doc.as_ref() else { return };
         for (t, list) in ids {
             let Some(tbl) = d.db.table(t) else { continue };
@@ -808,7 +808,7 @@ impl App {
         self.current.insert(t, at);
         // A new record: its serials on commit come at its commit (N08).
         self.created = Some((t, r));
-        self.dirty = true;
+        self.changed(t);
         self.fire(fmp12::triggers::event::RECORD_LOAD);
     }
 
@@ -1946,6 +1946,12 @@ impl App {
             self.relookup();
             return;
         }
+        let foreign = |t: u32| fmp12::graph::external_source(t).is_some();
+        if let Some((pt, r)) = row.filter(|r| foreign(r.0)) {
+            self.delete_foreign(pt, r);
+            self.m8.portal_row = None;
+            return;
+        }
         if let Some((pt, r)) = row {
             let ids = self.found_ids();
             if let Some(d) = self.doc.as_mut() {
@@ -1960,7 +1966,16 @@ impl App {
         match c {
             Confirm::Delete => {
                 if let Some(r) = self.current_record() {
-                    self.delete_records(&[r]);
+                    match foreign(tb) {
+                        true => self.delete_foreign(tb, r),
+                        false => self.delete_records(&[r]),
+                    }
+                }
+            }
+            // Not done on another file's table (docs/GAPS.md).
+            Confirm::DeleteAll if foreign(tb) => {
+                if let Some(d) = self.doc.as_mut() {
+                    d.db.access.denied = Some(engine::RECORD_DENIED);
                 }
             }
             Confirm::DeleteAll => {

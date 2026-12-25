@@ -25,6 +25,8 @@ thread_local! {
     /// SCH-05 v1.2: every open file's `(file, windows)`, in opening order,
     /// listed by the main window each frame ([`list_files`]).
     static FILES: std::cell::RefCell<Vec<(String, Stacked)>> = Default::default();
+    /// The paths of every open file ([`App::open_paths`]).
+    static PATHS: std::cell::RefCell<Vec<PathBuf>> = Default::default();
 }
 
 /// Lists the main window's file and the other open files for
@@ -36,6 +38,10 @@ pub fn list_files(main: &mut App) {
         .filter_map(App::file_windows)
         .collect();
     FILES.with_borrow_mut(|f| *f = all);
+    let paths = main
+        .own_paths()
+        .chain(main.others.iter().flat_map(App::own_paths));
+    PATHS.set(paths.collect());
     let lists: Vec<_> = std::iter::once(&*main)
         .chain(&main.others)
         .map(App::all_windows)
@@ -51,6 +57,27 @@ pub fn list_files(main: &mut App) {
 }
 
 impl App {
+    /// The path of this window's file, open or waiting for its login.
+    fn own_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let login = self.security.login.as_ref().filter(|l| l.source.is_none());
+        [
+            self.doc.as_ref().and_then(|d| d.path.clone()),
+            login.and_then(|l| l.path.clone()),
+            self.security.ear.as_ref().and_then(|e| e.path.clone()),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The paths of the files open in BaseCraft: those listed when the
+    /// frame began and those opened here since.
+    pub(crate) fn open_paths(&self) -> Vec<PathBuf> {
+        let others = self.others.iter().flat_map(App::own_paths);
+        let mut all: Vec<PathBuf> = self.own_paths().chain(others).collect();
+        all.extend(PATHS.with_borrow(Clone::clone));
+        all
+    }
+
     fn file_windows(&self) -> Option<(String, Stacked)> {
         let front = std::iter::once((self.front_name(), self.win.z));
         let back = self.engine.iter().flat_map(|e| e.windows.iter().rev());
@@ -498,6 +525,10 @@ impl App {
     /// it goes); a file that cannot be written asks before dropping them
     /// ([`App::close_question`]).
     pub fn close_file(&mut self) {
+        let foreign = |a: &App| a.doc.as_ref().is_some_and(|d| d.db.foreign_pending());
+        if foreign(self) && !self.commit() {
+            return;
+        }
         // Unsaved scripts: the workspace's question first.
         if self.workspace.dirty {
             self.workspace.open = true;

@@ -144,6 +144,11 @@ Measured state (counts asserted by tests, see the linked pages):
 
 ### Fixed
 
+- Damaged files give an error or open instead of crashing or freezing BaseCraft.
+- A save that fails (full disk, locked file) leaves the original file as it was, in the app and in `basecraft-cli`. Changes another program made to an open file are not written over. Save a Copy, New, Recover and exports no longer replace an open database. `basecraft-cli recover` without `-o` does not write over an earlier recovered file.
+- Scripts: Delete Record, Delete All Records and Delete Portal Row delete the related records the relationships say, and give 200 without the privilege. Another layout and back keeps the found set, sort and current record. A reverted transaction gives each window its found set back. Revert Record no longer undoes what an earlier script or the user had committed.
+- Set Field on a related record keeps the parent record open; both are validated, committed or reverted together.
+- Go to Related Record reads « Show only related records » from the right option bit. A script made in BaseCraft before this fix with that box ticked now reads as « Use external table's layouts »: tick the box again.
 Fixes found by the user-journey tests (USABILITY.md, QA 2026-12-15) and
 issue #1, among others:
 

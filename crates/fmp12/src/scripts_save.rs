@@ -345,6 +345,14 @@ impl Step {
     }
 
     fn write_record(&mut self) {
+        // FileMaker 26 applies a stored sort order or stored requests only
+        // with both bits (seen: with `RESTORE` alone the sort does nothing
+        // and the finds give 400).
+        if matches!(self.id, id::SORT | id::ENTER_FIND_MODE | id::PERFORM_FIND | 126 | 127)
+            && self.options & opt::RESTORE != 0
+        {
+            self.options |= 0x8000;
+        }
         let signed = if self.enabled {
             self.id as i16
         } else {
@@ -1009,5 +1017,40 @@ mod tests {
         assert!(b.windows(8).any(|w| w == entry(2)));
         assert!(b.ends_with(&entry(1)));
         assert_eq!(crate::scripts::sort_spec(&b), keys);
+    }
+
+    /// FileMaker 26 ignores a stored sort order and refuses stored finds
+    /// (400) without bit `0x8000`; its own steps carry both bits.
+    #[test]
+    fn stored_orders_and_requests_carry_both_bits() {
+        let sort = StepParams::Sort {
+            dialog: false,
+            restore: true,
+            keys: vec![(FieldRef::default(), SortOrder::Ascending)],
+        };
+        let find = StepParams::Find {
+            pause: false,
+            restore: true,
+            requests: vec![Default::default()],
+        };
+        for (step, params, want) in [
+            (id::SORT, sort, 0x200_8080u32),
+            (id::PERFORM_FIND, find, 0x200_8000),
+        ] {
+            let mut s = Step::new(step);
+            s.params = params;
+            s.sync();
+            assert_eq!(s.raw[24..28], want.to_be_bytes());
+        }
+        // Constrain and Extend Found Set, whose bits the workspace sets.
+        for step in [126, 127] {
+            let mut s = Step::new(step);
+            s.options = opt::RESTORE;
+            s.sync();
+            assert_eq!(s.raw[24..28], 0x200_8000u32.to_be_bytes());
+        }
+        let mut s = Step::new(id::PERFORM_FIND);
+        s.sync();
+        assert_eq!(s.raw[24..28], [0; 4]);
     }
 }

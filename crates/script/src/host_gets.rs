@@ -116,14 +116,10 @@ impl Seen<'_> {
             }
             _ => {
                 let rep = f.repetition.max(1) as u32;
-                // A related field: its first related record.
                 let (t, r) = (db.table_of(f.to), self.record);
-                let at = t.zip(r).and_then(|(t, r)| {
-                    (t.id == self.table)
-                        .then_some(r)
-                        .or_else(|| db.related(self.to, r, f.to).first().copied())
-                        .map(|at| (t.id, at))
-                });
+                let at = t
+                    .zip(r)
+                    .and_then(|(t, r)| db.field_record(self.to, r, f.to).map(|at| (t.id, at)));
                 return at.map_or_else(V::empty, |(t, at)| {
                     calc::functions::to_cal01(&db.value_rep(t, at, f.field, rep))
                 });

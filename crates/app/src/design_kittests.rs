@@ -622,7 +622,7 @@ fn app07_portal_rows_in_browse() {
     let db = &h.state().doc.as_ref().unwrap().db;
     let lt = db.table_of(lto).unwrap();
     let b = lt.records[0].id;
-    assert_eq!(sel, Some((lto, lt.id, b)), "{row0:?} {beside:?}");
+    assert_eq!(sel, Some((lto, lt.id, b, portal)), "{row0:?} {beside:?}");
     let ask = crate::records::t("Permanently delete this related record?");
     // APP-07 v1.1 §2.4: « Autoriser la suppression » off (15.3 0x04
     // clear, the default): Ctrl+E asks the parent record's question.

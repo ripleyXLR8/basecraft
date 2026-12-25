@@ -183,8 +183,28 @@ pub fn stored_path(p: &fmp12::scripts::RawParams) -> Option<String> {
 type PdfPages = (usize, Option<(usize, usize)>);
 
 /// A portal's occurrence, its related records, and its rows shown and
-/// initial row.
-type PortalRows = (u32, Vec<usize>, (u32, u32));
+/// initial row, and its object id.
+type PortalRows = (u32, Vec<usize>, (u32, u32), u64);
+
+/// CAL-34 §2.2: no portal row is active with no active field, or with one
+/// outside the active row's portal.
+pub(crate) fn leave_portal(host: &mut dyn Host) {
+    let (layout, field) = (host.window().layout, host.window().field);
+    let Some(p) = host.window().portal_record else {
+        return;
+    };
+    let l = host.db().layouts.iter().find(|l| l.id == layout);
+    let inside = field.zip(l).is_some_and(|(f, l)| {
+        l.objects.iter().any(|o| {
+            o.parent == Some(p.portal)
+                && o.field
+                    .is_some_and(|(t, x, _)| (t & 0xFFF) as u32 == f.to && x as u32 == f.field)
+        })
+    });
+    if !inside {
+        host.window().portal_row = 0;
+    }
+}
 
 impl Engine {
     /// [`PdfPages`] of a Save Records as PDF step. A value below 1 is 1
@@ -264,6 +284,7 @@ impl Engine {
                 let f = fields[next];
                 host.window().field = Some(f);
                 host.window().object.clear();
+                leave_portal(host);
                 host.go_to_field(Some(f), false);
                 Ok(Flow::Next)
             }
@@ -1167,7 +1188,6 @@ impl Engine {
             ));
         }
         delete_records(host, table, &[r]);
-        host.window().portal_row = 0;
         Ok(Flow::Next)
     }
 
@@ -1203,23 +1223,54 @@ impl Engine {
                 })
             })
         };
-        // The active field's portal; a field outside any portal: 3
-        // (FileMaker 26); no active field: the first portal.
-        let portal = match w.field {
-            Some(_) => portals.iter().find(|o| in_portal(o)),
-            None => portals.first(),
-        }
-        .ok_or(error::UNAVAILABLE)?;
+        // The active row's portal, else the active field's; a field
+        // outside any portal: 3 (FileMaker 26); no active field: the first
+        // portal.
+        let row = w.portal_record.filter(|_| w.portal_row > 0);
+        let active = |o: &&&fmp12::layouts::LayoutObject| {
+            row.is_some_and(|p| p.portal == o.id) && (w.field.is_none() || in_portal(o))
+        };
+        let portal = portals
+            .iter()
+            .find(active)
+            .or_else(|| match w.field {
+                Some(_) => portals.iter().find(|o| in_portal(o)),
+                None => portals.first(),
+            })
+            .ok_or(error::UNAVAILABLE)?;
+        Ok(Self::rows_of(db, &w, to, rec, portal))
+    }
+
+    /// The portal named `name` on the layout, for Go to Object.
+    pub(crate) fn portal_named(&mut self, host: &mut dyn Host, name: &str) -> Option<PortalRows> {
+        let (_, to, rec) = Self::context(host);
+        let w = host.window().clone();
+        let db = host.db();
+        let layout = db.layouts.iter().find(|l| l.id == w.layout)?;
+        let portal = layout.objects.iter().find(|o| o.name == name)?;
+        portal.portal?;
+        Some(Self::rows_of(db, &w, to, rec, portal))
+    }
+
+    /// The rows of `portal` on record `rec` of the layout's occurrence `to`.
+    fn rows_of(
+        db: &engine::Database,
+        w: &crate::Window,
+        to: u32,
+        rec: Option<usize>,
+        portal: &fmp12::layouts::LayoutObject,
+    ) -> PortalRows {
         let (pto, shown) = portal
             .portal
             .map_or((0, (1, 1)), |p| ((p.0 & 0xFFF) as u32, (p.1, p.2)));
         // A portal on the layout's own occurrence lists the found set.
-        let related = match rec {
+        let mut related = match rec {
             Some(_) if pto == to => w.found.clone(),
             Some(r) => db.related(to, r, pto),
             None => Vec::new(),
         };
-        Ok((pto, related, shown))
+        db.filter_portal(portal, pto, &mut related);
+        (pto, related, shown, portal.id)
     }
 
     /// Go to Portal Row: the portal holding the active field, or the
@@ -1232,7 +1283,7 @@ impl Engine {
     ) -> Result<Flow, u32> {
         use fmstore::runtime::foundsteps::Dest;
         self.commit(host)?;
-        let (pto, related, (rows, first)) = self.active_portal_rows(host)?;
+        let (pto, related, (rows, first), portal) = self.active_portal_rows(host)?;
         let reach = navsteps::reachable(first, rows, related.len());
         let to = match s.arg {
             1 => Dest::First,
@@ -1258,19 +1309,52 @@ impl Engine {
             }
             return Err(error::RECORD_MISSING);
         };
-        let (_, to, _) = Self::context(host);
+        Self::enter_row(host, pto, &related, row, portal);
+        // SCR-11 §2.3, CAL-34 §2.1: the step enters the row's first field,
+        // the insertion point at its end, and no object is named.
+        let layout = host.window().layout;
+        let first = host.db().layouts.iter().find(|l| l.id == layout);
+        let first = first.and_then(|l| {
+            let mut inside = l.objects.iter().filter(|o| o.parent == Some(portal));
+            inside.find_map(|o| o.field)
+        });
+        let field = first.map(|(t, f, rep)| FieldRef {
+            to: (t & 0xFFF) as u32,
+            field: f as u32,
+            repetition: u16::try_from(rep.max(1)).unwrap_or(1),
+        });
+        let len = field.and_then(|f| self.field_value(host, f));
         let w = host.window();
-        w.portal_row = row as usize;
+        w.field = field;
+        w.object.clear();
+        w.selection = (len.map_or(0, |v| v.chars().count()), 0);
+        Ok(Flow::Next)
+    }
+
+    /// Makes row `row` (0: none) of `portal`, showing records `rows` of
+    /// occurrence `pto`, the active one.
+    pub(crate) fn enter_row(host: &mut dyn Host, pto: u32, rows: &[usize], row: u32, portal: u64) {
+        let (_, to, rec) = Self::context(host);
+        let record = (row as usize)
+            .checked_sub(1)
+            .and_then(|i| rows.get(i))
+            .copied();
+        let w = host.window();
         // A master-detail row's record becomes the current one.
-        if pto == to
-            && let Some(i) = (row as usize)
-                .checked_sub(1)
-                .and_then(|i| related.get(i))
-                .and_then(|r| w.found.iter().position(|x| x == r))
-        {
+        let own = record.filter(|_| pto == to);
+        if let Some(i) = own.and_then(|r| w.found.iter().position(|x| *x == r)) {
             w.current = i;
         }
-        Ok(Flow::Next)
+        w.portal_row = record.map_or(0, |_| row as usize);
+        w.portal_record = record
+            .zip(own.or(rec))
+            .map(|(record, parent)| crate::PortalRecord {
+                to: pto,
+                record,
+                portal,
+                layout: w.layout,
+                parent,
+            });
     }
 
     /// Go to Related Record: `[128]` key 17 = the related occurrence;

@@ -91,6 +91,17 @@ pub enum Mode {
     Preview,
 }
 
+/// The active portal row's record: record `record` of occurrence `to`, in
+/// portal object `portal` of layout `layout`, on its record `parent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalRecord {
+    pub to: u32,
+    pub record: usize,
+    pub portal: u64,
+    pub layout: u32,
+    pub parent: usize,
+}
+
 /// What a window shows. The host owns it; scripts change it.
 #[derive(Debug, Clone)]
 pub struct Window {
@@ -142,6 +153,8 @@ pub struct Window {
     pub selection: (usize, usize),
     /// Current portal row, 1-based (0: no portal row is active).
     pub portal_row: usize,
+    /// That row's record and portal, while `portal_row` is not 0.
+    pub portal_record: Option<PortalRecord>,
     /// Requests of the last find (Modify Last Find, Constrain/Extend).
     pub last_find: Vec<Request>,
     /// Layout object given the focus by Go to Object (`Get (
@@ -251,6 +264,7 @@ impl Default for Window {
             field: None,
             selection: (0, 0),
             portal_row: 0,
+            portal_record: None,
             last_find: Vec::new(),
             object: String::new(),
             host: HostInfo::default(),
@@ -1933,12 +1947,35 @@ impl Engine {
 
     /// Context of the current window: (table, occurrence, record).
     fn context(host: &mut dyn Host) -> (u32, u32, Option<usize>) {
-        let w = host.window().clone();
+        let w = host.window();
+        // Another record, layout or mode: no portal row is active.
+        if w.portal_row > 0
+            && w.portal_record.is_some_and(|p| {
+                w.mode == Mode::Find || p.layout != w.layout || w.record() != Some(p.parent)
+            })
+        {
+            w.portal_row = 0;
+        }
+        let w = w.clone();
         let db = host.db();
+        // Related fields read the active portal row of the front window.
+        let row = w.portal_record.filter(|_| w.portal_row > 0);
+        db.windows.portal_row = row.map(|p| (p.to, p.record));
         match layout_table(db, w.layout) {
             Some((to, t)) => (t.id, to, w.record().filter(|_| w.mode != Mode::Find)),
             None => (0, 0, None),
         }
+    }
+
+    /// The table and record field `f` stands for on the current record:
+    /// what a calculation reading it sees ([`Database::field_record`]).
+    pub(crate) fn field_record(host: &mut dyn Host, f: FieldRef) -> Result<(u32, usize), u32> {
+        let (_, to, rec) = Self::context(host);
+        let db = host.db();
+        let t = db.table_of(f.to).ok_or(error::FIELD_MISSING)?.id;
+        let rec = rec.ok_or(error::RECORD_MISSING)?;
+        let r = db.field_record(to, rec, f.to);
+        Ok((t, r.ok_or(error::RECORD_MISSING)?))
     }
 
     fn eval(&mut self, host: &mut dyn Host, frame: &mut Frame, c: &Calc) -> Result<Value, u32> {
@@ -2698,6 +2735,7 @@ impl Engine {
                         |r| objs.is_empty() || objs.iter().any(|&(a, n)| object_shows(a, n, r));
                     let Some(rep) = navsteps::wanted_repetition(rep, count, shows) else {
                         host.window().field = None;
+                        host.window().portal_row = 0;
                         return Err(error::FIELD_MISSING);
                     };
                     f.repetition = rep;
@@ -2707,6 +2745,7 @@ impl Engine {
                 }
                 host.window().field = field;
                 host.window().object.clear();
+                steps::leave_portal(host);
                 let len = match field {
                     Some(f) => self.field_value(host, f).map_or(0, |v| v.chars().count()),
                     None => 0,
@@ -2761,7 +2800,7 @@ impl Engine {
                 if !host.go_to_object(&n, u32::from(rep)) {
                     return Err(error::OBJECT_MISSING);
                 }
-                host.window().object = n;
+                host.window().object.clone_from(&n);
                 // A field object becomes the active field.
                 if let Some((t, f, _)) = field {
                     host.window().field = Some(FieldRef {
@@ -2769,6 +2808,14 @@ impl Engine {
                         field: f as u32,
                         repetition: rep,
                     });
+                    steps::leave_portal(host);
+                } else if let Some((to, rows, (shown, first), portal)) = self.portal_named(host, &n)
+                {
+                    // SCR-11 §2.4: a portal: its first reachable row, no field.
+                    let (first, last) = navsteps::reachable(first, shown, rows.len());
+                    host.window().field = None;
+                    let row = if first <= last { first } else { 0 };
+                    Self::enter_row(host, to, &rows, row, portal);
                 }
             }
             (
@@ -3216,17 +3263,8 @@ impl Engine {
             };
             return self.set_field(host, f, Value::Container(file));
         }
-        let (table, to, rec) = Self::context(host);
+        let (t, r) = Self::field_record(host, f)?;
         let db = host.db();
-        let t = db.table_of(f.to).ok_or(error::FIELD_MISSING)?.id;
-        let rec = rec.ok_or(error::RECORD_MISSING)?;
-        let r = if t == table {
-            rec
-        } else {
-            *db.related(to, rec, f.to)
-                .first()
-                .ok_or(error::RECORD_MISSING)?
-        };
         match db.value_rep(t, r, f.field, f.repetition.max(1) as u32) {
             Value::Container(c) if !c.data.is_empty() => {
                 if host.save_file(&c.name, &c.data) {
@@ -3239,17 +3277,10 @@ impl Engine {
         }
     }
 
-    /// Current text of a field for the current record (or its first related record).
+    /// Current text of a field on the current record ([`Self::field_record`]).
     fn field_value(&mut self, host: &mut dyn Host, f: FieldRef) -> Option<String> {
-        let (table, to, rec) = Self::context(host);
-        let db = host.db();
-        let t = db.table_of(f.to)?;
-        let r = if t.id == table {
-            rec?
-        } else {
-            *db.related(to, rec?, f.to).first()?
-        };
-        Some(db.value(t.id, r, f.field).to_text())
+        let (t, r) = Self::field_record(host, f).ok()?;
+        Some(host.db().value(t, r, f.field).to_text())
     }
 
     /// Insert Text, Insert Calculated Result, Insert Current Date, Time
@@ -3323,7 +3354,7 @@ impl Engine {
     }
 
     fn set_field(&mut self, host: &mut dyn Host, f: FieldRef, v: Value) -> Result<(), u32> {
-        let (table, to, rec) = Self::context(host);
+        let (table, to, _) = Self::context(host);
         let mode = host.window().mode;
         // Insert Text in a block that skips validation: checked at commit.
         let out_of_range = !self.entry_skip && Self::out_of_range(host, f, &v);
@@ -3350,26 +3381,22 @@ impl Engine {
             return Err(engine::Rule::Range.code());
         }
         if mode == Mode::Find {
-            if tid != table {
-                return Ok(()); // ponytail: related criteria not supported
-            }
+            let key = if f.to != to && (tid != table || db.is_related(to, f.to)) {
+                engine::related_key(f.to, f.field)
+            } else {
+                f.field
+            };
             let w = host.window();
             let q = w
                 .requests
                 .get_mut(w.current_request)
                 .ok_or(error::RECORD_MISSING)?;
-            q.criteria.retain(|(x, _)| *x != f.field);
-            q.criteria.push((f.field, v.to_text()));
+            q.criteria.retain(|(x, _)| *x != key);
+            q.criteria.push((key, v.to_text()));
             return Ok(());
         }
-        let rec = rec.ok_or(error::RECORD_MISSING)?;
-        let r = if tid == table {
-            rec
-        } else {
-            *db.related(to, rec, f.to)
-                .first()
-                .ok_or(error::RECORD_MISSING)?
-        };
+        let (_, r) = Self::field_record(host, f)?;
+        let db = host.db();
         // Containers join the table's store (Base64Decode, Insert File…).
         let text = db.store_value(tid, f.field, &v);
         let key = engine::rep_key(f.field, f.repetition.max(1) as u32);
@@ -3408,14 +3435,7 @@ impl Engine {
 
     /// The history key of field `f` on the current record (APP-04).
     fn field_key(host: &mut dyn Host, f: FieldRef) -> Option<FieldKey> {
-        let (table, to, rec) = Self::context(host);
-        let db = host.db();
-        let tid = db.table_of(f.to)?.id;
-        let r = if tid == table {
-            rec?
-        } else {
-            *db.related(to, rec?, f.to).first()?
-        };
+        let (tid, r) = Self::field_record(host, f).ok()?;
         Some((tid, r, engine::rep_key(f.field, f.repetition.max(1) as u32)))
     }
 
@@ -3577,6 +3597,8 @@ fn delete_records(host: &mut dyn Host, table: u32, records: &[usize]) {
         }
     }
     // Records of another table (a portal row): the found set stays.
+    // Its records moved up: no portal row is active.
+    host.window().portal_row = 0;
     let layout = host.window().layout;
     if layout_table(host.db(), layout).map(|(_, t)| t.id) != Some(table) {
         return;

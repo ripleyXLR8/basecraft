@@ -1983,3 +1983,192 @@ fn another_files_records_are_read_only() {
     h.db.external = [(5, Err(212))].into();
     assert_eq!(last(&mut h, set_field(NAME, "\"x\"")), 212);
 }
+
+/// Staff (Id, Boss, Name) with Manager, a second occurrence of it (Boss =
+/// Manager::Id), and Tasks (Who, Title), shown on Staff's layout in a
+/// portal without filter or sort. Bob's boss is Ann; Ann has tasks a, b, c.
+/// Returns the host, Manager's and Tasks' occurrences, Staff's (table,
+/// occurrence, Name), and Tasks' (table, Title).
+fn staff_host() -> (TestHost, u32, u32, [u32; 3], [u32; 2]) {
+    use fmp12::layouts::LayoutObject;
+    use fmp12::schema::DataType;
+    use fmp12::schema_edit::{FieldSpec, RelationshipSpec};
+    let mut file = fmp12::File::from_bytes(fmp12::schema_edit::new_file("Staff").unwrap()).unwrap();
+    let mut db = Database::load(&file).unwrap();
+    let s = db.tables[0].id;
+    let mut add = |db: &mut Database, t: u32, n: &str, k| {
+        db.add_field(&mut file, t, &FieldSpec::new(n, k)).unwrap()
+    };
+    let id = add(&mut db, s, "Id", DataType::Number);
+    let boss = add(&mut db, s, "Boss", DataType::Number);
+    let name = add(&mut db, s, "Name", DataType::Text);
+    let t = db.add_table(&mut file, "Tasks").unwrap();
+    let mut add = |db: &mut Database, t: u32, n: &str, k| {
+        db.add_field(&mut file, t, &FieldSpec::new(n, k)).unwrap()
+    };
+    let who = add(&mut db, t, "Who", DataType::Number);
+    let title = add(&mut db, t, "Title", DataType::Text);
+    let to = |db: &Database, n: &str| db.occurrences.iter().find(|o| o.name == n).unwrap().id;
+    let (sto, tto) = (to(&db, "Staff"), to(&db, "Tasks"));
+    let mto = db.add_occurrence(&mut file, s, "Manager").unwrap();
+    for rel in [
+        RelationshipSpec::equal(sto, boss, mto, id),
+        RelationshipSpec::equal(sto, id, tto, who),
+    ] {
+        db.add_relationship(&mut file, &rel).unwrap();
+    }
+    for (i, b, n) in [("1", "", "Ann"), ("2", "1", "Bob")] {
+        let r = db.new_record(s).unwrap();
+        db.set_values(s, r, &[(id, i.into()), (boss, b.into()), (name, n.into())]);
+    }
+    for n in ["a", "b", "c"] {
+        let r = db.new_record(t).unwrap();
+        db.set_values(t, r, &[(who, "1".into()), (title, n.into())]);
+    }
+    let layout = db.layouts.iter().find(|l| l.name == "Staff").unwrap().id;
+    let l = db.layouts.iter_mut().find(|l| l.id == layout).unwrap();
+    l.objects = vec![
+        LayoutObject {
+            id: 1,
+            name: "po".into(),
+            portal: Some((tto as u64, 3, 1)),
+            ..Default::default()
+        },
+        LayoutObject {
+            id: 2,
+            kind: 1,
+            parent: Some(1),
+            field: Some((tto as u64, title as u64, 1)),
+            ..Default::default()
+        },
+        LayoutObject {
+            id: 3,
+            kind: 1,
+            field: Some((sto as u64, name as u64, 1)),
+            ..Default::default()
+        },
+    ];
+    let win = Window::new(&db, layout);
+    let h = TestHost {
+        db,
+        win,
+        answers: VecDeque::new(),
+        dialogs: Vec::new(),
+        errors: Vec::new(),
+    };
+    (h, mto, tto, [s, sto, name], [t, title])
+}
+
+fn set_to(to: u32, field: u32, value: &str) -> Step {
+    let params = StepParams::SetField {
+        field: Some(FieldRef {
+            to,
+            field,
+            repetition: 1,
+        }),
+        value: Some(c(value)),
+        repetition: None,
+    };
+    step(id::SET_FIELD, params)
+}
+
+/// Set Field on a second occurrence of the layout's table writes the
+/// related record; in Find mode it is a criterion on the related field.
+#[test]
+fn set_field_through_a_self_join() {
+    let (mut h, mto, _, [s, _, name], _) = staff_host();
+    let names = |h: &TestHost| [0, 1].map(|r| h.db.value(s, r, name).to_text());
+    let mut e = Engine::new(vec![]);
+    h.win.current = 1; // Bob
+    let set = set_to(mto, name, "\"Zoe\"");
+    assert_eq!(e.run_step(&mut h, &set).last_error, 0);
+    assert_eq!(names(&h), ["Zoe", "Bob"]);
+    // Ann has no manager: 101, nothing written.
+    h.win.current = 0;
+    assert_eq!(e.run_step(&mut h, &set).last_error, 101);
+    assert_eq!(names(&h), ["Zoe", "Bob"]);
+    h.win.mode = Mode::Find;
+    h.win.requests = vec![Request::default()];
+    assert_eq!(e.run_step(&mut h, &set).last_error, 0);
+    let want = (engine::related_key(mto, name), "Zoe".to_string());
+    assert_eq!(h.win.requests[0].criteria, [want]);
+}
+
+/// SCR-11 §2.3, §2.4, CAL-34 §2.1, §2.2: Go to Portal Row enters the row's
+/// first field; related fields are read and written there until a field
+/// outside the portal, no field, or another record is active.
+#[test]
+fn go_to_portal_row_moves_the_related_record() {
+    let (mut h, _, tto, [_, sto, name], [t, title]) = staff_host();
+    let titles = |h: &TestHost| [0, 1, 2].map(|r| h.db.value(t, r, title).to_text());
+    let mut e = Engine::new(vec![]);
+    let row = |arg| Step {
+        arg,
+        ..step(id::GO_TO_PORTAL_ROW, StepParams::default())
+    };
+    for (arg, n) in [(1, 1), (4, 2), (4, 3)] {
+        assert_eq!(e.run_step(&mut h, &row(arg)).last_error, 0);
+        assert_eq!(h.win.portal_row, n);
+        let f = h.win.field.unwrap();
+        assert_eq!((f.to, f.field), (tto, title));
+        let set = set_to(tto, title, &format!("\"t{n}\""));
+        assert_eq!(e.run_step(&mut h, &set).last_error, 0);
+    }
+    assert_eq!(titles(&h), ["t1", "t2", "t3"]);
+    let go = |to, field| {
+        let params = StepParams::GoToField {
+            field: Some(FieldRef {
+                to,
+                field,
+                repetition: 1,
+            }),
+            select: false,
+        };
+        step(id::GO_TO_FIELD, params)
+    };
+    // The portal's own field: the row stays; the layout's: none.
+    assert_eq!(e.run_step(&mut h, &go(tto, title)).last_error, 0);
+    assert_eq!(h.win.portal_row, 3);
+    assert_eq!(e.run_step(&mut h, &go(sto, name)).last_error, 0);
+    assert_eq!(h.win.portal_row, 0);
+    // Go to Object on the portal: its first row, no field.
+    let po = StepParams::GoToObject {
+        name: Some(c("\"po\"")),
+        repetition: None,
+    };
+    let po = step(id::GO_TO_OBJECT, po);
+    assert_eq!(e.run_step(&mut h, &po).last_error, 0);
+    assert_eq!((h.win.portal_row, h.win.field), (1, None));
+    // Another record: the row is no longer active.
+    h.win.current = 1;
+    let set = set_to(tto, title, "\"no\"");
+    assert_eq!(e.run_step(&mut h, &set).last_error, 101);
+    assert_eq!(h.win.portal_row, 0);
+}
+
+/// The rows of a sorted portal are counted as it shows them: Delete Portal
+/// Row deletes the row the user sees.
+#[test]
+fn delete_portal_row_of_a_sorted_portal() {
+    let (mut h, _, tto, _, [t, title]) = staff_host();
+    let layout = h.win.layout;
+    let l = h.db.layouts.iter_mut().find(|l| l.id == layout).unwrap();
+    l.objects[0].portal_sort = vec![fmp12::graph::SortKey {
+        to: tto,
+        field: title,
+        descending: true,
+    }];
+    let mut e = Engine::new(vec![]);
+    let first = Step {
+        arg: 1,
+        ..step(id::GO_TO_PORTAL_ROW, StepParams::default())
+    };
+    assert_eq!(e.run_step(&mut h, &first).last_error, 0);
+    let mut del = plain(crate::steps::sid::DELETE_PORTAL_ROW);
+    del.options = fmp12::scripts::opt::NO_DIALOG;
+    assert_eq!(e.run_step(&mut h, &del).last_error, 0);
+    let left: Vec<String> = (0..h.db.table(t).unwrap().records.len())
+        .map(|r| h.db.value(t, r, title).to_text())
+        .collect();
+    assert_eq!(left, ["a", "b"]);
+}

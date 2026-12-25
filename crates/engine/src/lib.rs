@@ -347,6 +347,17 @@ pub struct Windows {
     pub portal_row: Option<(u32, usize)>,
 }
 
+impl Windows {
+    /// The active portal row's record when it is one of `records`, the
+    /// related records of occurrence `to`; else the first of them.
+    fn portal_row_in(&self, to: u32, records: &[usize]) -> Option<usize> {
+        self.portal_row
+            .filter(|(o, r)| *o == to && records.contains(r))
+            .map(|(_, r)| r)
+            .or(records.first().copied())
+    }
+}
+
 /// What the front window answers for calculation `(table, occurrence,
 /// record)`; `None` leaves the calculation engine's default.
 pub trait FrontWindow: Send + Sync {
@@ -2128,9 +2139,9 @@ impl Database {
                 None => match &l.no_match {
                     NoMatch::DontCopy => None,
                     NoMatch::Constant(c) => Some(c.clone()),
-                    NoMatch::Lower | NoMatch::Higher => {
-                        self.nearest(&hops, record, l.field, l.no_match == NoMatch::Lower)
-                    }
+                    NoMatch::Lower | NoMatch::Higher => self
+                        .nearest(&hops, record, l.no_match == NoMatch::Lower)
+                        .map(|r| self.stored(src, r, l.field)),
                 },
             };
             if let Some(v) = value.filter(|v| !v.is_empty() || l.copy_empty)
@@ -2155,17 +2166,11 @@ impl Database {
         }
     }
 
-    /// "Copy next lower / higher value": `field` of the record of a
-    /// one-relationship lookup whose match value is closest below (above)
-    /// this record's, on the first match field.
+    /// "Copy next lower / higher value", LookupNext: the record through one
+    /// relationship whose match value is closest below (above) this
+    /// record's, on the first match field; the first created of several.
     /// ponytail: one hop and the first predicate only.
-    fn nearest(
-        &self,
-        hops: &[(u32, u32, usize)],
-        record: usize,
-        field: u32,
-        lower: bool,
-    ) -> Option<String> {
+    fn nearest(&self, hops: &[(u32, u32, usize)], record: usize, lower: bool) -> Option<usize> {
         let [(a, b, i)] = hops else {
             return None;
         };
@@ -2205,7 +2210,7 @@ impl Database {
                 best = Some((v, j));
             }
         }
-        best.map(|(_, j)| self.stored(tb.id, j, field))
+        best.map(|(_, j)| j)
     }
 
     /// Deletes record `record` of `table` and, as FileMaker does, the
@@ -2572,6 +2577,49 @@ impl Database {
             }
         }
         set
+    }
+
+    /// The record a reference to occurrence `to` stands for, seen from
+    /// `record` of `from`: that record itself for its own occurrence, else
+    /// the active portal row's, else the first related one. Reading and
+    /// writing a field use the same one.
+    /// 🔸 An occurrence of the same table without a relationship stands for
+    /// `record` itself.
+    pub fn field_record(&self, from: u32, record: usize, to: u32) -> Option<usize> {
+        let table = |o| self.table_of(o).map(|t| t.id);
+        if from == to || (table(from) == table(to) && !self.is_related(from, to)) {
+            return Some(record);
+        }
+        let v = self.related(from, record, to);
+        self.windows.portal_row_in(to, &v)
+    }
+
+    /// Keeps the related records `rows` a portal shows, in its order: its
+    /// filter when it is on, its sort.
+    pub fn filter_portal(&self, o: &fmp12::layouts::LayoutObject, to: u32, rows: &mut Vec<usize>) {
+        let Some(t) = self.table_of(to).map(|t| t.id) else {
+            return;
+        };
+        if o.portal_flags & fmp12::layouts::portal_flags::FILTER != 0
+            && let Some(f) = &o.portal_filter
+        {
+            rows.retain(|&r| self.eval_tokens(f, t, to, Some(r)).truth());
+        }
+        if !o.portal_sort.is_empty() {
+            let keys: Vec<(u32, Order)> = o
+                .portal_sort
+                .iter()
+                .map(|k| {
+                    let o = if k.descending {
+                        Order::Descending
+                    } else {
+                        Order::Ascending
+                    };
+                    (k.field, o)
+                })
+                .collect();
+            sort(self, t, rows, &keys);
+        }
     }
 
     /// Whether a relationship path leads from occurrence `from` to `to`.
@@ -3178,13 +3226,11 @@ impl RecordContext<'_, '_> {
                 sort: &[],
             })
         };
-        let row = self.db.windows.portal_row.filter(|&(to, r)| {
-            !own && records.contains(&r)
-                && table
-                    .and_then(|n| self.db.to_named(n))
-                    .is_some_and(|x| x.id == to)
-        });
-        let pick = row.map(|p| p.1).or(records.first().copied());
+        let to = table.filter(|_| !own).and_then(|n| self.db.to_named(n));
+        let pick = match to {
+            Some(to) => self.db.windows.portal_row_in(to.id, &records),
+            None => records.first().copied(),
+        };
         let Some(r) = pick.as_ref() else {
             return Ok(Value::empty());
         };
@@ -3321,6 +3367,34 @@ impl calc::Context for RecordContext<'_, '_> {
             }))
     }
 
+    /// CAL-17 §2.9, LK11, LK15: with no related record, the first record
+    /// (in creation order) with the nearest key below or above this
+    /// record's; 401 when there is none.
+    /// 🔸 Several criteria, another operator and a longer path are not
+    /// specified: unavailable.
+    fn lookup_next(
+        &mut self,
+        table: Option<&str>,
+        name: &str,
+        higher: bool,
+    ) -> Result<Value, calc::EvalError> {
+        let db = self.db;
+        let to = table.and_then(|n| db.to_named(n)).map_or(0, |t| t.id);
+        let hops = db.path(self.to, to).unwrap_or_default();
+        let one = |&(_, _, i): &(u32, u32, usize)| match &db.relationships[i].predicates[..] {
+            [p] => p.op == fmp12::graph::JoinOp::Equal,
+            _ => false,
+        };
+        if hops.len() != 1 || !hops.iter().all(one) {
+            return Err(calc::eval::unavailable("LookupNext"));
+        }
+        let (t, _, f, _) = self.resolve(table, name)?;
+        match db.nearest(&hops, self.record, !higher) {
+            Some(r) => Ok(db.value(t, r, f.id)),
+            None => Err(calc::EvalError::new(401, "no lower or higher key")),
+        }
+    }
+
     /// The summary of the found set (break field = summary field), or of
     /// the record's group when the found set is sorted by the break field;
     /// empty otherwise, as in FileMaker.
@@ -3367,12 +3441,20 @@ impl calc::Context for RecordContext<'_, '_> {
             .ok_or_else(|| calc::eval::unavailable("Self"))
     }
 
-    fn record_ids(&mut self, _table: Option<&str>) -> Result<Vec<u64>, calc::EvalError> {
-        let Some(t) = self.db.table(self.table) else {
+    /// The found set's record IDs, or the related records' of another
+    /// occurrence (CAL-21 v1.1.2 §2.3, R01).
+    fn record_ids(&mut self, table: Option<&str>) -> Result<Vec<u64>, calc::EvalError> {
+        let related = table
+            .filter(|t| self.is_related(t))
+            .and_then(|t| self.db.to_named(t));
+        let (table, records) = match related {
+            Some(to) => (to.base_table, self.db.related(self.to, self.record, to.id)),
+            None => (self.table, self.found_records().to_vec()),
+        };
+        let Some(t) = self.db.table(table) else {
             return Ok(Vec::new());
         };
-        Ok(self
-            .found_records()
+        Ok(records
             .iter()
             .filter_map(|r| t.records.get(*r).map(|r| r.id as u64))
             .collect())

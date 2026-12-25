@@ -1339,11 +1339,10 @@ impl App {
             window.object = name;
             window.selection = sel;
         }
-        // ponytail: only a row the user picked; Go to Portal Row's row
-        // stays until then.
-        if let Some((.., n)) = self.active_row() {
-            window.portal_row = n;
-        }
+        // The row the user or a script (Go to Portal Row) picked.
+        let row = self.active_row();
+        window.portal_row = row.map_or(0, |r| r.1);
+        window.portal_record = row.map(|r| r.0);
         window.mode = match self.mode() {
             Mode::Find => script::Mode::Find,
             Mode::Browse | Mode::Layout => script::Mode::Browse,
@@ -1352,15 +1351,14 @@ impl App {
         Some(window)
     }
 
-    /// The active portal row: its occurrence, record and row number.
-    fn active_row(&mut self) -> Option<(u32, usize, usize)> {
-        let (pto, _, _) = self.m8.portal_row?;
+    /// The active portal row: its record and row number.
+    fn active_row(&mut self) -> Option<(script::PortalRecord, usize)> {
+        let (pto, _, _, portal) = self.m8.portal_row?;
         let (_, ri) = self.portal_row()?;
         let rec = self.current_record()?;
         let d = self.doc.as_ref()?;
         let l = d.layouts.get(self.layout)?;
-        let to = |o: &&fmp12::layouts::LayoutObject| o.portal.map(|p| (p.0 & 0xFFF) as u32);
-        let p = l.objects.iter().find(|o| to(o) == Some(pto))?;
+        let p = l.objects.iter().find(|o| o.id == portal)?;
         let lto = (l.table_occurrence & 0xFFF) as u32;
         let found = self
             .found
@@ -1370,7 +1368,14 @@ impl App {
         let n = portal_rows(d, p, lto, rec, pto, &found)
             .iter()
             .position(|&x| x == ri)?;
-        Some((pto, ri, n + 1))
+        let row = script::PortalRecord {
+            to: pto,
+            record: ri,
+            portal,
+            layout: l.id,
+            parent: rec,
+        };
+        Some((row, n + 1))
     }
 
     /// Runs `f` with the app as script host: the window state (layout,
@@ -1382,9 +1387,7 @@ impl App {
         let mode = self.mode();
         let window = self.script_window()?;
         let other_windows = self.other_windows();
-        let row = self.active_row();
         let d = self.doc.as_mut()?;
-        d.db.windows.portal_row = row.map(|(to, r, _)| (to, r));
         let mut engine = self.engine.take()?;
         let before = data_fingerprint(&d.db);
         let mut disk = std::mem::take(&mut self.steps_ui.disk);
@@ -1415,6 +1418,11 @@ impl App {
         let window = host.window;
         let (raised, closed) = (host.raised, host.closed);
         d.db.windows.portal_row = None;
+        let row = window.portal_record.filter(|_| window.portal_row > 0);
+        self.m8.portal_row = row.and_then(|p| {
+            let t = d.db.table_of(p.to)?;
+            Some((p.to, t.id, t.records.get(p.record)?.id, p.portal))
+        });
         self.engine = Some(engine);
         self.view = window.view;
         (self.page, self.pages) = (window.page, window.pages);
@@ -2584,7 +2592,7 @@ impl App {
         };
         let mut clicked_tab = None;
         // Portal rows drawn: (occurrence, table, record id).
-        let mut rows_shown: Vec<(u32, u32, u32)> = Vec::new();
+        let mut rows_shown: Vec<(u32, u32, u32, u64)> = Vec::new();
         // A field of the layout's own record entered: no portal row is active.
         if toolbar::last_focus(ui.ctx())
             .filter(|f| ui.memory(|m| m.has_focus(f.id)))
@@ -2923,7 +2931,7 @@ impl App {
                                     egui::pos2(r.left(), y0),
                                     Vec2::new(r.width(), row_h as f32),
                                 );
-                                if self.m8.portal_row == Some((pto, ptable, id)) {
+                                if self.m8.portal_row == Some((pto, ptable, id, o.id)) {
                                     let tint = Color32::from_rgba_unmultiplied(0, 90, 180, 40);
                                     painter.rect_filled(band, 0.0, tint);
                                 }
@@ -2935,7 +2943,7 @@ impl App {
                                             m.surrender_focus(f);
                                         }
                                     });
-                                    self.m8.portal_row = Some((pto, ptable, id));
+                                    self.m8.portal_row = Some((pto, ptable, id, o.id));
                                     // A master-detail row makes its record the current one.
                                     if pto == layout_to {
                                         clicked_row = found.iter().position(|&x| Some(x) == rr);
@@ -2952,7 +2960,7 @@ impl App {
                                 to: pto,
                                 rec: rr,
                                 outer: rec,
-                                id: rid.map(|id| (pto, ptable, id)),
+                                id: rid.map(|id| (pto, ptable, id, o.id)),
                                 clip: painter.clip_rect(),
                             };
                             jobs.extend(inside.iter().map(|&j| (j, Some(w))));
@@ -2965,7 +2973,7 @@ impl App {
                                 });
                             if let Some(id) = id {
                                 if let Some(f) = focus {
-                                    self.m8.portal_row = Some((pto, ptable, id));
+                                    self.m8.portal_row = Some((pto, ptable, id, o.id));
                                     // A master-detail row's field just entered
                                     // (not merely still focused, or record
                                     // navigation would be undone): its record
@@ -2977,7 +2985,7 @@ impl App {
                                         clicked_row = found.iter().position(|&x| Some(x) == rr);
                                     }
                                 }
-                                rows_shown.push((pto, ptable, id));
+                                rows_shown.push((pto, ptable, id, o.id));
                             }
                         }
                         for j in jobs.into_iter().rev() {
@@ -3064,6 +3072,7 @@ impl App {
                             continue;
                         }
                         let owner = owner(doc);
+                        let events = self.obj_events.len();
                         draw_object(
                             ui,
                             &painter,
@@ -3077,6 +3086,10 @@ impl App {
                             &mut self.dirty,
                             &mut self.obj_events,
                         );
+                        let mut new = self.obj_events[events..].iter();
+                        if new.any(|e| e.1 == event::OBJECT_ENTER) {
+                            self.m8.entered_row = prow.and_then(|w| w.id);
+                        }
                     }
                 }
                 // V30: over the field's own widgets, a click in the
@@ -3589,7 +3602,7 @@ struct PortalRow {
     to: u32,
     rec: Option<usize>,
     outer: Option<usize>,
-    id: Option<(u32, u32, u32)>,
+    id: Option<(u32, u32, u32, u64)>,
     clip: Rect,
 }
 
@@ -3811,35 +3824,12 @@ fn portal_rows(
     to: u32,
     found: &[usize],
 ) -> Vec<usize> {
-    use fmp12::layouts::portal_flags;
     let mut v = if to == from {
         found.to_vec()
     } else {
         doc.related(from, record, to)
     };
-    let Some(t) = doc.db.table_of(to).map(|t| t.id) else {
-        return v;
-    };
-    if o.portal_flags & portal_flags::FILTER != 0
-        && let Some(f) = &o.portal_filter
-    {
-        v.retain(|&r| doc.db.eval_tokens(f, t, to, Some(r)).truth());
-    }
-    if !o.portal_sort.is_empty() {
-        let keys: Vec<(u32, engine::Order)> = o
-            .portal_sort
-            .iter()
-            .map(|k| {
-                let o = if k.descending {
-                    engine::Order::Descending
-                } else {
-                    engine::Order::Ascending
-                };
-                (k.field, o)
-            })
-            .collect();
-        engine::sort(&doc.db, t, &mut v, &keys);
-    }
+    doc.db.filter_portal(o, to, &mut v);
     v
 }
 
@@ -5074,6 +5064,7 @@ impl App {
         // Entering another field, unless the one left kept the focus.
         for o in entered.into_iter().filter(|_| kept.is_none()) {
             self.m8.focus = Some(o);
+            self.m8.portal_row = self.m8.entered_row;
             self.fire_object(o, event::OBJECT_ENTER);
         }
         if let Some(step) = self.pending_step.take() {

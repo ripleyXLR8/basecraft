@@ -1221,3 +1221,16 @@ fn a_line_deleted_comes_back_with_revert() {
     h.state_mut().revert_record();
     assert_eq!(values(&h, "Lines", "Item"), ["L2"]);
 }
+
+/// Duplicate Record in a portal row copies the line, not the bill, and
+/// Revert Record takes the copy out.
+#[test]
+fn duplicate_in_a_portal_row_copies_the_line() {
+    let mut h = run(bills(2, 2, 4));
+    enter(&mut h, 111, 1);
+    ctrl(&mut h, Key::D);
+    assert_eq!(values(&h, "Lines", "Item"), ["L1", "L2", "L2"]);
+    assert_eq!(values(&h, "Bills", "Nom").len(), 2);
+    h.state_mut().revert_record();
+    assert_eq!(values(&h, "Lines", "Item"), ["L1", "L2"]);
+}

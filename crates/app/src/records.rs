@@ -1028,7 +1028,7 @@ impl App {
 
     /// Records › Duplicate Record: the copy follows the original in the found set.
     pub fn duplicate_record(&mut self) {
-        if !self.commit() {
+        if self.duplicate_row() || !self.commit() {
             return;
         }
         let (Some(t), Some(src)) = (self.table(), self.current_record()) else {
@@ -1050,6 +1050,35 @@ impl App {
         self.created = Some((t, r));
         self.changed(t);
         self.fire(fmp12::triggers::event::RECORD_LOAD);
+    }
+
+    /// Duplicate Record with a portal row active: its record is the one
+    /// duplicated, as part of the layout's record's edit (FileMaker 26's
+    /// step). Not in a master-detail portal, whose row is that record.
+    fn duplicate_row(&mut self) -> bool {
+        let (Some((to, _, _, portal)), Some((t, r))) = (self.m8.portal_row, self.portal_row())
+        else {
+            return false;
+        };
+        let at = self.layout_record();
+        let Some(d) = self.doc.as_mut().filter(|_| at.is_some_and(|x| x.0 != t)) else {
+            return false;
+        };
+        let Some(copy) = d.db.duplicate_record(t, r) else {
+            return true;
+        };
+        let id = d.db.table(t).and_then(|x| x.records.get(copy));
+        let Some(id) = id.map(|x| x.id) else {
+            return true;
+        };
+        // Another file's record is pending there.
+        if fmp12::graph::external_source(t).is_none() {
+            self.m8.lines.push((t, id, None));
+        }
+        self.editing = self.editing.or(at);
+        self.m8.portal_row = Some((to, t, id, portal));
+        self.changed(t);
+        true
     }
 
     /// Records › Omit Multiple: omits `n` records from the current one.

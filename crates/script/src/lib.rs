@@ -1466,6 +1466,10 @@ struct Transaction {
     /// (table, record, field) put in by Insert Text, which counts as data
     /// entry: checked with the data-entry rules at commit (v1.3 §2.10).
     entered: Vec<(u32, usize, u32)>,
+    /// The records (table, id) created, changed or deleted in the block
+    /// and no longer in [`Engine::open`]: open until it ends, for
+    /// `Get ( RecordOpenCount )`.
+    touched: std::collections::BTreeSet<(u32, u32)>,
 }
 
 enum Flow {
@@ -2043,6 +2047,27 @@ impl Engine {
         Some(t.level)
     }
 
+    /// `Get ( RecordOpenCount )`: every record being edited, the related
+    /// ones too, those deleted in the edit, and in a transaction those the
+    /// block worked on (FileMaker 26).
+    fn open_count(&self, db: &Database) -> usize {
+        let touched = self.transaction.as_ref().map(|t| &t.touched);
+        let id = |t: u32, r: usize| Some(db.table(t)?.records.get(r)?.id);
+        let open = self.open.iter().map(|o| (o.0, id(o.0, o.1)));
+        let removed = self.removed.iter().map(|x| (x.1, Some(x.2.id)));
+        let new = |&(t, id): &(u32, Option<u32>)| {
+            !id.is_some_and(|id| touched.is_some_and(|s| s.contains(&(t, id))))
+        };
+        touched.map_or(0, |t| t.len()) + open.chain(removed).filter(new).count()
+    }
+
+    /// The open transaction deleted, or committed the edit of, `records`.
+    fn touched(&mut self, records: impl IntoIterator<Item = (u32, u32)>) {
+        if let Some(t) = &mut self.transaction {
+            t.touched.extend(records);
+        }
+    }
+
     /// Whether record `r` of `table` is being edited.
     fn is_open(&self, table: u32, r: usize) -> bool {
         self.open.iter().any(|o| (o.0, o.1) == (table, r))
@@ -2238,7 +2263,8 @@ impl Engine {
             .copied()
             .filter(|&r| db.can(engine::Action::Delete, table, Some(r)))
             .collect();
-        self.remove_records(host, table, &may, cascade);
+        let gone = self.remove_records(host, table, &may, cascade);
+        self.touched(gone.iter().map(|(t, x)| (*t, x.id)));
         if may.len() < records.len() {
             return Err(engine::RECORD_DENIED);
         }
@@ -2670,7 +2696,7 @@ impl Engine {
             None => 0,
         };
         flags.insert("recordopenstate", num(state));
-        flags.insert("recordopencount", num(!self.open.is_empty() as usize));
+        flags.insert("recordopencount", num(self.open_count(db)));
         let db: &Database = db;
         let mut env = ScriptEnv {
             locals: &mut frame.locals,
@@ -2814,7 +2840,7 @@ impl Engine {
         }
         // That file's cascades delete too.
         let before = foreign_ids(host.db());
-        host.db().delete_record(table, r);
+        let gone = host.db().delete_record(table, r);
         if let Some(code) = host.db().last_denied() {
             return Err(code);
         }
@@ -2824,6 +2850,7 @@ impl Engine {
             host.db().revert_foreign();
             return Err(code);
         }
+        self.touched(gone);
         self.moved_foreign(host, &before);
         Ok(())
     }
@@ -2835,6 +2862,7 @@ impl Engine {
         let open = self.opened(me);
         if open.is_empty() {
             self.commit_foreign(host, skip)?;
+            self.settle_removed(me);
             self.close_open(me);
             if let (t, _, Some(r)) = Self::context(host) {
                 self.last_visited = Some((t, r));
@@ -2848,9 +2876,17 @@ impl Engine {
         for o in &open {
             self.settle(host.db(), o);
         }
+        self.settle_removed(me);
         self.close_open(me);
         self.edits.clear();
         Ok(())
+    }
+
+    /// The commit of an edit of window `me` that deleted portal rows.
+    fn settle_removed(&mut self, me: u32) {
+        let mine = self.removed.iter().filter(|x| x.0 == me);
+        let mine: Vec<_> = mine.map(|x| (x.1, x.2.id)).collect();
+        self.touched(mine);
     }
 
     /// What the commit of an open record leaves on it.
@@ -2873,6 +2909,8 @@ impl Engine {
             None => {}
         }
         self.last_visited = Some((table, r));
+        let id = db.table(table).and_then(|t| t.records.get(r));
+        self.touched(id.map(|x| (table, x.id)));
     }
 
     /// The validation a commit makes of open record `r` of `table`: the
@@ -3333,10 +3371,17 @@ impl Engine {
                     return Ok(after(l.end_loop(steps, pc)));
                 };
                 let w = host.window();
+                let row = w.portal_record.filter(|_| w.portal_row > 0);
                 match w.mode {
                     Mode::Find => w.current_request = to,
                     Mode::Preview => w.page = to,
                     Mode::Browse => w.current = to,
+                }
+                // The insertion point stays in the portal, on the record
+                // now shown (FileMaker 26; 🔸 its first row).
+                if let Some(p) = row.filter(|_| to != cur) {
+                    let rows = self.portal_where(host, |_, o| o.id == p.portal);
+                    self.enter_related(host, rows);
                 }
             }
             (StepParams::GoToField { field, select }, _) => {
@@ -3531,6 +3576,8 @@ impl Engine {
                         .ok_or(error::RECORD_MISSING)?;
                     w.requests.push(q);
                     w.current_request = w.requests.len() - 1;
+                } else if let Some((to, r)) = Self::related_row(host) {
+                    self.duplicate_row(host, to, r)?;
                 } else {
                     recordsteps::code(rs::duplicate_record(&mut Recs::new(self, host)))?;
                 }

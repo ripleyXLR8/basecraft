@@ -110,7 +110,7 @@ fn portal_row_keeps_the_parent_open() {
     go(set_to(name[0], name[1], "\"Zoe\""));
     assert_eq!(go(go_row(1)), "0 1 2/1 Zoe a a,b,c");
     go(set_to(title[0], title[1], "\"x\""));
-    assert_eq!(go(go_row(4)), "0 2 2/1 Zoe b x,b,c");
+    assert_eq!(go(go_row(4)), "0 2 2/2 Zoe b x,b,c");
     assert_eq!(go(plain(id::REVERT_RECORD)), "0 0 0/0 Ann a a,b,c");
 }
 
@@ -312,4 +312,72 @@ fn revert_a_new_record_shows_the_last_one() {
     ];
     super::steps::go(&mut h, steps);
     assert_eq!((h.win.found.len(), h.win.current), (4, 3));
+}
+
+/// Duplicate Record with a portal row active copies the related record,
+/// also when the insertion point came with another record; Revert Record
+/// takes the copy out.
+#[test]
+fn duplicate_copies_the_portal_rows_record() {
+    let (mut h, mut e, title, name, tasks) = host();
+    let staff = h.db.table_of(name[0]).unwrap().id;
+    let mut go = |h: &mut TestHost, s: Step| log(&mut e, h, s);
+    go(&mut h, go_row(1));
+    go(&mut h, go_row(4));
+    let dup = || plain(id::DUPLICATE_RECORD);
+    assert_eq!(go(&mut h, dup()), "0 4 0/1 Ann b a,b,c,b");
+    assert_eq!(go(&mut h, plain(id::REVERT_RECORD)), "0 0 0/0 Ann a a,b,c");
+    // Bob's task, reached by Go to Record from Ann's portal.
+    go(&mut h, to_record(2));
+    go(&mut h, set_to(title[0], title[1], "\"d\""));
+    go(&mut h, to_record(1));
+    go(&mut h, go_row(1));
+    assert_eq!(go(&mut h, to_record(2)), "0 1 0/0 Bob d d");
+    assert_eq!(go(&mut h, dup()), "0 2 0/1 Bob d d,d");
+    assert_eq!(column(&h, [staff, name[1]]), ["Ann", "Bob"]);
+    // No row active: the layout's record.
+    go(&mut h, plain(id::COMMIT));
+    go(&mut h, dup());
+    assert_eq!(column(&h, [staff, name[1]]), ["Ann", "Bob", "Bob"]);
+    assert_eq!(column(&h, tasks), ["a", "b", "c", "d", "d"]);
+}
+
+/// Get ( RecordOpenCount ) counts the records deleted with a portal row
+/// and, in a transaction, those worked on since it opened.
+#[test]
+fn open_records_are_all_counted() {
+    use crate::steps::sid;
+    let (mut h, mut e, title, _, tasks) = host();
+    add_notes(&mut h, title[0], tasks);
+    e.run_step(&mut h, &go_row(1));
+    // « a » and its two notes.
+    let after = log(&mut e, &mut h, delete_row());
+    assert_eq!(after, "0 0 0/3 Ann b b,c");
+    let mut h = TestHost::new(PEOPLE);
+    let raw = |id| super::steps::rawp(id, &[], 0, 0);
+    let state = "Get ( RecordOpenState ) & \"/\" & Get ( RecordOpenCount )";
+    let var = |h: &TestHost, n: &str| super::steps::var_c(h, n, state);
+    let delete = super::foundsets::delete(id::DELETE_RECORD);
+    let steps = vec![
+        raw(sid::OPEN_TRANSACTION),
+        plain(id::NEW_RECORD),
+        plain(id::NEW_RECORD),
+        var(&h, "$a"),
+        raw(sid::REVERT_TRANSACTION),
+        raw(sid::COMMIT_TRANSACTION),
+        var(&h, "$b"),
+        raw(sid::OPEN_TRANSACTION),
+        delete,
+        to_record(1),
+        set_field(NAME, "\"X\""),
+        plain(id::OMIT_RECORD),
+        var(&h, "$c"),
+        raw(sid::COMMIT_TRANSACTION),
+        super::steps::exit_c(
+            &h,
+            &format!("$a & \" \" & $b & \" \" & $c & \" \" & {state}"),
+        ),
+    ];
+    let (_, o) = super::steps::go(&mut h, steps);
+    assert_eq!(o.result.to_text(), "1/2 0/0 0/2 0/0");
 }

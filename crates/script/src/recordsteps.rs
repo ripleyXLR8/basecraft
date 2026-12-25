@@ -194,7 +194,10 @@ impl Recs<'_> {
         };
         let db = self.host.db();
         let Some(t) = db.foreign(table).and_then(|d| d.table(table)) else {
-            self.e.remove_records(self.host, table, &[r], cascade);
+            let gone = self.e.remove_records(self.host, table, &[r], cascade);
+            if cascade {
+                self.e.touched(gone.iter().map(|(t, x)| (*t, x.id)));
+            }
             return Ok(());
         };
         if r >= t.records.len() {

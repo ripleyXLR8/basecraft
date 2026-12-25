@@ -1064,6 +1064,7 @@ impl Engine {
                     skip_auto: o & 0x1000 != 0,
                     skip_validation: o & 0x100 != 0,
                     entered: Vec::new(),
+                    touched: Default::default(),
                 });
                 Ok(Flow::Next)
             })(),
@@ -1240,6 +1241,40 @@ impl Engine {
         Ok(Flow::Next)
     }
 
+    /// The active portal row's occurrence and related record; none on the
+    /// creation row, or in a master-detail portal, whose row is the
+    /// layout's record.
+    pub(crate) fn related_row(host: &mut dyn Host) -> Option<(u32, usize)> {
+        let to = Self::context(host).1;
+        let row = host.db().windows.portal_row;
+        row.filter(|r| r.0 != to && r.1 != engine::CREATION_ROW)
+    }
+
+    /// Duplicate Record with a portal row active: the row's record is the
+    /// one duplicated (FileMaker 26), as part of the layout's record's edit:
+    /// Revert Record takes the copy out. 🔸 The copy's row is then active.
+    pub(crate) fn duplicate_row(
+        &mut self,
+        host: &mut dyn Host,
+        to: u32,
+        r: usize,
+    ) -> Result<(), u32> {
+        let db = host.db();
+        let table = db.table_of(to).ok_or(err::TABLE_MISSING)?.id;
+        if !db.can(engine::Action::Create, table, None) {
+            return Err(engine::RECORD_DENIED);
+        }
+        let copy = db.duplicate_record(table, r);
+        let copy = copy.ok_or(error::RECORD_MISSING)?;
+        self.open.push((table, copy, None));
+        self.lock(host, table, copy).map_err(u32::from)?;
+        let rows = self.active_portal_rows(host)?;
+        if let Some(i) = rows.rows.iter().position(|&x| x == copy) {
+            Self::enter_row(host, &rows, i as u32 + 1);
+        }
+        Ok(())
+    }
+
     /// Portal filters see the script's `$$` variables, not those of the
     /// last frame drawn.
     fn publish_globals(&self, host: &mut dyn Host) {
@@ -1334,7 +1369,7 @@ impl Engine {
     }
 
     /// [`Self::enter_first_row`] of a portal on related records.
-    fn enter_related(&mut self, host: &mut dyn Host, rows: Option<PortalRows>) {
+    pub(crate) fn enter_related(&mut self, host: &mut dyn Host, rows: Option<PortalRows>) {
         let to = Self::context(host).1;
         if let Some(rows) = rows.filter(|p| p.to != to) {
             Self::enter_first_row(host, &rows);

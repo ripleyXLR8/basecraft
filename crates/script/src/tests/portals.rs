@@ -226,6 +226,29 @@ fn revert_brings_a_deleted_portal_row_back() {
     }
 }
 
+/// A row whose cascade reaches a record the account may not delete stays:
+/// 200, not a success that deleted nothing.
+#[test]
+fn delete_portal_row_needs_every_records_privilege() {
+    use fmp12::security::{Level, RecordAccess, TableAccess};
+    let (mut h, mut e, title, _, tasks) = host();
+    let notes = add_notes(&mut h, title[0], tasks);
+    h.db.access = super::privileges::access(|x| {
+        x.records = Some(RecordAccess::ALL);
+        let mut keep = TableAccess {
+            access: RecordAccess::ALL,
+            ..Default::default()
+        };
+        keep.access.delete = Level::No;
+        x.tables.insert(notes[0], keep);
+    });
+    let n = column(&h, notes).len();
+    assert_eq!(e.run_step(&mut h, &go_row(1)).last_error, 0);
+    assert_eq!(e.run_step(&mut h, &delete_row()).last_error, 200);
+    assert_eq!(column(&h, tasks), ["a", "b", "c"]);
+    assert_eq!(column(&h, notes).len(), n);
+}
+
 /// The dialog's Delete is undone too; a row created in the same edit does
 /// not come back.
 #[test]

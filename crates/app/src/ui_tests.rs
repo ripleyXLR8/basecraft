@@ -5529,7 +5529,7 @@ fn unseen_values_are_drawn_nowhere() {
         let shown = crate::lay02_tests::painted(h);
         let has = |s: &str| shown.iter().any(|x| x.contains(s));
         assert!(
-            !has("10:00") && has(engine::NO_ACCESS_TEXT),
+            !has("10:00") && has(tr(engine::NO_ACCESS_TEXT)),
             "{what}: {shown:?}"
         );
     };
@@ -5543,6 +5543,54 @@ fn unseen_values_are_drawn_nowhere() {
     h.run_steps(3);
     assert!(h.state().mode() == Mode::Preview);
     check(&h, "Preview");
+}
+
+/// « Enregistrements via ce modèle » (Claris help, « Editing layouts
+/// privileges »): with no access the layout draws `<No Access>` in every
+/// field and no find on it tells a value; view only, it shows them but no
+/// record is made, changed or deleted through it.
+#[test]
+fn records_through_a_layout_need_its_privilege() {
+    use fmp12::security::{LAYOUTS, NO_ACCESS, RecordAccess, TableAccess, VIEW_ONLY};
+    for through in [NO_ACCESS, VIEW_ONLY] {
+        let (mut app, t, [d, ..]) = dates_app();
+        let id = app.doc.as_ref().unwrap().layouts[app.layout].id;
+        restrict(&mut app, |s| {
+            let a = TableAccess {
+                access: RecordAccess::ALL,
+                ..Default::default()
+            };
+            s.tables.insert(t, a);
+            s.set_item(LAYOUTS, Some(id), VIEW_ONLY, through);
+        });
+        let mut h = harness_for(app);
+        let seen = through == VIEW_ONLY;
+        for view in [View::Form, View::List, View::Table] {
+            h.state_mut().set_view(view);
+            h.run_steps(3);
+            let shown = crate::lay02_tests::painted(&h);
+            let has = |s: &str| shown.iter().any(|x| x.contains(s));
+            assert_eq!(
+                (has("10:00"), has(tr(engine::NO_ACCESS_TEXT))),
+                (seen, !seen),
+                "{view:?}: {shown:?}"
+            );
+        }
+        let db = |h: &Harness<'_, App>| h.state().doc.as_ref().unwrap().db.clone();
+        let find = engine::Request {
+            criteria: vec![(d, "*".into())],
+            omit: false,
+        };
+        assert_eq!(engine::find(&db(&h), t, &[find]).is_ok(), seen);
+        // Calculations and scripts are not the layout's.
+        assert!(!db(&h).value(t, 0, d).is_empty());
+        h.state_mut().new_record();
+        h.state_mut().duplicate_record();
+        h.state_mut().delete_records(&[0]);
+        h.run_steps(3);
+        assert_eq!(db(&h).table(t).unwrap().records.len(), 1);
+        assert!(!db(&h).can_edit_field(t, 0, d));
+    }
 }
 
 /// What drawing keeps ([`crate::memo`]) for one account is not shown to the
@@ -5626,6 +5674,67 @@ fn read_only_account_types_into_a_global() {
     calc::functions::set_use_system_formats(true);
 }
 
+/// FileMaker 26: typing what ends a limited edit right goes on, and is
+/// kept when the field is left; after the commit the record is closed.
+#[test]
+fn typing_keeps_the_edit_right_until_the_commit() {
+    use fmp12::security::{
+        LAYOUTS, Level, MODIFIABLE, RecordAccess, TableAccess, VIEW_ONLY, limit,
+    };
+    let (mut app, t, [_, ts, _]) = dates_app();
+    let at = app.layout;
+    // Without a format the boxes are edit boxes before a click too.
+    for o in &mut app.doc.as_mut().unwrap().layouts[at].objects {
+        o.format = None;
+    }
+    let db = &app.doc.as_ref().unwrap().db;
+    let names = fmp12::calc::FileNames {
+        tables: db.tables.iter().map(engine::Table::schema).collect(),
+        occurrences: db.occurrences.clone(),
+        custom_functions: Vec::new(),
+    };
+    let name = db.table(t).unwrap().name.clone();
+    let src = format!("Year ( {name}::TS ) > 2000");
+    let mut a = TableAccess {
+        access: RecordAccess {
+            edit: Level::Limited,
+            ..RecordAccess::ALL
+        },
+        ..Default::default()
+    };
+    a.limits[engine::Action::Edit as usize] = Some(limit(&src, t, &names).unwrap());
+    restrict(&mut app, |s| {
+        s.set_item(LAYOUTS, None, VIEW_ONLY, MODIFIABLE);
+        s.tables.insert(t, a);
+    });
+    calc::functions::set_use_system_formats(false);
+    let mut h = harness_for(app);
+    h.run_steps(3);
+    let may = |h: &Harness<'_, App>| {
+        let db = &h.state().doc.as_ref().unwrap().db;
+        db.can_edit_field(t, 0, ts)
+    };
+    assert!(may(&h));
+    click_input(&mut h, 1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("1".into()));
+    h.run_steps(3);
+    assert!(may(&h), "still typing");
+    h.event(egui::Event::Text("/1".into()));
+    h.run_steps(3);
+    let raw = |h: &Harness<'_, App>| {
+        let db = &h.state().doc.as_ref().unwrap().db;
+        db.table(t).unwrap().raw(0, ts).cloned().unwrap_or_default()
+    };
+    assert_eq!(raw(&h), "1/1");
+    h.state_mut().revert_record();
+    h.run_steps(2);
+    assert!(may(&h) && raw(&h).len() > 5, "{}", raw(&h));
+    let db = &h.state().doc.as_ref().unwrap().db;
+    assert!(db.access.open.is_empty());
+    calc::functions::set_use_system_formats(true);
+}
+
 /// CAL-30 §2.3: the files a full-access script saves hold every value;
 /// the account's own script, and its own export, leave out those it cannot
 /// see.
@@ -5676,6 +5785,8 @@ fn full_access_script_saves_every_value() {
         let at = |c: Option<usize>| c.and_then(|c| rows[1].get(c)).cloned().unwrap_or_default();
         assert!(!at(col("T")).is_empty(), "{tm}: {rows:?}");
         assert_eq!(!at(col("TS")).is_empty(), full, "{rows:?}");
+        // Its column stays, without its name.
+        assert_eq!(col(tr(engine::NO_ACCESS_TEXT)).is_none(), full, "{rows:?}");
         // The rights go with the step.
         assert!(!h.state().doc.as_ref().unwrap().db.full_access());
     }

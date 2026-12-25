@@ -608,6 +608,13 @@ impl Database {
                 }
             };
             for (i, r) in t.records.iter_mut().enumerate() {
+                // Results stay those the file keeps, not made again from
+                // what is left of the record.
+                if r.calc_basis
+                    .is_some_and(|b| b == crate::values_print(&r.values))
+                {
+                    r.calc_basis = Some(crate::stored::FROM_FILE);
+                }
                 if hidden.contains(&(id, i)) {
                     r.values.clear();
                 }

@@ -322,12 +322,19 @@ impl Database {
     /// Whether record `record` keeps the result of calculation `field`
     /// (read, not evaluated: CAL-03 §2.2).
     pub(crate) fn holds(&self, table: u32, record: usize, field: u32) -> bool {
-        self.kept(table, record) == Some(true) && self.plan(table).stored.contains(&field)
+        self.kept(table, record) == Some(true) && self.is_stored(table, field)
+    }
+
+    /// Whether records keep the results of calculation `field`.
+    pub(crate) fn is_stored(&self, table: u32, field: u32) -> bool {
+        self.plan(table).stored.contains(&field)
     }
 
     /// Evaluates the stored calculations `order` of a record, which from
     /// now on keeps their results.
     fn run(&mut self, plan: &Plan, table: u32, record: usize, order: &[usize], why: Why) {
+        // Never what the account sees: the results are the file's.
+        let _file = crate::access::ForFile::enter();
         let basis = |db: &mut Self, b: fn(&crate::Record) -> u64| {
             if let Some(r) = db
                 .tables

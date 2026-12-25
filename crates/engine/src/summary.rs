@@ -40,6 +40,12 @@ impl fmfind::Table for Src<'_> {
     }
     fn value(&self, record: RecordId, field: &str) -> String {
         match self.serial {
+            Some((f, _))
+                if field == f.to_string()
+                    && self.tbl.db.hides(self.tbl.table, record as usize, f) =>
+            {
+                String::new()
+            }
             Some((f, _)) if field == f.to_string() => self
                 .tbl
                 .db

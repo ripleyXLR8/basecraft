@@ -79,6 +79,10 @@ impl fmfind::Table for Tbl<'_> {
         let Ok(f) = field.parse() else {
             return String::new();
         };
+        // Nothing for a hidden record, a calculation of it included.
+        if self.db.hides(self.table, record as usize, f) {
+            return String::new();
+        }
         // In the locale criteria are typed in.
         let v = self.db.value(self.table, record as usize, f);
         let el = self.locale();
@@ -150,6 +154,22 @@ impl fmfind::sort::SortContext for Related<'_> {
     }
 }
 
+/// What a find of `table` gives: only records the account may view,
+/// whatever the requests (an omit request, or an extended found set, would
+/// give the others).
+fn viewable(db: &Database, table: u32, found: Result<Vec<RecordId>, FindError>) -> Found {
+    let mut records = indexes(&found?);
+    // Through a layout that shows no record, not even that some match.
+    if db.blind() {
+        return Err(FindError::NoRecords);
+    }
+    db.retain_viewable(table, &mut records);
+    match records.is_empty() {
+        true => Err(FindError::NoRecords),
+        false => Ok(records),
+    }
+}
+
 pub(crate) fn ids(records: &[usize]) -> Vec<RecordId> {
     records.iter().map(|&r| r as RecordId).collect()
 }
@@ -216,7 +236,20 @@ fn run(db: &Database, table: u32, from: u32, requests: &[Request], scope: Scope<
                 .collect(),
         })
         .collect();
-    if reqs.is_empty() {
+    // FileMaker 26: 401 in a table with no view right, 400 on a field the
+    // account may not view.
+    if db.unseen_table(table) {
+        return Err(FindError::NoRecords);
+    }
+    let denied = |k: u32| {
+        let t = match k >> 16 {
+            0 => Some(table),
+            to => db.table_of(to).map(|t| t.id),
+        };
+        t.is_some_and(|t| !db.opens(t, k & 0xFFFF))
+    };
+    let mut keys = requests.iter().flat_map(|q| &q.criteria);
+    if reqs.is_empty() || keys.any(|(k, c)| !c.trim().is_empty() && denied(*k)) {
         return Err(FindError::EmptyRequest);
     }
     let cur;
@@ -232,7 +265,11 @@ fn run(db: &Database, table: u32, from: u32, requests: &[Request], scope: Scope<
         }
     };
     let t = Tbl { db, table };
-    fmfind::find_related(&t, &ctx, &reqs, scope, today()).map(|f| indexes(&f))
+    viewable(
+        db,
+        table,
+        fmfind::find_related(&t, &ctx, &reqs, scope, today()),
+    )
 }
 
 /// The current date as a day serial (partial dates in criteria).
@@ -281,7 +318,11 @@ pub fn quick_find(db: &Database, layout: &fmp12::layouts::Layout, text: &str) ->
     }
     let names: Vec<&str> = fields.iter().map(String::as_str).collect();
     let t = Tbl { db, table };
-    fmfind::quick_find(&t, &ctx, &names, text, today()).map(|f| indexes(&f))
+    viewable(
+        db,
+        table,
+        fmfind::quick_find(&t, &ctx, &names, text, today()),
+    )
 }
 
 /// Sorts a found set (record indexes) by fields of `table`.
@@ -350,6 +391,12 @@ fn sort_in(
         for (r, s) in found.iter_mut().zip(sorted) {
             *r = s as usize;
         }
+        // FileMaker 26: the records the account may not view come last
+        // (🔸 in descending order too).
+        if keys.is_empty() || !db.limits_view(table) {
+            return;
+        }
+        found.sort_by_cached_key(|&r| !db.can(crate::Action::View, table, Some(r)));
     }
 }
 

@@ -425,6 +425,12 @@ impl<'c> Eval<'c> {
                 Ok(Value::number(Number::pi(&self.prec)))
             }
             Expr::Lit(v) => Ok(v.clone()),
+            // FileMaker 26: 102 through `Evaluate`, empty elsewhere.
+            Expr::Field { table, name }
+                if self.depth > 0 && self.ctx.denied(table.as_deref(), name, None) =>
+            {
+                Err(102)
+            }
             Expr::Field { table, name } => self.ctx.field(table.as_deref(), name),
             Expr::LetRef(n) => self.lets[self.frame..]
                 .iter()
@@ -777,6 +783,12 @@ impl<'c> Eval<'c> {
                 let n = self.int(&n)?;
                 let count = self.ctx.record_count(table.as_deref())?;
                 match usize::try_from(n) {
+                    Ok(n)
+                        if (1..=count).contains(&n)
+                            && self.ctx.denied(table.as_deref(), name, Some(n)) =>
+                    {
+                        Ok(Value::Text("?".into()))
+                    }
                     Ok(n) if (1..=count).contains(&n) => {
                         self.ctx.record_field(table.as_deref(), name, n, 1)
                     }
@@ -1260,6 +1272,9 @@ impl<'c> Eval<'c> {
             Some((t, f)) => (Some(t), f),
             None => (None, name),
         };
+        if self.ctx.denied(table, field, None) {
+            return Ok(Value::Text("?".into()));
+        }
         self.ctx
             .named_field(table, field, rep)
             .map_err(|_| MISSING_FIELD)

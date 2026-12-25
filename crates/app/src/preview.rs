@@ -283,8 +283,9 @@ pub fn draw(
                 crate::container::picture(ui.ctx(), &painter, r, p.data());
             }
             if unseen {
-                let ink = lk.paint_text_ink(&painter, r, engine::NO_ACCESS_TEXT);
-                ink_node(ui, ink, engine::NO_ACCESS_TEXT, lk);
+                let s = tr(engine::NO_ACCESS_TEXT);
+                let ink = lk.paint_text_ink(&painter, r, s);
+                ink_node(ui, ink, s, lk);
                 continue;
             }
             // LAY-08 v1.2 §2.7: a checkbox or radio set draws its items.

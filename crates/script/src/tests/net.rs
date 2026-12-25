@@ -1290,6 +1290,83 @@ fn data_api_keeps_to_the_privileges() {
     assert_eq!(*h.h.win.found, [0, 1, 2]);
 }
 
+/// « Enregistrements via ce modèle » holds for a request through that
+/// layout, and only for it: the script itself still reads the field.
+#[test]
+fn data_api_follows_the_layouts_record_access() {
+    use fmp12::security::{LAYOUTS, NO_ACCESS, RecordAccess, TableAccess, VIEW_ONLY};
+    for through in [NO_ACCESS, VIEW_ONLY] {
+        let mut h = data_host("api-layout");
+        let id = h.h.db.layouts[0].id;
+        h.h.db.access = super::privileges::access(|s| {
+            for t in [T, 131] {
+                let t = (
+                    t,
+                    TableAccess {
+                        access: RecordAccess::ALL,
+                        ..Default::default()
+                    },
+                );
+                s.tables.extend([t]);
+            }
+            s.set_item(LAYOUTS, Some(id), VIEW_ONLY, through);
+        });
+        h.h.db.access.layout = Some(id);
+        let mut e = Engine::new(Vec::new());
+        let (code, j) = api(&mut e, &mut h, r#"{"layouts":"People","limit":1}"#);
+        let row = &j["response"]["data"][0];
+        let want = if through == VIEW_ONLY {
+            ("Ann", "Cat")
+        } else {
+            ("", "")
+        };
+        let name = row["fieldData"]["Name"].as_str().unwrap();
+        let pet = row["portalData"]["Pets"][0]["Pets::Pet"].as_str().unwrap();
+        assert_eq!((code, (name, pet)), (0, want));
+        let find = r#"{"layouts":"People","query":[{"Name":"Ann"}]}"#;
+        let found = if through == VIEW_ONLY { 0 } else { 401 };
+        assert_eq!(api(&mut e, &mut h, find).0, found);
+        for req in [
+            r#"{"action":"create","layouts":"People","fieldData":{"Name":"x"}}"#,
+            r#"{"action":"update","layouts":"People","recordId":"1","fieldData":{"Name":"x"}}"#,
+            r#"{"action":"delete","layouts":"People","recordId":"1"}"#,
+        ] {
+            assert_eq!(api(&mut e, &mut h, req).0, 200, "{req}");
+        }
+        assert_eq!(h.h.db.tables[0].records.len(), 4);
+        // The script's own steps are not held to it; the window's layout
+        // is the user's again after the run.
+        assert_eq!(run(&mut e, &mut h, set_field(NAME, "\"Zoe\"")), 0);
+        assert_eq!(h.h.db.tables[0].records[0].values[&NAME], "Zoe");
+        assert_eq!(h.h.db.access.layout, Some(id));
+    }
+}
+
+/// A create refused on another file's table leaves no record pending there.
+#[test]
+fn data_api_create_refused_in_another_file_leaves_nothing() {
+    let mut h = data_host("api-foreign");
+    let locale = h.h.db.locale.clone();
+    let view = super::db(PEOPLE).into_writable_external(1, &locale);
+    let ext = view.tables[0].id;
+    h.h.db.external = [(1, Ok(std::sync::Arc::new(view)))].into();
+    let home = (h.h.db.layouts[0].table_occurrence & 0xFFF) as u32;
+    let o = h.h.db.occurrences.iter_mut().find(|o| o.id == home);
+    o.unwrap().base_table = ext;
+    let mut e = Engine::new(Vec::new());
+    // The table itself takes new records.
+    assert!(h.h.db.clone().new_record(ext).is_some());
+    for data in [r#"{"Name":"x"}"#, "{}"] {
+        for portal in ["", r#","portalData":{"Nope":[]}"#] {
+            let req =
+                format!(r#"{{"action":"create","layouts":"People","fieldData":{data}{portal}}}"#);
+            assert_eq!(api(&mut e, &mut h, &req).0, 200, "{req}");
+            assert!(!h.h.db.foreign_pending(), "{req}");
+            assert_eq!(h.h.db.table(ext).unwrap().records.len(), 4);
+        }
+    }
+}
+
 /// A delete that moves the records after it keeps the open one: Revert
 /// Record puts its own values back, not over the next record.
 #[test]

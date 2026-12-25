@@ -81,7 +81,9 @@ pub(crate) fn execute(
     file: &str,
     request: &str,
 ) -> (u32, String, String) {
-    let (code, response, msg) = match run(e, host, file, request) {
+    let done = run(e, host, file, request);
+    host.db().access.layout = None;
+    let (code, response, msg) = match done {
         Ok(r) => (0, r, None),
         Err(Fail(c, m)) => (c, "{}".to_string(), m),
     };
@@ -311,6 +313,7 @@ fn run(
     let db = host.db();
     let l = layout(db, &lname)?.clone();
     let l = &l;
+    db.access.layout = Some(l.id);
     let home = (l.table_occurrence & 0xFFF) as u32;
     let table = db.table_of(home).ok_or(TABLE_MISSING)?.id;
     if !matches!(*action, "read" | "metaData") && db.foreign(table).is_some() {

@@ -269,6 +269,12 @@ impl PrivilegeSet {
         self.quad(cat, id) & 3
     }
 
+    /// The records' access through layout `id` as stored (`None`: the
+    /// default), whatever the set.
+    pub fn item_records(&self, id: Option<u32>) -> u8 {
+        (self.quad(LAYOUTS, id) >> 2) & 3
+    }
+
     /// Sets the access of an item (or the catalog's default), keeping its
     /// other fields.
     pub fn set_item_access(&mut self, cat: u8, id: Option<u32>, v: u8) {

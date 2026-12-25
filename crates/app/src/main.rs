@@ -2559,6 +2559,7 @@ impl App {
         let Some(doc) = self.doc.as_mut() else { return };
         // Layout calculations (hide, labels, portal filters) see `$$`.
         doc.db.windows.globals = globals.clone();
+        doc.db.access.layout = doc.layouts.get(self.layout).map(|l| l.id);
         doc.related_cache.refresh(&doc.db);
         let Some(layout) = doc.layouts.get(self.layout).cloned() else {
             return;
@@ -3743,7 +3744,7 @@ fn merge_fields(
                 *doc.related(layout_to, rec?, to).first()?
             };
             let v = doc.db.shown_value(tbl.id, r, f, 1, None);
-            Some(v.map_or(engine::NO_ACCESS_TEXT.into(), |v| v.to_text()))
+            Some(v.map_or(tr(engine::NO_ACCESS_TEXT).into(), |v| v.to_text()))
         });
         out.push_str(&value.unwrap_or_default());
         rest = &rest[a + b + 2..];
@@ -4614,7 +4615,7 @@ fn draw_field(
         (Mode::Find | Mode::Layout | Mode::Preview, _) | (Mode::Browse, None) => {}
         // FileMaker draws <No Access> for a field the account cannot see.
         (Mode::Browse, Some(rec)) if !doc.db.can_see(t, rec, field) => {
-            text(painter, engine::NO_ACCESS_TEXT, lk);
+            text(painter, tr(engine::NO_ACCESS_TEXT), lk);
         }
         (Mode::Browse, Some(rec)) if is_container => {
             let v = doc.db.value_rep(t, rec, field, rep);
@@ -5374,6 +5375,10 @@ fn commit_field(
     let key = egui::Id::NULL.with(("modified", t, rec, field));
     if changed {
         ui.data_mut(|d| d.insert_temp(key, true));
+        // The field could be modified before; a global opens no record.
+        if db.table(t).is_some_and(|x| !x.is_global(field)) {
+            db.hold(t, rec);
+        }
     }
     if !left || !ui.data_mut(|d| d.remove_temp::<bool>(key)).unwrap_or(false) {
         return None;

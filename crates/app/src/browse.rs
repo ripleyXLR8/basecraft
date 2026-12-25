@@ -1970,13 +1970,13 @@ recherche enregistrée ou en modifier les critères de recherche.",
             self.editing = None;
             return;
         };
-        if let Some(tb) = self
-            .doc
-            .as_mut()
-            .and_then(|d| d.db.tables.iter_mut().find(|x| x.id == t))
-            && let Some(x) = tb.records.get_mut(r)
-        {
-            *x = rec;
+        if let Some(d) = self.doc.as_mut() {
+            d.db.release(t, r);
+            if let Some(tb) = d.db.tables.iter_mut().find(|x| x.id == t)
+                && let Some(x) = tb.records.get_mut(r)
+            {
+                *x = rec;
+            }
         }
         self.editing = None;
     }

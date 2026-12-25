@@ -10,15 +10,26 @@ use crate::eval::{Context, Evaluator};
 use crate::functions;
 use crate::value::{Container, Locale, LocaleScope, Value, from_cal};
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 pub(crate) struct Bridge<'a> {
     ctx: RefCell<&'a mut dyn Context>,
     loc: Locale,
-    /// calc values cal01 only carries as text (JSON with its parsed state,
-    /// a container by reference), restored when that text comes back.
+    /// calc values cal01 only carries as text (a container by reference),
+    /// restored when that text comes back.
     // ponytail: matched by text, so an equal text made elsewhere in the
     // same formula comes back as the richer value.
     rich: RefCell<Vec<(String, Value)>>,
+    /// The same for JSON: its parsed state by the hash of its text, not
+    /// the text, which a loop building a document would keep every time.
+    json: RefCell<HashMap<u64, i64>>,
+}
+
+fn text_hash(s: &str) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
 /// A calc value as cal01's.
@@ -33,16 +44,21 @@ impl<'a> Bridge<'a> {
             ctx: RefCell::new(ctx),
             loc,
             rich: RefCell::new(Vec::new()),
+            json: RefCell::default(),
         }
     }
 
     /// `v` for cal01, remembering what its text loses.
     fn out(&self, v: Value) -> cal01::Value {
         let c = to_cal01(&v);
-        let lossy = matches!(v, Value::Json { .. })
-            || matches!(&v, Value::Container(c) if !c.path.is_empty() || !c.remote.is_empty());
-        if lossy {
-            self.rich.borrow_mut().push((v.to_text(), v));
+        match &v {
+            Value::Json { text, state } => {
+                self.json.borrow_mut().insert(text_hash(text), *state);
+            }
+            Value::Container(c) if !c.path.is_empty() || !c.remote.is_empty() => {
+                self.rich.borrow_mut().push((v.to_text(), v));
+            }
+            _ => {}
         }
         c
     }
@@ -51,6 +67,11 @@ impl<'a> Bridge<'a> {
     fn back(&self, v: cal01::Value) -> Value {
         match v {
             cal01::Value::Text(t) => {
+                let json = self.json.borrow();
+                let known = (!json.is_empty()).then(|| json.get(&text_hash(&t)));
+                if let Some(&state) = known.flatten() {
+                    return Value::Json { text: t, state };
+                }
                 let rich = self.rich.borrow();
                 match rich.iter().rev().find(|(k, _)| *k == t) {
                     Some((_, v)) => v.clone(),
@@ -170,20 +191,20 @@ impl cal01::Context for Bridge<'_> {
     }
 
     fn field_rep(&self, table: Option<&str>, name: &str, rep: i64) -> Result<cal01::Value, u32> {
-        let r = self
-            .ctx
-            .borrow_mut()
-            .field(table, name, rep.max(0) as usize);
-        match r {
-            Ok(v) => Ok(self.out(v)),
+        match self.named_field(table, name, rep) {
             // A constant written bare (`True`, `Bold`, `PosixPath`).
-            Err(e) if e.code == code::FIELD_MISSING && table.is_none() => {
-                crate::eval::constant(name)
-                    .map(|v| to_cal01(&v))
-                    .ok_or(e.code)
-            }
-            Err(e) => Err(e.code),
+            Err(code::FIELD_MISSING) if table.is_none() => crate::eval::constant(name)
+                .map(|v| to_cal01(&v))
+                .ok_or(code::FIELD_MISSING),
+            r => r,
         }
+    }
+
+    fn named_field(&self, table: Option<&str>, name: &str, rep: i64) -> Result<cal01::Value, u32> {
+        let mut ctx = self.ctx.borrow_mut();
+        let r = ctx.field(table, name, rep.max(0) as usize);
+        drop(ctx);
+        r.map(|v| self.out(v)).map_err(|e| e.code)
     }
 
     fn variable(&self, name: &str, rep: i64) -> cal01::Value {

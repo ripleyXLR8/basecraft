@@ -12,18 +12,11 @@ use crate::{Engine, Host, error};
 pub(crate) struct Recs<'a> {
     pub e: &'a mut Engine,
     pub host: &'a mut dyn Host,
-    /// Revert Record: a new record goes as if never made, its related
-    /// records stay.
-    pub reverting: bool,
 }
 
 impl<'a> Recs<'a> {
     pub fn new(e: &'a mut Engine, host: &'a mut dyn Host) -> Recs<'a> {
-        Recs {
-            e,
-            host,
-            reverting: false,
-        }
+        Recs { e, host }
     }
 }
 
@@ -170,13 +163,24 @@ impl Records for Recs<'_> {
     }
 
     fn delete(&mut self) -> Result<(), RecordError> {
+        self.take_out(true)
+    }
+
+    fn drop_new(&mut self) -> Result<(), RecordError> {
+        self.take_out(false)
+    }
+}
+
+impl Recs<'_> {
+    /// Removes the current record, with `cascade` the related records its
+    /// relationships delete. The step checked the privilege; a revert
+    /// needs none.
+    fn take_out(&mut self, cascade: bool) -> Result<(), RecordError> {
         let (table, _, Some(r)) = Engine::context(self.host) else {
             return Ok(());
         };
         let db = self.host.db();
         let Some(t) = db.foreign(table).and_then(|d| d.table(table)) else {
-            // The step checked the privilege; a revert needs none.
-            let cascade = !self.reverting;
             self.e.remove_records(self.host, table, &[r], cascade);
             return Ok(());
         };

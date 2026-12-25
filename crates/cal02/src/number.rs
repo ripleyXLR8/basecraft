@@ -162,7 +162,7 @@ impl Number {
 
     /// The integer part of the stored value, if it fits in an `i64`.
     pub fn to_i64(&self) -> Option<i64> {
-        decimal_to_text(&self.value.trunc(0), '.').parse().ok()
+        self.value.to_i64()
     }
 
     /// The stored value as the nearest double.

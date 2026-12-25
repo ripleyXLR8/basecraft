@@ -42,8 +42,6 @@ pub struct Origin {
     open: Opened,
     /// Records of the view (table, index) given out to be typed into.
     drafts: BTreeSet<(u32, usize)>,
-    /// Goes up at each change.
-    rev: u64,
 }
 
 type Opened = BTreeMap<(u32, u32), Open>;
@@ -167,7 +165,6 @@ impl Database {
             settled: None,
             open: BTreeMap::new(),
             drafts: BTreeSet::new(),
-            rev: 0,
         };
         let mut view = self.into_external(source, locale);
         view.origin = Some(Box::new(origin));
@@ -177,8 +174,7 @@ impl Database {
     /// The view made again from its origin.
     // ponytail: the whole file each time, as each commit saves it whole;
     // only the changed records if large files make edits slow.
-    fn show(&mut self, mut o: Box<Origin>) {
-        o.rev += 1;
+    fn show(&mut self, o: Box<Origin>) {
         let locale = self.locale.clone();
         *self = o.now.clone().into_external(o.source, &locale);
         self.origin = Some(o);
@@ -410,8 +406,8 @@ impl Database {
             if x.values.is_empty() {
                 continue;
             }
-            if let Some(code) = self.edit_denied(t, r, &x.values) {
-                self.access.denied = Some(code);
+            let keys: Vec<u32> = x.values.iter().map(|(k, _)| *k).collect();
+            if self.refuse_edit(t, r, &keys) {
                 continue;
             }
             self.set_foreign(t, r, &x.values, true);
@@ -440,12 +436,6 @@ impl Database {
     /// Whether records of other files have changes not saved.
     pub fn foreign_pending(&self) -> bool {
         !self.pending_sources().is_empty()
-    }
-
-    /// Goes up when another file's records change.
-    pub fn foreign_revision(&self) -> u64 {
-        let files = self.external.keys();
-        files.filter_map(|s| Some(self.view(*s)?.1.rev)).sum()
     }
 
     /// The fields of the pending records of other files that fail their
@@ -698,6 +688,8 @@ impl Database {
         }
         self.custom_functions = fresh.custom_functions;
         self.recalc = Default::default();
+        // A calculation may no longer be stored.
+        self.joins = Default::default();
         Ok(())
     }
 

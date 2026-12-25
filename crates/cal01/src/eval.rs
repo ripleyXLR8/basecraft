@@ -169,12 +169,9 @@ fn into_text(v: Value, loc: &'static LocaleElements) -> String {
 
 /// Truncated integer, saturating.
 fn to_i64(n: &Number) -> i64 {
-    let s = decimal_to_text(&n.visible().trunc(0), '.');
-    s.parse().unwrap_or(if s.starts_with('-') {
-        i64::MIN
-    } else {
-        i64::MAX
-    })
+    let v = n.visible();
+    v.to_i64()
+        .unwrap_or(if v.is_negative() { i64::MIN } else { i64::MAX })
 }
 
 /// 2^63: from there a sine, cosine or tangent argument is first reduced
@@ -1264,7 +1261,7 @@ impl<'c> Eval<'c> {
             None => (None, name),
         };
         self.ctx
-            .field_rep(table, field, rep)
+            .named_field(table, field, rep)
             .map_err(|_| MISSING_FIELD)
     }
 

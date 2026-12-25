@@ -307,7 +307,12 @@ pub fn design(ev: &mut Evaluator, name: &str, a: &[Value]) -> R {
     )))
 }
 
-/// ExecuteSQLe: an error gives its `? ERROR: …` message.
+/// ExecuteSQLe: an error gives its `? ERROR: …` message, and its code to
+/// EvaluationError (CAL-41a §2.7).
 pub fn execute_sql_e(ev: &mut Evaluator, a: &[Value]) -> R {
-    Ok(Value::Text(run(ev, a).unwrap_or_else(|e| e.text())))
+    Ok(Value::Text(run(ev, a).unwrap_or_else(|e| {
+        ev.sticky
+            .get_or_insert(EvalError::new(e.code, "ExecuteSQLe"));
+        e.text()
+    })))
 }

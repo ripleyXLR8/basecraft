@@ -61,6 +61,7 @@ pub fn run(
             d.db.layouts
                 .iter()
                 .find(|x| x.name.eq_ignore_ascii_case(l))
+                .filter(|x| d.db.layout_access(x.id) != fmp12::security::NO_ACCESS)
                 .map(|x| x.id)
                 .ok_or_else(|| format!("no layout named {l:?}"))?
         }

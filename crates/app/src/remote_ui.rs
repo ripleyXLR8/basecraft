@@ -406,7 +406,7 @@ impl App {
         }
         match s.remote.fetch_containers(&mut d.db, t, r) {
             Ok(0) => {}
-            Ok(_) => s.synced = crate::data_fingerprint(&d.db),
+            Ok(_) => s.synced = d.related_cache.fingerprint(&d.db),
             Err(e) => s.errors = vec![e.to_string()],
         }
     }
@@ -416,7 +416,7 @@ impl App {
         let (Some(s), Some(d)) = (self.remote.session.as_mut(), self.doc.as_ref()) else {
             return;
         };
-        let now = crate::data_fingerprint(&d.db);
+        let now = d.related_cache.fingerprint(&d.db);
         if now == s.synced {
             return;
         }
@@ -445,7 +445,7 @@ impl App {
             Ok(()) => s.errors.clear(),
             Err(e) => s.errors = vec![e.to_string()],
         }
-        s.synced = crate::data_fingerprint(&d.db);
+        s.synced = d.related_cache.fingerprint(&d.db);
         s.fetched.clear();
         self.found.remove(&t);
         self.sorted.remove(&t);

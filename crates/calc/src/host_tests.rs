@@ -573,6 +573,14 @@ fn execute_sql() {
             // CAL-41a §2.7.
             "? ERROR: FQL0007/(1:7): The column named \"Nope\" does not exist in any table in the column reference's scope.",
         ),
+        (
+            "EvaluationError ( ExecuteSQLe ( \"SELECT Nope FROM Customers\" ; \"\" ; \"\" ) )",
+            "8309",
+        ),
+        (
+            "EvaluationError ( ExecuteSQLe ( \"SELEC Name FROM Customers\" ; \"\" ; \"\" ) )",
+            "8310",
+        ),
     ]);
 }
 
@@ -1005,7 +1013,13 @@ fn containers_and_paths() {
             "GetHeight ( HexDecode ( \"474946383961\" & \"0A000500\" ; \"a.gif\" ) )",
             "5",
         ),
-        ("GetWidth ( TextEncode ( \"abc\" ; \"utf-8\" ; 1 ) )", "?"),
+        // CAL-19 §2.6, K11: 0 for another file or a text.
+        ("GetWidth ( TextEncode ( \"abc\" ; \"utf-8\" ; 1 ) )", "0"),
+        ("GetHeight ( \"abc\" )", "0"),
+        (
+            "GetContainerAttribute ( \"abc\" ; \"all\" )",
+            "[General]\rFilename:\rStorage Type: Text\rMD5: 900150983CD24FB0D6963F7D28E17F72\rFile Size: ?\rInternal Size: 3\rExternal Size: 0\rExternal Files: 0",
+        ),
         ("GetWidth ( \"\" )", ""),
         (
             "VerifyContainer ( TextEncode ( \"abc\" ; \"utf-8\" ; 1 ) )",

@@ -12,17 +12,29 @@ mod find;
 pub mod format;
 mod host;
 pub mod import;
+mod joins;
+#[cfg(test)]
+mod large_tests;
 pub mod odbc;
 pub mod replace;
 mod stored;
 pub mod summary;
+mod tracked;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use calc::Value;
 use fmp12::schema::{DataType, FieldKind};
 use fmp12::schema_edit::{CustomFunctionSpec, EditError, Editor, FieldSpec, RelationshipSpec};
 pub use fmstore::records::When;
+
+/// Why [`Database::entered_text`] refuses an entry, with the example of the
+/// form asked for (LAY-03 v1.12 §2.11.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Date(String),
+    Timestamp(String),
+}
 
 pub use find::Scope as FindScope;
 pub use find::{
@@ -32,8 +44,11 @@ pub use find::{
 pub use fmfind;
 pub use fmp12::containers::Stored;
 pub use fmp12::schema::{rep_key, split_rep_key};
+pub use joins::JoinIndexes;
+use joins::{joins, key_lines};
 pub use stored::{FROM_FILE, Recalc};
-pub use summary::{groups, paginate, summarize, summarize_sorted, summary_at};
+pub use summary::{Summaries, groups, paginate, summarize, summarize_sorted, summary_at};
+pub use tracked::{Tracked, work};
 
 #[derive(Debug, Clone)]
 pub struct Field {
@@ -95,20 +110,49 @@ pub struct Table {
     pub id: u32,
     pub name: String,
     pub fields: Vec<Field>,
-    pub records: Vec<Record>,
+    pub records: Tracked<Vec<Record>>,
     /// Container data by store id (FORMAT.md §13, "Containers").
     pub containers: BTreeMap<u32, Stored>,
     /// Values of the global fields, by value key (`rep_key`): one per
     /// table, whatever the record (FORMAT.md §13, "Global fields").
-    pub globals: BTreeMap<u32, String>,
+    pub globals: Tracked<BTreeMap<u32, String>>,
     /// REC-02 v1.1/v1.2 §2.2: a global being typed or pasted into in the
     /// app, by value key: the value relationships keep using until the
     /// field is exited (the app sets and clears it; a script's Set Field
     /// is seen at once).
-    pub held_globals: BTreeMap<u32, String>,
+    pub held_globals: Tracked<BTreeMap<u32, String>>,
     /// APP-11: style runs of the global values, as [`Record::styles`].
     pub global_styles: BTreeMap<u32, Styled>,
     next_record_id: u32,
+}
+
+/// [`Database::known`]: by unique or existing-value field, how many records
+/// hold each value; by value list, its items. In lower case (ASCII).
+#[derive(Default)]
+pub(crate) struct Known {
+    values: HashMap<u32, HashMap<String, usize>>,
+    lists: HashMap<u32, HashSet<String>>,
+}
+
+impl Known {
+    /// A record's values went from `old` to `new` (none: no record).
+    pub(crate) fn moved(
+        &mut self,
+        old: Option<&BTreeMap<u32, String>>,
+        new: Option<&BTreeMap<u32, String>>,
+    ) {
+        for (f, n) in &mut self.values {
+            if let Some(c) = old
+                .and_then(|v| v.get(f))
+                .and_then(|s| n.get_mut(&s.to_ascii_lowercase()))
+            {
+                *c = c.saturating_sub(1);
+            }
+            if let Some(s) = new.and_then(|v| v.get(f)) {
+                *n.entry(s.to_ascii_lowercase()).or_default() += 1;
+            }
+        }
+    }
 }
 
 /// Table `table`'s global values (REC-02 §2.1, `t/08`, read by
@@ -231,6 +275,22 @@ impl Table {
         }
     }
 
+    /// [`Self::raw_mut`] for an editor drawn on every frame: the table
+    /// counts as unchanged until [`Self::changed`] says the text did.
+    pub fn raw_edit(&mut self, record: usize, key: u32) -> Option<&mut String> {
+        if self.is_global(key) {
+            return Some(self.globals.quiet().entry(key).or_default());
+        }
+        let r = self.records.quiet().get_mut(record)?;
+        Some(r.values.entry(key).or_default())
+    }
+
+    /// Gives the records and globals new stamps ([`Tracked`]).
+    pub fn changed(&mut self) {
+        self.records.changed();
+        self.globals.changed();
+    }
+
     /// The stored text to edit in place (created empty).
     pub fn raw_mut(&mut self, record: usize, key: u32) -> Option<&mut String> {
         if self.is_global(key) {
@@ -245,10 +305,10 @@ impl Table {
             id,
             name: name.to_string(),
             fields,
-            records: Vec::new(),
+            records: Tracked::default(),
             containers: BTreeMap::new(),
-            globals: BTreeMap::new(),
-            held_globals: BTreeMap::new(),
+            globals: Tracked::default(),
+            held_globals: Tracked::default(),
             global_styles: BTreeMap::new(),
             next_record_id: 0,
         }
@@ -330,6 +390,8 @@ pub struct Database {
     /// In the view of another file whose records can be changed: that file
     /// as it is written ([`Database::into_writable_external`]).
     pub origin: Option<Box<Origin>>,
+    /// Match field indexes, built as relationships are followed.
+    pub joins: JoinIndexes,
 }
 
 /// SCH-05 v1.4 (X13): this file's name and every open file's windows as
@@ -348,6 +410,17 @@ pub struct Windows {
     /// The active portal row as (occurrence, record): a related field of
     /// that occurrence reads that record, not the first related one.
     pub portal_row: Option<(u32, usize)>,
+}
+
+impl Windows {
+    /// The active portal row's record when it is one of `records`, the
+    /// related records of occurrence `to`; else the first of them.
+    fn portal_row_in(&self, to: u32, records: &[usize]) -> Option<usize> {
+        self.portal_row
+            .filter(|(o, r)| *o == to && records.contains(r))
+            .map(|(_, r)| r)
+            .or(records.first().copied())
+    }
 }
 
 /// What the front window answers for calculation `(table, occurrence,
@@ -530,7 +603,8 @@ impl CustomFunctions {
 pub use external::{ExternalFiles, Origin};
 
 pub use access::{
-    ADMIN_ACCOUNT, Action, DENIED_MESSAGE, FIELD_DENIED, NO_ACCOUNT, PRIVILEGES, RECORD_DENIED,
+    ADMIN_ACCOUNT, Action, DENIED_MESSAGE, FIELD_DENIED, NO_ACCESS_TEXT, NO_ACCOUNT, PRIVILEGES,
+    RECORD_DENIED,
 };
 
 /// Who is logged in (`None`: a database built in memory, no restrictions)
@@ -553,6 +627,9 @@ pub struct Access {
     /// The records (table, index) the account may not view, in a file
     /// another one shows ([`Database::into_external`]).
     pub hidden: BTreeSet<(u32, usize)>,
+    /// A script with full access privileges is running a step (CAL-30
+    /// §2.3): nothing is refused.
+    pub elevated: bool,
 }
 
 /// Names for decompiling calculations into `calc`-parsable source.
@@ -711,14 +788,14 @@ impl Database {
                 // FileMaker never reuses the id of a deleted record.
                 next_record_id: records.iter().map(|r| r.id).fold(last, u32::max),
                 fields,
-                records,
+                records: records.into(),
                 containers: if skip {
                     BTreeMap::new()
                 } else {
                     fmp12::containers::read(file, t.id)?
                 },
-                globals: globals.0,
-                held_globals: BTreeMap::new(),
+                globals: globals.0.into(),
+                held_globals: Tracked::default(),
                 global_styles: globals.1,
             });
         }
@@ -742,6 +819,7 @@ impl Database {
             external_lists: Default::default(),
             external: Default::default(),
             origin: None,
+            joins: Default::default(),
             tables,
             relationships: fmp12::graph::relationships(file)?,
             layouts: fmp12::layouts::layouts(file)?,
@@ -771,6 +849,7 @@ impl Database {
                 pending: Vec::new(),
                 read_only: false,
                 hidden: BTreeSet::new(),
+                elevated: false,
             },
         })
     }
@@ -823,9 +902,18 @@ impl Database {
         file: &mut fmp12::File,
         edit: impl FnOnce(&mut Editor) -> Result<T, EditError>,
     ) -> Result<T, EditError> {
+        self.may_edit_schema()?;
+        self.edit_file(file, edit)
+    }
+
+    fn edit_file<T>(
+        &mut self,
+        file: &mut fmp12::File,
+        edit: impl FnOnce(&mut Editor) -> Result<T, EditError>,
+    ) -> Result<T, EditError> {
         let mut ed = Editor::open(file)?;
         let out = edit(&mut ed)?;
-        self.reload_schema(file, ed.finish()?)?;
+        self.reload(file, ed.finish()?)?;
         Ok(out)
     }
 
@@ -837,6 +925,20 @@ impl Database {
         file: &mut fmp12::File,
         bytes: Vec<u8>,
     ) -> Result<(), EditError> {
+        self.may_edit_schema()?;
+        self.reload(file, bytes)
+    }
+
+    /// SEC-02 §2.1: the schema is changed with full access only, as the
+    /// Manage dialogs and script steps open.
+    pub fn may_edit_schema(&self) -> Result<(), EditError> {
+        if self.full_access() {
+            return Ok(());
+        }
+        Err(EditError::Invalid(DENIED_MESSAGE.into()))
+    }
+
+    fn reload(&mut self, file: &mut fmp12::File, bytes: Vec<u8>) -> Result<(), EditError> {
         let new = file.replaced(bytes)?;
         let kept = self.tables.iter().map(|t| t.id).collect();
         let mut fresh = Database::load_except(&new, self.access.session.clone(), &kept)?;
@@ -876,7 +978,8 @@ impl Database {
             t.globals = globals
                 .into_iter()
                 .filter(|(k, _)| t.is_global(*k))
-                .collect();
+                .collect::<BTreeMap<_, _>>()
+                .into();
             // Serial next values advanced in memory (REC-06 §2.2) stay,
             // unless the edit set the field's next value itself.
             let mut before_fields = None;
@@ -903,6 +1006,8 @@ impl Database {
         }
         fresh.external_lists = std::mem::take(&mut self.external_lists);
         fresh.external = std::mem::take(&mut self.external);
+        // A full-access script's step or a layout command may reload twice.
+        fresh.access.elevated = self.access.elevated;
         *self = fresh;
         *file = new;
         for (t, fields) in defined {
@@ -1175,6 +1280,8 @@ impl Database {
         self.edit_schema(file, |ed| ed.add_value_list(name, source))
     }
 
+    /// Changes a value list, one the account may modify: a field's
+    /// « Modifier… » entry needs no full access.
     pub fn set_value_list(
         &mut self,
         file: &mut fmp12::File,
@@ -1182,7 +1289,10 @@ impl Database {
         name: &str,
         source: &fmp12::valuelists::Source,
     ) -> Result<(), EditError> {
-        self.edit_schema(file, |ed| ed.set_value_list(id, name, source))
+        if self.value_list_access(id) != fmp12::security::MODIFIABLE {
+            self.may_edit_schema()?;
+        }
+        self.edit_file(file, |ed| ed.set_value_list(id, name, source))
     }
 
     pub fn delete_value_list(&mut self, file: &mut fmp12::File, id: u32) -> Result<(), EditError> {
@@ -1419,6 +1529,27 @@ impl Database {
         })
     }
 
+    /// Changes whenever a record or a global of a table does, the other
+    /// files' tables included ([`Tracked`]);
+    /// the same as before means the same data.
+    pub fn data_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for t in &self.tables {
+            (
+                t.id,
+                t.records.stamp(),
+                t.globals.stamp(),
+                t.held_globals.stamp(),
+            )
+                .hash(&mut h);
+        }
+        for d in self.external.values().flatten() {
+            d.data_stamp().hash(&mut h);
+        }
+        h.finish()
+    }
+
     /// Base table of a table occurrence; none for an occurrence of
     /// another file's table (SCH-04 §2.5) while that file is not open.
     pub fn table_of(&self, to: u32) -> Option<&Table> {
@@ -1456,6 +1587,7 @@ impl Database {
         rep: u32,
         found: Option<FoundSet>,
     ) -> Value {
+        work::read();
         // Another file's field is that file's to evaluate, as the account
         // logged in there.
         if let Some(db) = self.foreign(table) {
@@ -1583,9 +1715,9 @@ impl Database {
     /// is refused. Under the system's settings the value is read in the
     /// system's form and written in the file's (V59). With date-order
     /// byte 6–255 a date stores nothing and a timestamp its time after a
-    /// space; under the file's settings both are refused (V62). `Err`:
-    /// FileMaker's message. Text that does not read is kept.
-    pub fn entered_text(&self, table: u32, key: u32, typed: &str) -> Result<String, String> {
+    /// space; under the file's settings both are refused (V62). Text that
+    /// does not read is kept.
+    pub fn entered_text(&self, table: u32, key: u32, typed: &str) -> Result<String, Refusal> {
         use cal15::text as ct;
         let kept = Ok(typed.to_string());
         let dt = self
@@ -1631,10 +1763,7 @@ impl Database {
             } else {
                 stored_text(&ts, loc)
             };
-            return Err(format!(
-                "La valeur de cette rubrique doit être un horodatage valable compris entre \
-                 1 et 4000 et inclure une heure correcte au format “{example}”."
-            ));
+            return Err(Refusal::Timestamp(example));
         }
         if system {
             return Ok(match parsed {
@@ -1651,11 +1780,7 @@ impl Database {
             return kept;
         }
         if dt == DataType::Date && loc.no_dates {
-            return Err(format!(
-                "La valeur de cette rubrique doit être une date valable comprise entre \
-                 l'an 1 et l'an 4000 au format “{}”.",
-                stored_text(&Value::Date(day), loc)
-            ));
+            return Err(Refusal::Date(stored_text(&Value::Date(day), loc)));
         }
         let groups: Vec<&str> = date
             .split(|c: char| !c.is_ascii_digit())
@@ -1724,7 +1849,8 @@ impl Database {
         let p = prefix.to_lowercase();
         let n = self.table(table).map_or(0, |t| t.records.len());
         let mut v: Vec<String> = (0..n)
-            .map(|r| self.value(table, r, field).to_text())
+            .filter_map(|r| self.shown_value(table, r, field, 1, None))
+            .map(|v| v.to_text())
             .filter(|s| {
                 let l = s.to_lowercase();
                 !p.is_empty() && l.starts_with(&p) && l != p
@@ -1743,7 +1869,7 @@ impl Database {
         let n = self.table(table).map_or(0, |t| t.records.len());
         let lang = find::text_language(self, table, field);
         let mut v: Vec<(Value, String)> = (0..n)
-            .map(|r| self.value(table, r, field))
+            .filter_map(|r| self.shown_value(table, r, field, 1, None))
             .map(|v| {
                 let t = v.to_text();
                 (v, t)
@@ -1764,17 +1890,30 @@ impl Database {
 
     /// Values of value list `id`: custom values, or the distinct values of
     /// its field (the values stored, sorted by the first or the second
-    /// field).
+    /// field). To show them: none of a list, field or record the account
+    /// has no access to.
     pub fn value_list_values(&self, id: u32) -> Vec<String> {
-        self.value_list_values_from(id, None)
+        if self.value_list_access(id) == fmp12::security::NO_ACCESS {
+            return Vec::new();
+        }
+        self.list_items(id, None, true)
     }
 
-    /// Like [`Database::value_list_values`]; a list of related values only
+    /// Every value of value list `id`, whatever the account sees
+    /// (validation, sort orders, calculations); a list of related values only
     /// takes the records related to `record` (occurrence, record index),
     /// none without it. SCH-06's `ValueListItems`
     /// (`fmstore::valuelists::items_of`) over the records in memory.
     pub fn value_list_values_from(&self, id: u32, record: Option<(u32, usize)>) -> Vec<String> {
-        let view = ValueListView { db: self, record };
+        self.list_items(id, record, false)
+    }
+
+    fn list_items(&self, id: u32, record: Option<(u32, usize)>, shown: bool) -> Vec<String> {
+        let view = ValueListView {
+            db: self,
+            record,
+            shown,
+        };
         let lists = fmstore::valuelists::ValueListFile::value_lists(&view);
         let Some(l) = lists.get(&id) else {
             return Vec::new();
@@ -1802,7 +1941,13 @@ impl Database {
         // `value_list_values_from`).
         let t = self.table_of(*to)?;
         let mut out = BTreeMap::new();
+        if self.value_list_access(id) == fmp12::security::NO_ACCESS {
+            return None;
+        }
         for r in 0..t.records.len() {
+            if !self.can_see(t.id, r, *field) || !self.can_see(t.id, r, *second) {
+                continue;
+            }
             let v = self.value(t.id, r, *field).to_text();
             if !v.is_empty() {
                 out.entry(v)
@@ -2004,8 +2149,8 @@ impl Database {
         values: &[(u32, String)],
         auto: bool,
     ) {
-        if let Some(code) = self.edit_denied(table, record, values) {
-            self.access.denied = Some(code);
+        let keys: Vec<u32> = values.iter().map(|(f, _)| *f).collect();
+        if self.refuse_edit(table, record, &keys) {
             return;
         }
         if self.foreign(table).is_some() {
@@ -2101,6 +2246,10 @@ impl Database {
     /// modification stamps.
     pub fn relookup(&mut self, table: u32, records: &[usize], field: u32) {
         for &r in records {
+            if !self.can(Action::Edit, table, Some(r)) {
+                self.access.denied = Some(RECORD_DENIED);
+                continue;
+            }
             let values = |db: &Self| {
                 db.table(table)
                     .and_then(|t| t.records.get(r))
@@ -2161,9 +2310,9 @@ impl Database {
                 None => match &l.no_match {
                     NoMatch::DontCopy => None,
                     NoMatch::Constant(c) => Some(c.clone()),
-                    NoMatch::Lower | NoMatch::Higher => {
-                        self.nearest(&hops, record, l.field, l.no_match == NoMatch::Lower)
-                    }
+                    NoMatch::Lower | NoMatch::Higher => self
+                        .nearest(&hops, record, l.no_match == NoMatch::Lower)
+                        .map(|r| self.stored(src, r, l.field)),
                 },
             };
             if let Some(v) = value.filter(|v| !v.is_empty() || l.copy_empty)
@@ -2188,17 +2337,11 @@ impl Database {
         }
     }
 
-    /// "Copy next lower / higher value": `field` of the record of a
-    /// one-relationship lookup whose match value is closest below (above)
-    /// this record's, on the first match field.
+    /// "Copy next lower / higher value", LookupNext: the record through one
+    /// relationship whose match value is closest below (above) this
+    /// record's, on the first match field; the first created of several.
     /// ponytail: one hop and the first predicate only.
-    fn nearest(
-        &self,
-        hops: &[(u32, u32, usize)],
-        record: usize,
-        field: u32,
-        lower: bool,
-    ) -> Option<String> {
+    fn nearest(&self, hops: &[(u32, u32, usize)], record: usize, lower: bool) -> Option<usize> {
         let [(a, b, i)] = hops else {
             return None;
         };
@@ -2238,45 +2381,74 @@ impl Database {
                 best = Some((v, j));
             }
         }
-        best.map(|(_, j)| self.stored(tb.id, j, field))
+        best.map(|(_, j)| j)
     }
 
-    /// Deletes record `record` of `table` and, as FileMaker does, the
-    /// records related through relationships set to delete them (and so
-    /// on). Returns the deleted records as (table, record id).
+    /// [`Self::delete_records`] for one record.
     pub fn delete_record(&mut self, table: u32, record: usize) -> Vec<(u32, u32)> {
-        if self.table(table).is_none_or(|t| record >= t.records.len()) {
-            return Vec::new();
+        self.delete_records(table, &[record])
+    }
+
+    /// Deletes `records` of `table` and, as FileMaker does, the records
+    /// related through relationships set to delete them (and so on). One
+    /// the account may not delete stays. Returns the deleted records as
+    /// (table, record id).
+    pub fn delete_records(&mut self, table: u32, records: &[usize]) -> Vec<(u32, u32)> {
+        if self.foreign(table).is_some() {
+            // One at a time: that file's cascades move, or take, the others.
+            let ids: Vec<u32> = self.table(table).map_or_else(Vec::new, |t| {
+                let of = records.iter().filter_map(|&r| t.records.get(r));
+                of.map(|r| r.id).collect()
+            });
+            let mut gone = Vec::new();
+            for id in ids {
+                let at = |t: &Table| t.records.iter().position(|r| r.id == id);
+                if let Some(r) = self.table(table).and_then(at) {
+                    gone.extend(self.delete_one_foreign(table, r));
+                }
+            }
+            return gone;
         }
+        let n = self.table(table).map_or(0, |t| t.records.len());
+        let mut may = Vec::new();
+        for &r in records.iter().filter(|&&r| r < n) {
+            if self.can(Action::Delete, table, Some(r)) {
+                may.push(r);
+            } else {
+                self.access.denied = Some(RECORD_DENIED);
+            }
+        }
+        self.remove_records(table, &may, true)
+            .into_iter()
+            .map(|(t, _, id)| (t, id))
+            .collect()
+    }
+
+    /// [`Self::delete_records`] for one record of another file's table.
+    fn delete_one_foreign(&mut self, table: u32, record: usize) -> Vec<(u32, u32)> {
         if !self.can(Action::Delete, table, Some(record)) {
             self.access.denied = Some(RECORD_DENIED);
             return Vec::new();
         }
-        if self.foreign(table).is_some() {
-            // Refused where a relationship of this file would delete its
-            // records too: the two files could not be saved as one.
-            let cascades = self.relationships.iter().any(|rel| {
-                [
-                    (rel.left, rel.right, rel.right_cascade_delete()),
-                    (rel.right, rel.left, rel.left_cascade_delete()),
-                ]
-                .into_iter()
-                .any(|(a, b, delete)| {
-                    delete
-                        && self.table_of(a).is_some_and(|x| x.id == table)
-                        && !self.hop(a, &[record], b, rel).is_empty()
-                })
-            });
-            if cascades {
-                self.access.denied = Some(RECORD_DENIED);
-                return Vec::new();
-            }
-            return self.delete_foreign(table, record);
-        }
-        self.remove_records(table, &[record], true)
+        // Refused where a relationship of this file would delete its
+        // records too: the two files could not be saved as one.
+        let cascades = self.relationships.iter().any(|rel| {
+            [
+                (rel.left, rel.right, rel.right_cascade_delete()),
+                (rel.right, rel.left, rel.left_cascade_delete()),
+            ]
             .into_iter()
-            .map(|(t, _, id)| (t, id))
-            .collect()
+            .any(|(a, b, delete)| {
+                delete
+                    && self.table_of(a).is_some_and(|x| x.id == table)
+                    && !self.hop(a, &[record], b, rel).is_empty()
+            })
+        });
+        if cascades {
+            self.access.denied = Some(RECORD_DENIED);
+            return Vec::new();
+        }
+        self.delete_foreign(table, record)
     }
 
     /// Removes `records` (indexes) of `table`, with `cascade` also the
@@ -2469,7 +2641,7 @@ impl Database {
     /// Checks a record against its fields' validation options, as FileMaker
     /// does when the record is committed. Returns the failing fields.
     pub fn validate(&self, table: u32, record: usize) -> Vec<Invalid> {
-        self.validate_with(table, record, true)
+        self.validate_with(table, record, true, None)
     }
 
     /// [`Database::validate`] for a record a script changed (Set Field…,
@@ -2478,10 +2650,56 @@ impl Database {
     /// are checked on data entry only (whatever "validate always" says).
     /// The first failing field (by field id) is the error FileMaker reports.
     pub fn validate_script(&self, table: u32, record: usize) -> Vec<Invalid> {
-        self.validate_with(table, record, false)
+        self.validate_with(table, record, false, None)
     }
 
-    fn validate_with(&self, table: u32, record: usize, entry: bool) -> Vec<Invalid> {
+    /// [`Database::validate`] with [`Database::known`] kept up to date.
+    pub(crate) fn validate_known(&self, table: u32, record: usize, k: &Known) -> Vec<Invalid> {
+        self.validate_with(table, record, true, Some(k))
+    }
+
+    /// What validating many records of `table` one after the other needs,
+    /// read once.
+    pub(crate) fn known(&self, table: u32) -> Known {
+        use fmp12::valuelists::Source;
+        let mut k = Known::default();
+        let Some(t) = self.table(table) else {
+            return k;
+        };
+        for f in t.fields.iter().filter(|f| f.kind == FieldKind::Normal) {
+            let v = f.def.validation();
+            if v.unique || v.existing {
+                let n = k.values.entry(f.id).or_default();
+                for s in t.records.iter().filter_map(|r| r.values.get(&f.id)) {
+                    *n.entry(s.to_ascii_lowercase()).or_default() += 1;
+                }
+            }
+            // ponytail: a list of this very table's values follows the
+            // records written, so it is read again for each.
+            let fixed = |id: &u32| {
+                let of = self.value_lists.iter().find(|l| l.id == *id);
+                of.is_some_and(|l| match &l.source {
+                    Source::Custom(_) | Source::External { .. } => true,
+                    Source::Field { to, .. } => self.table_of(*to).is_some_and(|x| x.id != table),
+                    _ => false,
+                })
+            };
+            if let Some(vl) = f.def.validation_value_list().filter(fixed) {
+                let items = self.value_list_values_from(vl, None);
+                let lower = items.iter().map(|s| s.to_ascii_lowercase()).collect();
+                k.lists.insert(vl, lower);
+            }
+        }
+        k
+    }
+
+    fn validate_with(
+        &self,
+        table: u32,
+        record: usize,
+        entry: bool,
+        known: Option<&Known>,
+    ) -> Vec<Invalid> {
         // Its own file checks it ([`Database::validate_foreign`]).
         if self.foreign(table).is_some() {
             return Vec::new();
@@ -2497,7 +2715,7 @@ impl Database {
             let v = f.def.validation();
             let raw = t.records.get(record).and_then(|r| r.values.get(&f.id));
             let text = raw.map_or("", |s| s.as_str());
-            if let Some(rule) = self.failed_rule(t, f, record, text, entry) {
+            if let Some(rule) = self.failed_rule(t, f, record, text, entry, known) {
                 out.push(Invalid {
                     field: f.id,
                     rule,
@@ -2522,6 +2740,7 @@ impl Database {
         record: usize,
         text: &str,
         entry: bool,
+        known: Option<&Known>,
     ) -> Option<Rule> {
         let v = f.def.validation();
         let typed = typed_in(text, f.data_type, &self.locale);
@@ -2531,80 +2750,78 @@ impl Database {
                 .get(&f.id)
                 .is_some_and(|x| x.eq_ignore_ascii_case(text))
         };
-        let others = || t.records.iter().enumerate().filter(|(i, _)| *i != record);
+        // Whether another record holds the value (this one does).
+        let elsewhere = || match known.and_then(|k| k.values.get(&f.id)) {
+            Some(n) => n.get(&text.to_ascii_lowercase()).is_some_and(|n| *n > 1),
+            None => {
+                let mut others = t.records.iter().enumerate().filter(|(i, _)| *i != record);
+                others.any(|(_, o)| {
+                    work::read();
+                    same(o)
+                })
+            }
+        };
         let in_range = |(lo, hi): &(String, String)| {
             // Typed values compare by type, text fields as text.
             let bound = |s: &str| typed_in(s, f.data_type, &self.locale);
             calc::eval::compare(&typed, &bound(lo)).is_ge()
                 && calc::eval::compare(&typed, &bound(hi)).is_le()
         };
-        let checks: [(bool, Rule); 10] = [
-            (
-                v.strict_numeric && calc::value::text_to_num(text).is_none(),
-                Rule::Numeric,
-            ),
-            (
-                v.strict_four_digit_year && !four_digit_date(text, &typed),
-                Rule::Date,
-            ),
-            (
+        // In turn: a rule reading the whole table is not looked at when an
+        // earlier one fails, nor on an empty value (FileMaker 26).
+        let fails = |rule: Rule| match rule {
+            Rule::NotEmpty => v.not_empty && !set,
+            _ if !set => false,
+            Rule::Numeric => v.strict_numeric && calc::value::text_to_num(text).is_none(),
+            Rule::Date => v.strict_four_digit_year && !four_digit_date(text, &typed),
+            Rule::Time => {
                 v.strict_time
                     && !match &typed {
                         Value::Time(s) => time_of_day(s),
                         _ => calc::value::parse_time(text).is_some_and(|s| time_of_day(&s)),
-                    },
-                Rule::Time,
-            ),
-            (v.not_empty && !set, Rule::NotEmpty),
-            (v.unique && others().any(|(_, o)| same(o)), Rule::Unique),
-            (
-                v.existing && !others().any(|(_, o)| same(o)),
-                Rule::Existing,
-            ),
-            (
-                f.def.validation_value_list().is_some_and(|vl| {
-                    !self
-                        .value_list_values(vl)
+                    }
+            }
+            Rule::Unique => v.unique && elsewhere(),
+            Rule::Existing => v.existing && !elsewhere(),
+            Rule::ValueList => f.def.validation_value_list().is_some_and(|vl| {
+                match known.and_then(|k| k.lists.get(&vl)) {
+                    Some(items) => !items.contains(&text.to_ascii_lowercase()),
+                    None => !self
+                        .value_list_values_from(vl, None)
                         .iter()
-                        .any(|x| x.eq_ignore_ascii_case(text))
-                }),
-                Rule::ValueList,
-            ),
-            (f.range.as_ref().is_some_and(|r| !in_range(r)), Rule::Range),
-            (false, Rule::Calculation),
-            (
-                f.def
-                    .max_size()
-                    .is_some_and(|n| text.chars().count() > n as usize),
-                Rule::MaxChars,
-            ),
-        ];
-        for (failed, rule) in checks {
-            if !entry && matches!(rule, Rule::ValueList | Rule::Range | Rule::MaxChars) {
-                continue;
-            }
-            let failed = match rule {
-                // Only evaluated when the earlier rules pass, and not on an
-                // empty value (FileMaker 26).
-                Rule::Calculation => {
-                    set && f.validation_calc.as_ref().is_some_and(|src| {
-                        let scope = Scope {
-                            found: None,
-                            self_value: Some(typed.clone()),
-                        };
-                        !self
-                            .eval_source_in(src, t.id, f.context, Some(record), &scope)
-                            .is_ok_and(|r| r.truth())
-                    })
+                        .any(|x| x.eq_ignore_ascii_case(text)),
                 }
-                Rule::NotEmpty => failed,
-                _ => failed && set,
-            };
-            if failed {
-                return Some(rule);
-            }
-        }
-        None
+            }),
+            Rule::Range => f.range.as_ref().is_some_and(|r| !in_range(r)),
+            Rule::Calculation => f.validation_calc.as_ref().is_some_and(|src| {
+                let scope = Scope {
+                    found: None,
+                    self_value: Some(typed.clone()),
+                };
+                !self
+                    .eval_source_in(src, t.id, f.context, Some(record), &scope)
+                    .is_ok_and(|r| r.truth())
+            }),
+            Rule::MaxChars => f
+                .def
+                .max_size()
+                .is_some_and(|n| text.chars().count() > n as usize),
+        };
+        [
+            Rule::Numeric,
+            Rule::Date,
+            Rule::Time,
+            Rule::NotEmpty,
+            Rule::Unique,
+            Rule::Existing,
+            Rule::ValueList,
+            Rule::Range,
+            Rule::Calculation,
+            Rule::MaxChars,
+        ]
+        .into_iter()
+        .filter(|r| entry || !matches!(r, Rule::ValueList | Rule::Range | Rule::MaxChars))
+        .find(|r| fails(*r))
     }
 
     /// The custom message of a field's validation ("Display custom message
@@ -2663,6 +2880,53 @@ impl Database {
             }
         }
         set
+    }
+
+    /// The record a reference to occurrence `to` stands for, seen from
+    /// `record` of `from`: that record itself for its own occurrence, else
+    /// the active portal row's, else the first related one. Reading and
+    /// writing a field use the same one.
+    /// 🔸 An occurrence of the same table without a relationship stands for
+    /// `record` itself.
+    pub fn field_record(&self, from: u32, record: usize, to: u32) -> Option<usize> {
+        let table = |o| self.table_of(o).map(|t| t.id);
+        if from == to || (table(from) == table(to) && !self.is_related(from, to)) {
+            return Some(record);
+        }
+        let v = self.related(from, record, to);
+        self.windows.portal_row_in(to, &v)
+    }
+
+    /// Keeps the related records `rows` a portal shows, in its order: its
+    /// filter when it is on, its sort.
+    pub fn filter_portal(&self, o: &fmp12::layouts::LayoutObject, to: u32, rows: &mut Vec<usize>) {
+        let Some(t) = self.table_of(to).map(|t| t.id) else {
+            return;
+        };
+        if o.portal_flags & fmp12::layouts::portal_flags::FILTER != 0
+            && let Some(f) = &o.portal_filter
+        {
+            match self.calc_source(f, to) {
+                Ok(src) => rows.retain(|&r| self.eval_source(&src, t, to, Some(r)).truth()),
+                // Not readable: `?` for each, which is no.
+                Err(_) => rows.retain(|_| Value::text("?").truth()),
+            }
+        }
+        if !o.portal_sort.is_empty() {
+            let keys: Vec<(u32, Order)> = o
+                .portal_sort
+                .iter()
+                .map(|k| {
+                    let o = if k.descending {
+                        Order::Descending
+                    } else {
+                        Order::Ascending
+                    };
+                    (k.field, o)
+                })
+                .collect();
+            sort(self, t, rows, &keys);
+        }
     }
 
     /// Whether a relationship path leads from occurrence `from` to `to`.
@@ -2826,7 +3090,7 @@ impl Database {
         if sources.is_empty() {
             return Vec::new();
         }
-        // From many records, the keys of an « = » in order: a candidate is
+        // From many records, also the keys of an « = » in order: a candidate is
         // looked up, not compared with each. Only keys that compare alike.
         let equal = |p: &fmp12::graph::Predicate| p.op == fmp12::graph::JoinOp::Equal && !always(p);
         let k = rel.predicates.iter().position(equal);
@@ -2842,7 +3106,18 @@ impl Database {
             keys.sort_by(|a, b| calc::eval::compare(&a.0, &b.0));
             Some((k, text, keys))
         });
-        (0..tb.records.len())
+        // A first `=` match field picks the candidates through its index.
+        let proposed = rel
+            .predicates
+            .iter()
+            .position(|p| p.op == fmp12::graph::JoinOp::Equal && !always(p))
+            .and_then(|k| {
+                let f = fields(&rel.predicates[k]).1;
+                self.proposed(tb, f, sources.iter().map(|v| &v[k]))
+            });
+        proposed
+            .unwrap_or_else(|| (0..tb.records.len()).collect())
+            .into_iter()
             .filter(|&j| {
                 // The other side's values once per candidate.
                 let mut theirs: Vec<Option<Value>> = vec![None; rel.predicates.len()];
@@ -2886,35 +3161,6 @@ impl Database {
     }
 }
 
-/// Whether a predicate `left op right` holds, as FileMaker matches
-/// relationships: an empty value matches nothing, except through ×. A
-/// value of several lines is a multi-key: each line is a key (as the
-/// field's index has it), and the predicate holds when one line of the
-/// left holds with one line of the right (each predicate on its own: the
-/// "type-ahead" range `low¶high ≥ x` and `low¶high ≤ x`).
-fn joins(op: fmp12::graph::JoinOp, left: &Value, right: &Value) -> bool {
-    if op == fmp12::graph::JoinOp::Cartesian {
-        return true;
-    }
-    let rights = key_lines(right);
-    key_lines(left)
-        .iter()
-        .any(|l| rights.iter().any(|r| joins_key(op, l, r)))
-}
-
-/// The keys of a field value: its lines, or itself.
-fn key_lines(v: &Value) -> Vec<Value> {
-    let t = v.to_text();
-    if t.contains(['\r', '\n']) {
-        t.split(['\r', '\n'])
-            .filter(|l| !l.is_empty())
-            .map(Value::text)
-            .collect()
-    } else {
-        vec![v.clone()]
-    }
-}
-
 fn textual(v: &Value) -> bool {
     matches!(
         v.plain_ref(),
@@ -2924,25 +3170,6 @@ fn textual(v: &Value) -> bool {
 
 fn numeric(v: &Value) -> bool {
     matches!(v.plain_ref(), Value::Number(_))
-}
-
-fn joins_key(op: fmp12::graph::JoinOp, left: &Value, right: &Value) -> bool {
-    use fmp12::graph::JoinOp as J;
-    use std::cmp::Ordering as O;
-    if left.is_empty() || right.is_empty() {
-        return false;
-    }
-    let c = calc::eval::compare(left, right);
-    match op {
-        J::Equal => c == O::Equal,
-        J::NotEqual => c != O::Equal,
-        J::Less => c == O::Less,
-        J::LessOrEqual => c != O::Greater,
-        J::Greater => c == O::Greater,
-        J::GreaterOrEqual => c != O::Less,
-        J::Cartesian => true,
-        J::Unknown(_) => false,
-    }
 }
 
 /// Converts text stored in a file with the given formats to a typed value:
@@ -3327,13 +3554,11 @@ impl RecordContext<'_, '_> {
                 sort: &[],
             })
         };
-        let row = self.db.windows.portal_row.filter(|&(to, r)| {
-            !own && records.contains(&r)
-                && table
-                    .and_then(|n| self.db.to_named(n))
-                    .is_some_and(|x| x.id == to)
-        });
-        let pick = row.map(|p| p.1).or(records.first().copied());
+        let to = table.filter(|_| !own).and_then(|n| self.db.to_named(n));
+        let pick = match to {
+            Some(to) => self.db.windows.portal_row_in(to.id, &records),
+            None => records.first().copied(),
+        };
         let Some(r) = pick.as_ref() else {
             return Ok(Value::empty());
         };
@@ -3470,6 +3695,34 @@ impl calc::Context for RecordContext<'_, '_> {
             }))
     }
 
+    /// CAL-17 §2.9, LK11, LK15: with no related record, the first record
+    /// (in creation order) with the nearest key below or above this
+    /// record's; 401 when there is none.
+    /// 🔸 Several criteria, another operator and a longer path are not
+    /// specified: unavailable.
+    fn lookup_next(
+        &mut self,
+        table: Option<&str>,
+        name: &str,
+        higher: bool,
+    ) -> Result<Value, calc::EvalError> {
+        let db = self.db;
+        let to = table.and_then(|n| db.to_named(n)).map_or(0, |t| t.id);
+        let hops = db.path(self.to, to).unwrap_or_default();
+        let one = |&(_, _, i): &(u32, u32, usize)| match &db.relationships[i].predicates[..] {
+            [p] => p.op == fmp12::graph::JoinOp::Equal,
+            _ => false,
+        };
+        if hops.len() != 1 || !hops.iter().all(one) {
+            return Err(calc::eval::unavailable("LookupNext"));
+        }
+        let (t, _, f, _) = self.resolve(table, name)?;
+        match db.nearest(&hops, self.record, !higher) {
+            Some(r) => Ok(db.value(t, r, f.id)),
+            None => Err(calc::EvalError::new(401, "no lower or higher key")),
+        }
+    }
+
     /// The summary of the found set (break field = summary field), or of
     /// the record's group when the found set is sorted by the break field;
     /// empty otherwise, as in FileMaker.
@@ -3516,12 +3769,20 @@ impl calc::Context for RecordContext<'_, '_> {
             .ok_or_else(|| calc::eval::unavailable("Self"))
     }
 
-    fn record_ids(&mut self, _table: Option<&str>) -> Result<Vec<u64>, calc::EvalError> {
-        let Some(t) = self.db.table(self.table) else {
+    /// The found set's record IDs, or the related records' of another
+    /// occurrence (CAL-21 v1.1.2 §2.3, R01).
+    fn record_ids(&mut self, table: Option<&str>) -> Result<Vec<u64>, calc::EvalError> {
+        let related = table
+            .filter(|t| self.is_related(t))
+            .and_then(|t| self.db.to_named(t));
+        let (table, records) = match related {
+            Some(to) => (to.base_table, self.db.related(self.to, self.record, to.id)),
+            None => (self.table, self.found_records().to_vec()),
+        };
+        let Some(t) = self.db.table(table) else {
             return Ok(Vec::new());
         };
-        Ok(self
-            .found_records()
+        Ok(records
             .iter()
             .filter_map(|r| t.records.get(*r).map(|r| r.id as u64))
             .collect())
@@ -3669,6 +3930,8 @@ pub enum Order {
 struct ValueListView<'a> {
     db: &'a Database,
     record: Option<(u32, usize)>,
+    /// Only the values the account may see.
+    shown: bool,
 }
 
 impl fmstore::valuelists::ValueListFile for ValueListView<'_> {
@@ -3761,7 +4024,11 @@ impl fmstore::valuelists::ValueListFile for ValueListView<'_> {
         let Some(t) = self.db.table_of(occurrence) else {
             return String::new();
         };
-        self.db.value(t.id, record as usize, field).to_text()
+        let r = record as usize;
+        if self.shown && !self.db.can_see(t.id, r, field) {
+            return String::new();
+        }
+        self.db.value(t.id, r, field).to_text()
     }
 
     fn related(&self, from: u32, occurrence: u32) -> Vec<fmstore::valuelists::RecordId> {
@@ -3908,6 +4175,7 @@ pub(crate) mod tests {
             external_lists: Default::default(),
             external: Default::default(),
             origin: None,
+            joins: Default::default(),
         }
     }
 
@@ -4046,11 +4314,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             typed(ts, "1/31/2024"),
-            Err(
-                "La valeur de cette rubrique doit être un horodatage valable compris entre 1 \
-                 et 4000 et inclure une heure correcte au format “12/25/2013 11:09:03 PM”."
-                    .into()
-            )
+            Err(Refusal::Timestamp("12/25/2013 11:09:03 PM".into()))
         );
         // V59: typed under the system's settings (French: D-M-Y, 24 hours).
         calc::functions::set_use_system_formats(true);
@@ -4074,19 +4338,11 @@ pub(crate) mod tests {
         calc::functions::set_use_system_formats(false);
         assert_eq!(
             db.entered_text(T, d, "6/12/2026"),
-            Err(
-                "La valeur de cette rubrique doit être une date valable comprise entre l'an 1 \
-                 et l'an 4000 au format “”."
-                    .into()
-            )
+            Err(Refusal::Date(String::new()))
         );
         assert_eq!(
             db.entered_text(T, ts, "1/31/2024 1:45 PM"),
-            Err(
-                "La valeur de cette rubrique doit être un horodatage valable compris entre 1 \
-                 et 4000 et inclure une heure correcte au format “ 11:09:03 PM”."
-                    .into()
-            )
+            Err(Refusal::Timestamp(" 11:09:03 PM".into()))
         );
         calc::functions::set_use_system_formats(true);
     }
@@ -4108,11 +4364,7 @@ pub(crate) mod tests {
         calc::functions::set_use_system_formats(true);
         assert_eq!(
             db.entered_text(T, ts, "31/01/2024"),
-            Err(
-                "La valeur de cette rubrique doit être un horodatage valable compris entre 1 \
-                 et 4000 et inclure une heure correcte au format “25/12/2013 23:09:03”."
-                    .into()
-            )
+            Err(Refusal::Timestamp("25/12/2013 23:09:03".into()))
         );
         // V65: out-of-range times kept as typed, read as durations; a
         // 3-digit year padded to four digits.

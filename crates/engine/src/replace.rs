@@ -162,7 +162,7 @@ fn hits_by(
 ) -> Vec<Hit> {
     let mut out = Vec::new();
     for (pos, &r) in records.iter().enumerate() {
-        for &f in fields {
+        for &f in fields.iter().filter(|&&f| db.can_see(table, r, f)) {
             for range in fr.matches(&text_of(db, table, r, f, shown)) {
                 out.push(Hit {
                     pos,
@@ -244,6 +244,9 @@ pub fn replace_hit(
     if db.foreign(table).is_some() {
         return false;
     }
+    if db.refuse_edit(table, r, &[hit.field]) {
+        return false;
+    }
     let text = stored(db, table, r, hit.field).to_string();
     if !fr.matches(&text).contains(&hit.range) {
         return false;
@@ -280,14 +283,14 @@ pub fn replace_all(
     let fields = searchable(db, table, fields);
     let mut n = 0;
     for &r in records {
-        let changes: Vec<(u32, String)> = fields
-            .iter()
-            .filter_map(|&f| {
-                let (new, k) = fr.replace_in(stored(db, table, r, f));
+        let mut changes: Vec<(u32, String)> = Vec::new();
+        for &f in &fields {
+            let (new, k) = fr.replace_in(stored(db, table, r, f));
+            if k > 0 && !db.refuse_edit(table, r, &[f]) {
                 n += k;
-                (k > 0).then_some((f, new))
-            })
-            .collect();
+                changes.push((f, new));
+            }
+        }
         if !changes.is_empty() {
             db.set_values(table, r, &changes);
         }
@@ -362,7 +365,12 @@ pub fn replace_field_contents(
         return Err(crate::DENIED_MESSAGE.into());
     }
     let global = f.def.global();
+    let mut n = 0;
     for (i, &r) in records.iter().enumerate() {
+        if db.refuse_edit(table, r, &[field]) {
+            continue;
+        }
+        n += 1;
         let v = match with {
             ReplaceWith::Value(s) => s.clone(),
             ReplaceWith::Serial {
@@ -395,6 +403,7 @@ pub fn replace_field_contents(
         increment,
         update_entry: true,
     } = with
+        && n > 0
         && let Some(f) = db
             .tables
             .iter_mut()
@@ -404,7 +413,7 @@ pub fn replace_field_contents(
     {
         f.def.serial_next = serial_add(initial, increment * records.len() as i64);
     }
-    Ok(records.len())
+    Ok(n)
 }
 
 #[cfg(test)]

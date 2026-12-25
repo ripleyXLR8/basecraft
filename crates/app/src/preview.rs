@@ -67,15 +67,16 @@ pub fn draw(
     page: usize,
 ) -> usize {
     let paper = paper(doc.page_setup, layout);
-    let pages = print::paginate(&doc.db, layout, found, sort, &paper);
-    let Some(p) = pages.get(page.min(pages.len().saturating_sub(1))) else {
-        ui.label("—");
-        return 0;
-    };
     let table = doc
         .db
         .table_of((layout.table_occurrence & 0xFFF) as u32)
         .map_or(0, |t| t.id);
+    let shown = doc.shown(table, found, sort);
+    let pages = shown.pages(&doc.db, layout, &paper);
+    let Some(p) = pages.get(page.min(pages.len().saturating_sub(1))) else {
+        ui.label("—");
+        return 0;
+    };
     let layout_to = (layout.table_occurrence & 0xFFF) as u32;
     // The page's printed number (PRN-01 v1.3: restarted by « N° de page
     // initial… ») for `{{NuméroPage}}`; PageCount only while printing.
@@ -207,7 +208,7 @@ pub fn draw(
             }),
             |o| {
                 o.field
-                    .map(|f| print::field_text(&doc.db, layout, found, sort, band, f))
+                    .map(|f| print::field_text(&doc.db, layout, found, sort, band, f, &shown.sums))
             },
             |o, s| {
                 let lk = layout
@@ -256,9 +257,15 @@ pub fn draw(
                 }?;
                 Some((tbl, rec, field as u32))
             });
+            // As Browse mode: <No Access> for what the account cannot see.
+            let unseen = match (at, o.field) {
+                (Some((t, r, f)), _) => !doc.db.can_see(t, r, f),
+                (None, Some(f)) => print::no_access(&doc.db, layout_to, f, band.record),
+                _ => false,
+            };
             let value = at.map(|(t, r, f)| doc.db.value(t, r, f));
             let cond_look;
-            let lk = if o.conditions.is_empty() {
+            let lk = if o.conditions.is_empty() || unseen {
                 lk
             } else {
                 let v = value
@@ -275,10 +282,15 @@ pub fn draw(
             if let Some(p) = o.picture.and_then(|id| doc.db.pictures.get(&id)) {
                 crate::container::picture(ui.ctx(), &painter, r, p.data());
             }
+            if unseen {
+                let ink = lk.paint_text_ink(&painter, r, engine::NO_ACCESS_TEXT);
+                ink_node(ui, ink, engine::NO_ACCESS_TEXT, lk);
+                continue;
+            }
             // LAY-08 v1.2 §2.7: a checkbox or radio set draws its items.
             if let (3 | 4, Some(vl), Some(v)) = (o.display, o.value_list, value.as_ref()) {
-                let values = doc.db.value_list_values(vl);
-                crate::controls::paint_set(&painter, lk, r, o.display, &values, &v.to_text());
+                let values = doc.list_items(vl);
+                crate::controls::paint_set(&painter, lk, r, o.display, &values.0, &v.to_text());
                 continue;
             }
             if let Some(u) = o.url.as_ref() {
@@ -355,6 +367,7 @@ pub fn draw(
                         sort,
                         band,
                         o.field.unwrap_or_default(),
+                        &shown.sums,
                     ),
                     (Some(tid), Some(r)) => doc.db.value(tid, r, field as u32).to_text(),
                     _ => String::new(),

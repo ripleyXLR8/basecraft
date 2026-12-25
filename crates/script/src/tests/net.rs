@@ -805,7 +805,7 @@ fn save_records_as_jsonl() {
             "People::Age",
         ],
     );
-    h.h.win.found = vec![2, 0];
+    h.h.win.found = vec![2, 0].into();
     assert_eq!(run(&mut e, &mut h, s), 0);
     let out = std::fs::read_to_string(dir.join("ft.jsonl")).unwrap();
     assert_eq!(
@@ -1214,4 +1214,109 @@ fn data_api_scr25_vectors() {
         out.starts_with(r#"{"response":{"recordId":"7","modId":"0"},"#),
         "{out}"
     );
+}
+
+/// SEC-02 §2.4, §2.5 through the Data API step: each action refused gives
+/// 200 (201 for a field) and changes nothing; an unseen field reads empty.
+/// Delete Portal Row, with the same portal, is refused too.
+#[test]
+fn data_api_keeps_to_the_privileges() {
+    use super::privileges::access;
+    use fmp12::security::{NO_ACCESS, TableAccess};
+    let mut h = data_host("api-privileges");
+    let mut e = Engine::new(Vec::new());
+    h.h.db.access = access(|_| {});
+    let before = format!("{:?}", h.h.db.tables);
+    for req in [
+        r#"{"action":"delete","layouts":"People","recordId":"1"}"#,
+        r#"{"action":"create","layouts":"People","fieldData":{"Name":"x"}}"#,
+        r#"{"action":"duplicate","layouts":"People","recordId":"1"}"#,
+        r#"{"action":"update","layouts":"People","recordId":"1","fieldData":{"Name":"x"}}"#,
+    ] {
+        let (code, j) = api(&mut e, &mut h, req);
+        assert_eq!(
+            (code, &j["messages"][0]["code"]),
+            (200, &"200".into()),
+            "{req}"
+        );
+    }
+    h.h.win.portal_row = 1;
+    h.h.win.portal_record = Some(PortalRecord {
+        to: 131,
+        record: 1,
+        portal: 3,
+        layout: h.h.win.layout,
+        parent: 0,
+    });
+    let row = step(
+        crate::steps::sid::DELETE_PORTAL_ROW,
+        StepParams::Records {
+            dialog: false,
+            count: None,
+        },
+    );
+    let mut raw = raw_step(row.id, T, NAME, &[], 0x80);
+    raw.raw[6..20].fill(0);
+    assert_eq!(run(&mut e, &mut h, raw.clone()), 200);
+    assert_eq!(format!("{:?}", h.h.db.tables), before);
+
+    // A field the account cannot see or set; the record made goes again.
+    h.h.db.access = access(|s| {
+        let mut t = TableAccess {
+            access: fmp12::security::RecordAccess::ALL,
+            ..Default::default()
+        };
+        t.fields.insert(NAME, NO_ACCESS);
+        s.tables.insert(T, t);
+    });
+    let (code, j) = api(&mut e, &mut h, r#"{"layouts":"People","limit":1}"#);
+    assert_eq!(
+        (code, &j["response"]["data"][0]["fieldData"]["Name"]),
+        (0, &"".into())
+    );
+    let req = r#"{"action":"create","layouts":"People","fieldData":{"Name":"x"}}"#;
+    assert_eq!(api(&mut e, &mut h, req).0, 201);
+    assert_eq!(h.h.db.tables[0].records.len(), 4);
+
+    // With every right the related records go with theirs (SCH-04 cascade).
+    h.h.db.access = Default::default();
+    h.h.db.relationships[0].raw = vec![fmp12::graph::RIGHT_DELETE];
+    let (code, _) = api(
+        &mut e,
+        &mut h,
+        r#"{"action":"delete","layouts":"People","recordId":"1"}"#,
+    );
+    assert_eq!((code, h.h.db.tables[1].records.len()), (0, 1));
+    assert_eq!(*h.h.win.found, [0, 1, 2]);
+}
+
+/// A delete that moves the records after it keeps the open one: Revert
+/// Record puts its own values back, not over the next record.
+#[test]
+fn open_record_follows_a_delete() {
+    let mut h = data_host("open-follows");
+    h.h.win.current = 2;
+    let mut e = Engine::new(Vec::new());
+    set_global(
+        &mut e,
+        "$$req",
+        r#"{"action":"delete","layouts":"People","recordId":"1"}"#,
+    );
+    e.scripts = vec![script(
+        1,
+        vec![
+            set_field(CITY, "\"Lyon\""),
+            st(DATA_API, 0x1000, 0, None, Some("$$out"), &["$$req"]),
+            super::steps::exit_c(&h.h, "Get ( RecordOpenState ) & People::Name"),
+        ],
+    )];
+    let o = e.perform(&mut h, 1, None);
+    assert_eq!(o.result.to_text(), "2Cid", "{}", g(&e, "$$out"));
+    e.scripts[0].steps = vec![plain(id::REVERT_RECORD)];
+    assert_eq!(e.perform(&mut h, 1, None).last_error, 0);
+    let cities: Vec<_> = (h.h.db.tables[0].records.iter())
+        .map(|r| (&*r.values[&NAME], &*r.values[&CITY]))
+        .collect();
+    assert_eq!(cities, [("Bob", "Oslo"), ("Cid", "Rome"), ("Dee", "Paris")]);
+    assert_eq!((&h.h.win.found[..], h.h.win.current), (&[0, 1, 2][..], 1));
 }

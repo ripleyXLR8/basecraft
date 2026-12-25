@@ -181,7 +181,17 @@ fn fields_and_variables() {
         ("Name", "William Smith"),
         ("name", "William Smith"),
         ("Amount[3]", "20"),
-        ("Amount[9]", ""),
+        // CAL-16 §2.5, X01: beyond the last repetition.
+        ("Amount[9]", "?"),
+        ("GetRepetition ( Amount ; 9 )", "?"),
+        // CAL-17 §2.7, GF03–GF14: the text names a field, not a formula.
+        ("GetField ( \"Amount[3]\" )", "20"),
+        ("GetField ( \" name \" )", "William Smith"),
+        ("GetField ( \"Lines::Price\" )", "1.5"),
+        ("GetField ( \"\" ) & \"|\"", "|"),
+        ("GetField ( \"nope\" ) & \"|\"", "?"),
+        ("GetField ( \"Bold\" ) & \"|\"", "?"),
+        ("GetField ( \"Get(RecordID)\" ) & \"|\"", "?"),
         ("GetRepetition ( Amount ; 4 )", "30"),
         ("Lines::Price", "1.5"),
         ("Sum ( Amount )", "60"),
@@ -746,7 +756,7 @@ fn errors_never_panic() {
         let _ = evaluate(name, &mut ctx());
     }
     assert_eq!(eval("ExecuteSQL ( \"x\" ; \"\" ; \"\" )"), "?");
-    assert_eq!(error_code("Self"), code::UNAVAILABLE);
+    assert_eq!(error_code("Self"), code::NOT_SUPPORTED);
     // CAL-16 §2.1 v1.1: one argument that is not a field.
     for src in ["Last ( 5 )", "Extend ( 5 )", "GetRepetition ( 5 ; 1 )"] {
         assert_eq!(error_code(src), code::FIELD_ALONE_NEEDED, "{src}");
@@ -1004,4 +1014,64 @@ fn addon_and_owner_info_not_found() {
             "{\r\t\"APIVers\" : 1,\r\t\"Object\" : \r\t{\r\t\t\"Index\" : 4294967295,\r\t\t\"Name\" : \"\",\r\t\t\"Owners\" : \r\t\t{\r\t\t\t\"Layout\" : \r\t\t\t{\r\t\t\t\t\"Name\" : \"\",\r\t\t\t\t\"UUID\" : \"\"\r\t\t\t}\r\t\t}\r\t}\r}",
         ),
     ]);
+}
+
+/// No JSON text or path exhausts the stack or the memory: `?` past the
+/// caps (BaseCraft's own; CAL-18 gives none).
+#[test]
+fn json_is_bounded() {
+    for open in ["[", "{\"a\":"] {
+        let mut c = ctx();
+        let deep = Value::text(open.repeat(300_000));
+        c.vars.insert(("$deep".into(), 1), deep);
+        let got = eval_text("JSONGetElement ( $deep ; \"[0]\" )", &mut c);
+        assert!(
+            got.starts_with('?') && got.contains("too deeply"),
+            "{got:.80}"
+        );
+    }
+    let mut c = ctx();
+    let path = Value::text(vec!["a"; 100_000].join("."));
+    c.vars.insert(("$path".into(), 1), path);
+    let got = eval_text("JSONSetElement ( \"\" ; $path ; 1 ; JSONNumber )", &mut c);
+    assert!(got.starts_with('?'), "{got:.80}");
+    // The bound is the path's, not each index's.
+    let path = Value::text("[600000]".repeat(2));
+    c.vars.insert(("$path".into(), 1), path);
+    let set = "Left ( JSONSetElement ( \"[]\" ; $path ; 1 ; JSONNumber ) ; 1 )";
+    assert_eq!(eval_text(set, &mut c), "?");
+    check(&[
+        (
+            "Left ( JSONSetElement ( \"[]\" ; \"[9999999999]\" ; 1 ; JSONNumber ) ; 1 )",
+            "?",
+        ),
+        (
+            "JSONSetElement ( \"[]\" ; \"[2]\" ; 1 ; JSONNumber )",
+            "[null,null,1]",
+        ),
+    ]);
+}
+
+/// Integers written `1.0E+9` as text are still integers.
+#[test]
+fn round_integers_from_a_billion() {
+    check(&[
+        ("Combination ( 1000000000 ; 2 )", "499999999500000000"),
+        ("Right ( \"abc\" ; 10000000000 )", "abc"),
+        (
+            "JSONSetElement ( \"\" ; \"a\" ; 1000000000 ; JSONNumber )",
+            "{\"a\":1000000000}",
+        ),
+        ("Date ( 1 ; 1 ; 2020 ) + 0 * 1000000000", "1/1/2020"),
+        ("Mod ( 1000000001 ; 1000000000 )", "1"),
+    ]);
+}
+
+/// JSONParsedState survives cal01's text values, in a loop too.
+#[test]
+fn json_state_in_a_loop() {
+    check(&[(
+        "While ( [ i = 0 ; j = \"[]\" ] ; i < 300 ; [ j = JSONSetElement ( j ; \"[+]\" ; i ; JSONNumber ) ; i = i + 1 ] ; JSONParsedState ( j ) & \"|\" & Length ( j ) )",
+        "4|1091",
+    )]);
 }

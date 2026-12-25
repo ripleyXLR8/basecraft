@@ -21,7 +21,7 @@ fn calc(app: &App, src: &str) -> fmp12::scripts::Calc {
 }
 
 /// Script `id`: `$$<var>` = `value`, then Exit Script [ `result` ].
-fn script(app: &mut App, sid: u32, var: &str, value: &str, result: Option<&str>) {
+pub(crate) fn script(app: &mut App, sid: u32, var: &str, value: &str, result: Option<&str>) {
     let mut set = Step::new(id::SET_VARIABLE);
     set.params = StepParams::SetVariable {
         name: format!("$${var}"),
@@ -44,7 +44,7 @@ fn script(app: &mut App, sid: u32, var: &str, value: &str, result: Option<&str>)
     });
 }
 
-fn trigger(event: u16, script: u32) -> Trigger {
+pub(crate) fn trigger(event: u16, script: u32) -> Trigger {
     Trigger {
         event,
         script,
@@ -57,7 +57,7 @@ fn layout_id(app: &App) -> u32 {
     app.doc.as_ref().unwrap().layouts[app.layout].id
 }
 
-fn on_object(app: &mut App, object: u64, t: Trigger) {
+pub(crate) fn on_object(app: &mut App, object: u64, t: Trigger) {
     let l = layout_id(app);
     let d = app.doc.as_mut().unwrap();
     d.triggers.objects.entry((l, object)).or_default().push(t);

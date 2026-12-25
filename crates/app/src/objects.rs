@@ -33,6 +33,20 @@ pub fn focus_id() -> egui::Id {
     egui::Id::NULL.with("basecraft_tab_focus")
 }
 
+/// With [`focus_id`], the record of the portal row the field is in: Tab
+/// stays in its row. Without it, the first instance takes the focus.
+pub fn focus_row_id() -> egui::Id {
+    egui::Id::NULL.with("basecraft_tab_focus_row")
+}
+
+/// Field `o` takes (or loses) the focus asked for with [`focus_id`].
+pub fn focus_taken(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<u64>(focus_id());
+        d.remove::<usize>(focus_row_id());
+    });
+}
+
 /// A match to select (APP-12 §2.3): (field object, record index, char
 /// range start, end), read by the field editor, which takes the keyboard.
 pub fn select_id() -> egui::Id {
@@ -185,7 +199,8 @@ pub fn object_value(
 ) -> calc::Value {
     match (o.field, owner) {
         (Some((_, f, rep)), Some((t, Some(r)))) => {
-            doc.db.value_rep(t, r, f as u32, rep.max(1) as u32)
+            let v = doc.db.shown_value(t, r, f as u32, rep.max(1) as u32, None);
+            v.unwrap_or_else(calc::Value::empty)
         }
         _ => calc::Value::text(o.text.clone().unwrap_or_default()),
     }
@@ -512,18 +527,20 @@ pub fn segment_highlight(painter: &egui::Painter, l: &Layout, o: &LayoutObject, 
 }
 
 /// Tab / Shift+Tab: the next (previous) field of the tab order after the
-/// focused one, to focus this frame, skipping a field whose hide
-/// calculation is true (LAY-06 §2.2, `fmstore::runtime::Runtime::user_tab`).
+/// focused one, to focus this frame, skipping a field `hidden` (its hide
+/// calculation true, LAY-06 §2.2) or that cannot be entered, as
+/// `fmstore::runtime::Runtime::user_tab` does.
 /// LAY-02 v1.13 §2.11: only with the focused field's *Tabulation*; its
 /// *Retour* moves on with Return too, while it has the keyboard focus.
 /// egui has one Enter key: the keypad's *Entrée* (`FO_NEXT_ENTER`) is not
 /// told apart, so that option has no effect here.
+/// Whether a field was given the focus.
 pub fn tab_navigation(
     ui: &egui::Ui,
     l: &Layout,
     st: &mut State,
     hidden: impl Fn(&LayoutObject) -> bool,
-) {
+) -> bool {
     use fmp12::layouts::field_flags as ff;
     let (tab, ret, back) = ui.input(|i| {
         (
@@ -541,7 +558,7 @@ pub fn tab_navigation(
         tab && flags(c) & ff::FO_NEXT_TAB != 0
             || ret && flags(c) & ff::FO_NEXT_RETURN != 0 && editing()
     }) else {
-        return;
+        return false;
     };
     // The editors drawn after this would take Return as their own.
     if ret {
@@ -557,7 +574,7 @@ pub fn tab_navigation(
         })
         .collect();
     let Some(i) = order.iter().position(|x| *x == cur) else {
-        return;
+        return false;
     };
     let n = order.len();
     let next = if back {
@@ -565,11 +582,30 @@ pub fn tab_navigation(
     } else {
         order[(i + 1) % n]
     };
-    ui.ctx().data_mut(|d| d.insert_temp(focus_id(), next));
+    // The next field of the same portal: in the same row.
+    let portal = |id| {
+        let mut o = by_id(l, id)?;
+        while o.kind != kind::PORTAL {
+            o = by_id(l, o.parent?)?;
+        }
+        Some(o.id)
+    };
+    let row = crate::toolbar::last_focus(ui.ctx())
+        .and_then(|f| f.record)
+        .filter(|_| portal(cur).is_some() && portal(cur) == portal(next))
+        .map(|r| r.1);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(focus_id(), next);
+        match row {
+            Some(r) => drop(d.insert_temp(focus_row_id(), r)),
+            None => drop(d.remove_temp::<usize>(focus_row_id())),
+        }
+    });
     // The tab order's, not egui's widget order: its own move to the
     // next widget (pending for the focused editor, drawn after) dropped.
     ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
     st.focus = Some(next);
+    true
 }
 
 #[cfg(test)]

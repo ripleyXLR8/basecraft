@@ -191,7 +191,10 @@ impl Doc {
                 records,
                 sort,
             });
-            let v = self.db.value_in(t.id, i, f.id, 1, fs);
+            let v = self
+                .db
+                .shown_value(t.id, i, f.id, 1, fs)
+                .unwrap_or_else(calc::Value::empty);
             fields.insert(f.name.clone(), value_json(&v));
         }
         json!({ "id": t.records[i].id, "fields": fields })
@@ -241,6 +244,11 @@ impl Doc {
     /// Save a Copy as XML (IO-07, `fmstore::xmlcopy`) to `out`; the open
     /// file is unchanged.
     fn save_xml(&mut self, out: &str) -> Res<Json> {
+        // IO-07 §2: files open with full access only.
+        if !self.db.full_access() {
+            let code = engine::PRIVILEGES;
+            return Err(format!("{} (error {code})", engine::DENIED_MESSAGE));
+        }
         let bytes = self.db.save(&self.file).map_err(|e| e.to_string())?;
         let file = self.file.replaced(bytes).map_err(|e| e.to_string())?;
         let name = std::path::Path::new(&self.path)

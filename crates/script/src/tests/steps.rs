@@ -79,7 +79,7 @@ fn rawf(id: u16, f: u32, calcs: &[Calc], options: u32) -> Step {
 }
 
 /// Puts the three fields on layout 1, named after them.
-fn with_fields(h: &mut TestHost) {
+pub(super) fn with_fields(h: &mut TestHost) {
     h.db.layouts[0].objects = [(NAME, "Name"), (AGE, "Age"), (CITY, "City")]
         .iter()
         .enumerate()
@@ -531,7 +531,7 @@ fn perform_find_related_field() {
         );
         let (_, o) = go(&mut h, vec![find]);
         assert_eq!(o.last_error, err, "{omit} {t}");
-        assert_eq!(h.win.found, want, "{omit} {t}");
+        assert_eq!(*h.win.found, want, "{omit} {t}");
     }
 }
 

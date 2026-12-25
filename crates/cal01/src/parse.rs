@@ -843,10 +843,13 @@ impl Parser<'_> {
                 }
                 let i = self.pos;
                 if self.is_sep() {
-                    if args.len() >= max && !bracketed && !deferred {
-                        return self.err(1202, i); // the extra separator
-                    }
+                    // The extra separator; with nothing after it (`Abs(1;)`)
+                    // there is no count to check later.
                     self.bump();
+                    let count_later = deferred && self.peek() != &Tok::RParen;
+                    if args.len() >= max && !bracketed && !count_later {
+                        return self.err(1202, i);
+                    }
                     // An empty last argument is accepted only as `Case`'s
                     // default result: `Case ( 1 ; 2 ; )` is 2, while
                     // `Case ( 1 ; )` and `Case ( 1 ; 2 ; 3 ; )` are 1204

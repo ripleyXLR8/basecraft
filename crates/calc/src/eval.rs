@@ -501,23 +501,32 @@ impl<'a> Evaluator<'a> {
                 None => self.ctx.field(None, name, 1),
             },
             Expr::Field { table, name, rep } => {
-                let rep = match rep {
-                    None => 1,
-                    Some(e) => to_index(&self.eval(e)?)?.max(0) as usize,
-                };
-                // `field[0]`, as `GetRepetition ( field ; 0 )` (CAL-16 §2.5).
-                if rep == 0 {
-                    return Err(EvalError::new(
-                        code::NUMBER_DOMAIN,
-                        "repetition 0 does not exist",
-                    ));
+                let table = table.as_deref();
+                match rep {
+                    None => self.ctx.field(table, name, 1),
+                    Some(e) => {
+                        let n = to_index(&self.eval(e)?)?;
+                        self.repetition(table, name, n)
+                    }
                 }
-                self.ctx.field(table.as_deref(), name, rep)
             }
             Expr::Call { name, args } => functions::call(self, name, args),
         };
         let loc = self.ctx.locale();
         r.map(|v| v.localized(loc))
+    }
+
+    /// `field[n]`, `GetRepetition ( field ; n )`: 0 or beyond the field's
+    /// repetitions is `?` (CAL-16 §2.5, X01; code unobserved).
+    pub fn repetition(&mut self, table: Option<&str>, name: &str, n: i64) -> R {
+        let max = self.ctx.repetitions(table, name);
+        match usize::try_from(n) {
+            Ok(n) if (1..=max).contains(&n) => self.ctx.field(table, name, n),
+            _ => Err(EvalError::new(
+                code::NUMBER_DOMAIN,
+                "this repetition does not exist",
+            )),
+        }
     }
 
     /// A bare name that is a Let name the bridge bound, or a constant.
@@ -556,7 +565,7 @@ fn base_letter(c: char) -> char {
 }
 
 /// Case- and accent-insensitive key ("Straße" = "STRASSE").
-fn base_key(s: &str) -> String {
+pub fn base_key(s: &str) -> String {
     s.chars()
         .flat_map(|c| match base_letter(c) {
             'ß' => vec!['s', 's'],

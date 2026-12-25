@@ -1232,7 +1232,7 @@ impl App {
                 "Layout Mode",
                 "Ctrl+L",
                 Mode::Layout,
-                doc && !self.phone,
+                doc && !self.phone && (layout || self.may_edit_layout(self.layout)),
             ),
             (
                 "Mode Prévisualisation",
@@ -2087,7 +2087,7 @@ impl App {
                 "Scripts…",
                 "Scripts…",
                 "Ctrl+Shift+S",
-                self.engine.is_some(),
+                self.may_edit_scripts(),
                 Act::Workspace,
             ),
             it(
@@ -2286,7 +2286,8 @@ impl App {
                 "Rétablir l'enregistrement…",
                 "Revert Record…",
                 "",
-                browse && (self.editing.is_some() || self.foreign_pending()),
+                browse
+                    && (self.editing.is_some() || self.created.is_some() || self.foreign_pending()),
                 Act::Revert,
             ),
         ]
@@ -2647,7 +2648,7 @@ impl App {
                 "Espace de travail de script…",
                 "Script Workspace…",
                 "Ctrl+Shift+S",
-                self.engine.is_some(),
+                self.may_edit_scripts(),
                 Act::Workspace,
             ),
             Sep,
@@ -2721,7 +2722,6 @@ impl App {
     }
 
     fn tools_menu(&self) -> Vec<Node> {
-        let doc = self.doc.is_some();
         let full = self.doc.as_ref().is_some_and(|d| d.db.full_access());
         let desktop = cfg!(not(target_arch = "wasm32"));
         vec![
@@ -2787,7 +2787,7 @@ impl App {
                 "Enregistrer une copie au format XML…",
                 "Save a Copy as XML…",
                 "",
-                doc,
+                full,
                 Act::SaveXml,
             ),
             // APP-15 §2.1: full-access files only.

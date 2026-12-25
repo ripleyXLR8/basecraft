@@ -616,7 +616,7 @@ impl Engine {
             ..opts
         };
         let found = if tid == table {
-            host.window().found.clone()
+            host.window().found.to_vec()
         } else {
             Vec::new()
         };
@@ -627,7 +627,7 @@ impl Engine {
             .map_err(|_| error::UNAVAILABLE)?;
         if tid == table {
             let w = host.window();
-            w.found = rep.found;
+            w.found = rep.found.into();
             w.current = 0;
             w.sorted = false;
             w.sort.clear();
@@ -712,16 +712,11 @@ impl Engine {
     ) -> Option<Result<Flow, u32>> {
         let path = self.paths(frame, s).into_iter().next()?;
         let f = s.inline_field()?;
-        let (table, to, rec) = Self::context(host);
+        let (t, r) = Self::field_record(host, f).ok()?;
         let db = host.db();
-        let t = db.table_of(f.to)?.id;
-        let rec = rec?;
-        let r = if t == table {
-            rec
-        } else {
-            *db.related(to, rec, f.to).first()?
-        };
-        let data = match db.value_rep(t, r, f.field, f.repetition.max(1) as u32) {
+        let rep = f.repetition.max(1) as u32;
+        let v = db.shown_value(t, r, f.field, rep, None);
+        let data = match v.unwrap_or_else(Value::empty) {
             Value::Container(c) if c.data.is_empty() && !c.path.is_empty() => {
                 // A reference: the first of its paths that reads.
                 let file = c.path.lines().find_map(|l| {

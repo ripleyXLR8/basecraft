@@ -328,7 +328,7 @@ fn n05_n06_report_and_script() {
     assert_eq!(h.state().mode(), Mode::Browse);
     let app = h.state();
     assert_eq!(app.view, View::List);
-    let sort: Vec<u32> = app.last_sort.iter().map(|k| k.0).collect();
+    let sort: Vec<u32> = app.current_sort().iter().map(|k| k.0).collect();
     assert_eq!(sort, [t_id, n_id]);
     let d = app.doc.as_ref().unwrap();
     let l = &d.layouts[app.layout];
@@ -368,7 +368,7 @@ fn n05_n06_report_and_script() {
     assert!(flow.iter().all(|e| e.0 == 2));
     // Preview: the same bands, page by page (PRN-01's pagination).
     let paper = crate::preview::paper(d.page_setup, l);
-    let pages = print::paginate(&d.db, l, &found, &app.last_sort, &paper);
+    let pages = print::paginate(&d.db, l, &found, app.current_sort(), &paper);
     let bands: Vec<(usize, Option<usize>)> = pages
         .iter()
         .flat_map(|p| p.bands.iter())

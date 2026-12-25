@@ -627,7 +627,7 @@ impl App {
             &print::Charts::new(),
             l.id,
             &found,
-            &self.last_sort,
+            self.current_sort(),
             &crate::preview::pdf_paper(c.setup.unwrap_or(d.page_setup), l),
             existing,
             &opts,
@@ -937,6 +937,14 @@ impl App {
 
     /// File › Save/Send Records As › Excel… or PDF…: asks where.
     pub(crate) fn save_records_as(&mut self, ctx: &egui::Context, excel: bool) {
+        // The set's « Autoriser l'exportation », and for a PDF 🔸 « Autoriser
+        // l'impression » (as the CLI's print-pdf); the steps check theirs.
+        if self.doc.as_ref().is_some_and(|d| match excel {
+            true => !d.db.can_export(),
+            false => !d.db.can_print(),
+        }) {
+            return self.deny();
+        }
         if !excel {
             return self.save_pdf(ctx, None, true, false);
         }

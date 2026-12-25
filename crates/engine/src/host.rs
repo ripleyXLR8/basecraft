@@ -132,7 +132,7 @@ impl Database {
                 .map(|v| cs::ValueList {
                     id: v.id as u64,
                     name: v.name.clone(),
-                    items: self.value_list_values(v.id),
+                    items: self.value_list_values_from(v.id, None),
                     source: match &v.source {
                         Source::Custom(_) => "Custom",
                         Source::Field {

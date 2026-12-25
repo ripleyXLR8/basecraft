@@ -88,15 +88,13 @@ impl App {
         if !self.commit() {
             return;
         }
-        let Some(t) = self.table() else { return };
-        let mut found = self.found(t).clone();
-        if let Some(d) = &self.doc {
-            engine::sort(&d.db, t, &mut found, &[(f, order)]);
-        }
-        self.last_sort = vec![(f, order)];
-        self.found.insert(t, found);
-        self.sorted.insert(t, true);
-        self.current.insert(t, 0);
+        let o = match order {
+            Order::Ascending => fmp12::scripts::SortOrder::Ascending,
+            Order::Descending => fmp12::scripts::SortOrder::Descending,
+        };
+        let kept = self.table().and_then(|t| self.kept_sorts.get(&t));
+        let keep = kept.is_some_and(|k| k.keep);
+        self.sort_records(vec![(f, o)], false, keep);
         self.views.sorted_by = Some((f, order));
     }
 
@@ -123,7 +121,8 @@ impl App {
             .iter()
             .map(|f| {
                 let num = f.data_type == fmp12::schema::DataType::Number;
-                (f.id, (f.name.clone(), f.calc.is_some(), num))
+                let read = f.calc.is_some() || f.kind == fmp12::schema::FieldKind::Summary;
+                (f.id, (f.name.clone(), read, num))
             })
             .collect();
         // The font and ink of a field's layout object (else the first
@@ -340,12 +339,16 @@ impl App {
             action = Some(Box::new(|a: &mut App| a.open_manage_database()));
         }
         // Rows.
-        let sort_keys: Vec<u32> = if sorted {
-            self.last_sort.iter().map(|(f, _)| *f).collect()
-        } else {
-            Vec::new()
-        };
+        let last_sort = self.current_sort().to_vec();
+        let sort_keys: Vec<u32> = last_sort.iter().map(|(f, _)| *f).collect();
         let Some(d) = self.doc.as_mut() else { return };
+        let shown = d.shown(t, found, &last_sort);
+        // Summary fields among the columns: worked out once.
+        let sums: Vec<u32> = (d.db.table(t).iter())
+            .flat_map(|x| &x.fields)
+            .filter(|f| f.kind == fmp12::schema::FieldKind::Summary)
+            .map(|f| f.id)
+            .collect();
         let mut clicked_row = None;
         let mut dirty = false;
         let row_w = MARGIN + total_w;
@@ -382,11 +385,36 @@ impl App {
                 .galley(at, g, rgb(0x282828));
             r
         };
-        for (i, &rec) in found.iter().enumerate() {
-            let (row, _) = ui.allocate_exact_size(egui::vec2(row_w, ROW), egui::Sense::hover());
-            if !ui.is_rect_visible(row) {
-                continue;
+        // The rows in sight, and the one whose cell has the focus (egui
+        // takes the focus from an editor not shown).
+        let (top, clip) = (ui.cursor().top(), ui.clip_rect());
+        let at = |y: f32| (((y - top) / ROW).floor().max(0.0) as usize).min(found.len());
+        let mut rows: Vec<usize> =
+            (at(clip.top())..(at(clip.bottom()) + 1).min(found.len())).collect();
+        let focus = ui.memory(|m| m.focused());
+        let entered = focus.and_then(|id| {
+            let cell = |rec: usize| {
+                cols.iter()
+                    .any(|f| ui.scope_id().with(("cell", rec, *f)) == id)
+            };
+            // The entered row is the current one, found without a search.
+            (found.get(cur).is_some_and(|r| cell(*r))).then_some(cur)
+        });
+        if let Some(i) = entered.filter(|i| !rows.contains(i)) {
+            rows.push(i);
+            rows.sort_unstable();
+        }
+        let mut next = 0;
+        let gap = |ui: &mut egui::Ui, n: usize| {
+            if n > 0 {
+                ui.allocate_exact_size(egui::vec2(row_w, ROW * n as f32), egui::Sense::hover());
             }
+        };
+        for i in rows {
+            let rec = found[i];
+            gap(ui, i - next);
+            next = i + 1;
+            let (row, _) = ui.allocate_exact_size(egui::vec2(row_w, ROW), egui::Sense::hover());
             let p = ui.painter();
             let margin = egui::Rect::from_min_size(row.min, egui::vec2(MARGIN, ROW));
             p.rect_filled(row, 0.0, rgb(0xF9F9F9));
@@ -410,6 +438,10 @@ impl App {
                 );
                 x += w;
                 let (name, is_calc, _) = names.get(&f).cloned().unwrap_or_default();
+                if !d.db.can_see(t, rec, f) {
+                    cell_text(ui, cell, engine::NO_ACCESS_TEXT, &name, f);
+                    continue;
+                }
                 if is_calc || !d.db.can_edit_field(t, rec, f) {
                     // As the window sees it: summaries over the found set.
                     let fs = engine::FoundSet {
@@ -417,7 +449,12 @@ impl App {
                         records: found,
                         sort: &sort_keys,
                     };
-                    let v = d.db.value_in(t, rec, f, 1, Some(fs)).to_text();
+                    let v = if sums.contains(&f) {
+                        shown.sums.at(&d.db, (t, f), rec, found, &sort_keys)
+                    } else {
+                        d.db.value_in(t, rec, f, 1, Some(fs))
+                    };
+                    let v = v.to_text();
                     cell_text(ui, cell, &v, &name, f);
                     continue;
                 }
@@ -434,9 +471,10 @@ impl App {
                         .map(|x| (x, d.db.locale.clone()));
                 let edit_id = ui.scope_id().with(("cell", rec, f));
                 let refusing = crate::refusing(ui, edit_id);
-                let Some(s) = d.db.table_mut(t, rec).and_then(|x| x.raw_mut(rec, f)) else {
+                let Some(s) = d.db.table_mut(t, rec).and_then(|x| x.raw_edit(rec, f)) else {
                     continue;
                 };
+                let was = s.clone();
                 let focused = ui.memory(|m| m.has_focus(edit_id));
                 let held = crate::system_edit(ui, edit_id, s, sys_loc.as_ref());
                 let (family, font, size) = field_look(Some(f));
@@ -464,6 +502,14 @@ impl App {
                         x.insert_temp(edit_id.with("before"), s.clone());
                     });
                 }
+                if *s != was
+                    && let Some(tb) = d.db.table_mut(t, rec)
+                {
+                    tb.changed();
+                }
+                if r.has_focus() {
+                    ui.data_mut(|x| x.insert_temp(crate::editing::cell_id(), edit_id));
+                }
                 if changed {
                     crate::typed(ui, t, &mut dirty);
                     d.db.touch(t, rec);
@@ -482,14 +528,18 @@ impl App {
                     Stroke::new(1.0, rgb(0xBABABA)),
                 );
                 x += w;
-                let v =
-                    d.db.related(layout_to, rec, *to)
-                        .first()
-                        .and_then(|r| Some(d.db.value(d.db.table_of(*to)?.id, *r, *f).to_text()))
-                        .unwrap_or_default();
+                let v = d
+                    .related(layout_to, rec, *to)
+                    .first()
+                    .and_then(|r| {
+                        let v = d.db.shown_value(d.db.table_of(*to)?.id, *r, *f, 1, None);
+                        Some(v.map_or(engine::NO_ACCESS_TEXT.into(), |v| v.to_text()))
+                    })
+                    .unwrap_or_default();
                 cell_text(ui, cell, &v, name, *f);
             }
         }
+        gap(ui, found.len() - next);
         chrome::region(
             ui,
             egui::Rect::from_min_max(
@@ -530,19 +580,22 @@ impl App {
             for (k, f) in totals {
                 let x = row.left() + MARGIN + widths[..k].iter().sum::<f32>();
                 let num = names.get(&f).is_some_and(|n| n.2);
-                let text = if num {
-                    let sum: f64 = found
-                        .iter()
-                        .filter_map(|r| d.db.value(t, *r, f).to_text().trim().parse::<f64>().ok())
-                        .sum();
-                    format!("{} {sum}", tv("Total"))
-                } else {
-                    let n = found
-                        .iter()
-                        .filter(|r| !d.db.value(t, **r, f).to_text().is_empty())
-                        .count();
-                    format!("{} {n}", tv("Count"))
-                };
+                let known = shown.totals.borrow().get(&f).cloned();
+                let total = known.unwrap_or_else(|| {
+                    // Only the values the account may see count.
+                    let seen = |r: &usize| d.db.shown_value(t, *r, f, 1, None);
+                    let texts = found.iter().filter_map(seen).map(|v| v.to_text());
+                    let total = if num {
+                        let sum: f64 = texts.filter_map(|s| s.trim().parse::<f64>().ok()).sum();
+                        sum.to_string()
+                    } else {
+                        texts.filter(|s| !s.is_empty()).count().to_string()
+                    };
+                    shown.totals.borrow_mut().insert(f, total.clone());
+                    total
+                });
+                let what = tv(if num { "Total" } else { "Count" });
+                let text = format!("{what} {total}");
                 let cell = egui::Rect::from_min_size(
                     egui::pos2(x + 4.0, row.top()),
                     egui::vec2(widths[k] - 4.0, ROW),

@@ -175,7 +175,8 @@ pub struct Extras {
     req_was: Option<(usize, crate::FindRequest)>,
     tabs: BTreeMap<u64, u64>,
     page: usize,
-    last_sort: Vec<(u32, engine::Order)>,
+    last_sort: BTreeMap<u32, Vec<(u32, engine::Order)>>,
+    kept_sorts: BTreeMap<u32, crate::browse::Kept>,
 }
 
 /// The windows of one open file.
@@ -333,6 +334,18 @@ impl App {
         }
     }
 
+    /// The front window's sorts stay with it when a script's New Window
+    /// (a copy of it) takes its place.
+    pub(crate) fn leave_sorts(&mut self) {
+        let mut open = self.engine.iter().flat_map(|e| &e.windows);
+        if !open.any(|w| w.id == self.win.id) {
+            return;
+        }
+        let x = self.wins.extras.entry(self.front_name()).or_default();
+        x.last_sort.clone_from(&self.last_sort);
+        x.kept_sorts.clone_from(&self.kept_sorts);
+    }
+
     fn swap_extras(&mut self, x: &mut Extras) {
         use std::mem::swap;
         swap(&mut self.found, &mut x.found);
@@ -347,6 +360,7 @@ impl App {
         swap(&mut self.tabs, &mut x.tabs);
         swap(&mut self.page, &mut x.page);
         swap(&mut self.last_sort, &mut x.last_sort);
+        swap(&mut self.kept_sorts, &mut x.kept_sorts);
     }
 
     /// Exchanges the front window with background window `i`. Twice with
@@ -439,6 +453,7 @@ impl App {
         self.tabs.clone_from(&x.tabs);
         self.page = x.page;
         self.last_sort.clone_from(&x.last_sort);
+        self.kept_sorts.clone_from(&x.kept_sorts);
         self.designer = Some(fresh);
         self.wins.extras.insert(front.name, x);
         // APP-13 v1.2 §2.5: it opens maximised, as the first window.

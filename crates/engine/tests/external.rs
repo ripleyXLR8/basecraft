@@ -337,6 +337,43 @@ fn column(db: &Database, field: &str) -> Vec<String> {
     t.records.iter().map(v).collect()
 }
 
+/// Several records of the other file go in one call, each once, whatever
+/// moves meanwhile; the relationship's index and the data's stamp follow
+/// that file's changes.
+#[test]
+fn many_deletions_and_the_index_follow_the_other_file() {
+    let o = orders();
+    let mut x = writable(&o, Database::load(&o).unwrap());
+    let (ext, cust) = (x.ext, field(&x, x.ext, "Cust"));
+    let rows = |x: &Two| {
+        x.db.related(x.here, 0, x.to);
+        x.db.related(x.here, 0, x.to)
+    };
+    assert_eq!(rows(&x), [0, 2, 3]);
+    let before = x.db.data_stamp();
+    x.db.set_values(ext, 1, &[(cust, "1".into())]);
+    assert_ne!(x.db.data_stamp(), before);
+    assert_eq!(rows(&x), [0, 1, 2, 3]);
+    x.db.revert_foreign();
+    assert_eq!(rows(&x), [0, 2, 3]);
+    let ids = |x: &Two| -> Vec<u32> {
+        let t = x.db.table(ext).unwrap();
+        t.records.iter().map(|r| r.id).collect()
+    };
+    let was = ids(&x);
+    let gone = x.db.delete_records(ext, &[2, 0, 2, 9]);
+    assert_eq!(gone, [(ext, was[2]), (ext, was[0])]);
+    assert_eq!(ids(&x), [was[1], was[3]]);
+    assert_eq!(rows(&x), [1]);
+    x.db.revert_foreign();
+    assert_eq!(ids(&x), was);
+    // Nor any where that file is only read.
+    let mut x = related(&o);
+    assert!(x.db.delete_records(ext, &[0, 1]).is_empty());
+    assert_eq!(x.db.last_denied(), Some(engine::RECORD_DENIED));
+    assert_eq!(ids(&x), was);
+}
+
 /// Changes go to the other file alone, once committed; a revert drops
 /// them; this file's bytes never change.
 #[test]
@@ -460,6 +497,48 @@ fn the_other_files_privileges_refuse_changes() {
     db.set_values(x.ext, 0, &[(amount, "1".into())]);
     assert_eq!(db.last_denied(), None);
     assert!(db.foreign_pending());
+}
+
+/// A record the other file's account may delete but not view is refused
+/// here, and stays: a deletion refused leaves nothing pending.
+#[test]
+fn a_hidden_record_of_the_other_file_is_not_deleted() {
+    let o = orders();
+    let t = fmp12::schema::tables(&o).unwrap()[0].id;
+    let s = Security::load(&o).unwrap();
+    let admin = s.login("Admin", "").unwrap();
+    let mut new = s.clone();
+    let mut set = new.sets[1].clone();
+    let mut access = security::RecordAccess::ALL;
+    access.view = security::Level::No;
+    let ta = security::TableAccess {
+        access,
+        ..Default::default()
+    };
+    set.name = "Blind".into();
+    set.tables.insert(t, ta);
+    let sid = new.add_set(set);
+    new.add_account(security::Account::new("blind", "test123", sid));
+    let a = new.accounts.iter_mut().find(|a| a.name == "Admin").unwrap();
+    a.set_password("test123");
+    let o = o
+        .replaced(security::save(&o, &admin, &new).unwrap())
+        .unwrap();
+    let blind = Database::load_as(&o, "blind", "test123").unwrap();
+    // That file alone would let it go.
+    assert!(blind.can(Action::Delete, t, Some(0)));
+    let mut x = two(&o, Err(212));
+    let locale = x.db.locale.clone();
+    let view = Arc::new(blind.into_writable_external(x.other, &locale));
+    x.db.attach_external(&mut x.f, [(x.other, Ok(view))].into())
+        .unwrap();
+    let db = &mut x.db;
+    assert!(db.delete_record(x.ext, 0).is_empty());
+    assert_eq!(db.last_denied(), Some(engine::RECORD_DENIED));
+    assert!(!db.foreign_pending());
+    assert!(db.delete_records(x.ext, &[0, 1]).is_empty());
+    assert!(!db.foreign_pending());
+    assert_eq!(db.table(x.ext).unwrap().records.len(), 4);
 }
 
 /// The other file's auto-enter, calculations and validation apply, its

@@ -518,7 +518,7 @@ pub fn paginate_lines<T: Table + ?Sized>(
         };
         for s in order {
             let at = |g: &Range<usize>| if leading { g.start } else { g.end - 1 };
-            if let Some(n) = s.groups.iter().position(|g| at(g) == i) {
+            if let Ok(n) = s.groups.binary_search_by_key(&i, at) {
                 let placed = Placed::SubSummary {
                     field: s.field.to_string(),
                     record: r,

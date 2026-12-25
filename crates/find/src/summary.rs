@@ -323,9 +323,10 @@ fn values<T: Table + ?Sized>(
                     let Some(bs) = bases.get(c) else {
                         return v;
                     };
+                    // The groups are in order, apart from each other.
                     let base = bs
-                        .iter()
-                        .find(|(g, _)| g.start <= p.start && p.end <= g.end);
+                        .get(bs.partition_point(|(g, _)| g.end < p.end))
+                        .filter(|(g, _)| g.start <= p.start);
                     match (v, base) {
                         (Value::Number(x), Some((_, Value::Number(t)))) => div(&x, t),
                         _ => Value::Empty,

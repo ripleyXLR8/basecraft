@@ -977,6 +977,7 @@ fn date_entry_in_the_system_form_and_refusal() {
 #[test]
 fn table_view_refusal_alert() {
     let (app, t, [_, ts, _]) = dates_app();
+    i18n::set_french(Some(true));
     let mut h = harness_for(app);
     // The app's font: the alert's width follows its text (V76).
     crate::fonts::install_ui_font(&h.ctx);
@@ -1291,8 +1292,6 @@ fn records_menu_and_m8_dialogs() {
     h.run_steps(2);
     h.get_by_label(t("Don't import first record (contains field names)"))
         .click();
-    h.run_steps(2);
-    h.key_press(egui::Key::Escape);
     h.run_steps(2);
     h.get_by_label("Arrange by list").click();
     h.run_steps(2);
@@ -5421,4 +5420,264 @@ fn found_sets_across_layouts_and_windows() {
     app.select_window(&first);
     // Of Ada and the new record, the latter is found, and current.
     assert_eq!((&app.found[&ct], app.current[&ct]), (&vec![1], 0));
+}
+
+/// Makes `app`'s open file one of an account with a copy of [Read-Only
+/// Access] changed by `change`.
+pub(crate) fn restrict(app: &mut App, change: impl FnOnce(&mut fmp12::security::PrivilegeSet)) {
+    use fmp12::security::{Account, Security};
+    let blank = include_bytes!("../../fmp12/assets/blank.fmp12").to_vec();
+    let mut sec = Security::load(&fmp12::File::from_bytes(blank).unwrap()).unwrap();
+    let mut set = sec.sets[2].clone();
+    change(&mut set);
+    let id = sec.add_set(set);
+    sec.add_account(Account::new("v", "test123", id));
+    app.doc.as_mut().unwrap().db.access = engine::Access {
+        session: Some(sec.login("v", "test123").unwrap()),
+        ..Default::default()
+    };
+}
+
+/// SEC-02 §2.1, §2.2: an account that only views layouts and only runs
+/// scripts reaches neither Layout mode nor the Script Workspace, nor
+/// (IO-07 §2) the XML copy: the menu commands are off, and each action is
+/// refused with the privilege alert.
+#[test]
+fn layout_mode_and_workspace_need_modifiable() {
+    let (mut app, ..) = dates_app();
+    assert!(app.may_edit_layout(app.layout) && app.may_edit_scripts());
+    restrict(&mut app, |_| {});
+    let mut h = harness_for(app);
+    h.run_steps(2);
+    for f in [
+        (|a: &mut App| a.enter_layout()) as fn(&mut App),
+        |a| a.open_workspace(),
+        |a| a.save_xml(),
+    ] {
+        f(h.state_mut());
+        h.run_steps(3);
+        assert!(h.state().mode() == Mode::Browse && !h.state().workspace.open);
+        h.get_by_label(security_ui::denied());
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+        assert!(h.query_by_label(security_ui::denied()).is_none());
+    }
+}
+
+/// SEC-02 §2.5: Browse, Preview and Table view draw `<No Access>`, not the
+/// value of a field the account cannot see.
+#[test]
+fn unseen_values_are_drawn_nowhere() {
+    use fmp12::security::{NO_ACCESS, RecordAccess, TableAccess};
+    let (mut app, t, [_, ts, _]) = dates_app();
+    restrict(&mut app, |s| {
+        let mut a = TableAccess {
+            access: RecordAccess::ALL,
+            ..Default::default()
+        };
+        a.fields.insert(ts, NO_ACCESS);
+        s.tables.insert(t, a);
+    });
+    let mut h = harness_for(app);
+    let check = |h: &Harness<'_, App>, what: &str| {
+        let shown = crate::lay02_tests::painted(h);
+        let has = |s: &str| shown.iter().any(|x| x.contains(s));
+        assert!(
+            !has("10:00") && has(engine::NO_ACCESS_TEXT),
+            "{what}: {shown:?}"
+        );
+    };
+    for view in [View::Form, View::List, View::Table] {
+        h.state_mut().set_view(view);
+        h.run_steps(3);
+        check(&h, &format!("{view:?}"));
+    }
+    h.state_mut().set_view(View::Form);
+    h.state_mut().mode = Some(Mode::Preview);
+    h.run_steps(3);
+    assert!(h.state().mode() == Mode::Preview);
+    check(&h, "Preview");
+}
+
+/// What drawing keeps ([`crate::memo`]) for one account is not shown to the
+/// next, nor what a full-access script's step made to the account.
+#[test]
+fn kept_values_are_the_accounts_own() {
+    use fmp12::security::{NO_ACCESS, RecordAccess, TableAccess, VALUE_LISTS};
+    let (mut app, t, [_, ts, _]) = dates_app();
+    let list = fmp12::valuelists::ValueList {
+        id: 77,
+        name: "L".into(),
+        source: fmp12::valuelists::Source::Custom("a\rb".into()),
+        raw: Vec::new(),
+    };
+    app.doc.as_mut().unwrap().db.value_lists.push(list);
+    let items = |app: &App| app.doc.as_ref().unwrap().list_items(77).0.len();
+    let mut h = harness_for(app);
+    h.state_mut().mode = Some(Mode::Preview);
+    h.run_steps(3);
+    let painted = |h: &Harness<'_, App>| {
+        let shown = crate::lay02_tests::painted(h);
+        shown.iter().any(|x| x.contains("10:00"))
+    };
+    assert!(painted(&h));
+    assert_eq!(items(h.state()), 2);
+    restrict(h.state_mut(), |s| {
+        s.set_item(VALUE_LISTS, Some(77), NO_ACCESS, 0);
+        let mut a = TableAccess {
+            access: RecordAccess::ALL,
+            ..Default::default()
+        };
+        a.fields.insert(ts, NO_ACCESS);
+        s.tables.insert(t, a);
+    });
+    h.run_steps(3);
+    assert!(!painted(&h));
+    assert_eq!(items(h.state()), 0);
+    assert_eq!(h.state_mut().elevated(true, |a| items(a)), 2);
+    assert_eq!(items(h.state()), 0);
+}
+
+/// SEC-02 §2.1: a read-only account types into a global field, and the
+/// value stays when the field is left; an ordinary field takes nothing.
+#[test]
+fn read_only_account_types_into_a_global() {
+    let (mut app, t, [d, ts, _]) = dates_app();
+    let db = &mut app.doc.as_mut().unwrap().db;
+    let tbl = db.tables.iter_mut().find(|x| x.id == t).unwrap();
+    let f = tbl.fields.iter_mut().find(|f| f.id == d).unwrap();
+    let global = f.def.store_options().with_global(true);
+    f.def.options.splice(2.., global.bytes().iter().copied());
+    restrict(&mut app, |_| {});
+    calc::functions::set_use_system_formats(false);
+    let mut h = harness_for(app);
+    h.run_steps(3);
+    click_input(&mut h, 0);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("3/4/2005".into()));
+    h.run_steps(2);
+    // Left by a click beside it: the global is the only edit box, Tab
+    // would come back to it.
+    let at = egui::pos2(700.0, 600.0);
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(3);
+    assert!(h.ctx.memory(|m| m.focused()).is_none());
+    assert!(h.query_by_label(security_ui::denied()).is_none());
+    let stored = |h: &Harness<'_, App>, f| {
+        let db = &h.state().doc.as_ref().unwrap().db;
+        db.stored_rep(t, 0, f, 1).unwrap_or_default().to_string()
+    };
+    assert_eq!(stored(&h, d), "3/4/2005");
+    assert_eq!(stored(&h, ts), "1/31/2024 10:00 AM");
+    calc::functions::set_use_system_formats(true);
+}
+
+/// CAL-30 §2.3: the files a full-access script saves hold every value;
+/// the account's own script, and its own export, leave out those it cannot
+/// see.
+#[test]
+fn full_access_script_saves_every_value() {
+    use fmp12::security::{NO_ACCESS, RecordAccess, TableAccess, flag};
+    let dir = std::env::temp_dir().join(format!("bc_full_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for full in [false, true] {
+        let (mut app, t, [_, ts, tm]) = dates_app();
+        app.doc.as_mut().unwrap().path = Some(dir.join("d.fmp12"));
+        restrict(&mut app, |s| {
+            s.set_flag(flag::EXPORT, true);
+            let mut a = TableAccess {
+                access: RecordAccess::ALL,
+                ..Default::default()
+            };
+            a.fields.insert(ts, NO_ACCESS);
+            s.tables.insert(t, a);
+        });
+        let mut h = harness_for(app);
+        h.run_steps(2);
+        add_script(&mut h, 900, "X", &[(143, "", "")]);
+        let e = h.state_mut().engine.as_mut().unwrap();
+        let s = &mut e.scripts.last_mut().unwrap().steps[0];
+        // No dialog; the path as FileMaker writes it (strings XOR 0x5A).
+        s.options = 0x80;
+        let x = |s: &[u8]| s.iter().map(|b| b ^ 0x5A).collect::<Vec<u8>>();
+        let path = [
+            &[0u8, 0, 0, 1, 4][..],
+            &x(b"file"),
+            &[0, 8],
+            &x(b"out.xlsx"),
+        ];
+        s.raw_params.kv.insert((vec![128], 130), path.concat());
+        if full {
+            e.full_access.insert(900);
+        }
+        h.state_mut()
+            .start_run(false, |e, host| e.start(host, 900, None));
+        h.run_steps(4);
+        assert!(h.state().active.is_none());
+        let out = dir.join("out.xlsx");
+        let bytes = std::fs::read(&out).expect("saved");
+        std::fs::remove_file(&out).unwrap();
+        let rows = engine::import::read_rows(engine::export::Format::Xlsx, &bytes).unwrap();
+        let col = |n: &str| rows[0].iter().position(|c| c == n);
+        let at = |c: Option<usize>| c.and_then(|c| rows[1].get(c)).cloned().unwrap_or_default();
+        assert!(!at(col("T")).is_empty(), "{tm}: {rows:?}");
+        assert_eq!(!at(col("TS")).is_empty(), full, "{rows:?}");
+        // The rights go with the step.
+        assert!(!h.state().doc.as_ref().unwrap().db.full_access());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Report assistant for an account that may modify the layouts: the
+/// layout is made; with a script, only when it may modify scripts too, and
+/// otherwise nothing is.
+#[test]
+fn report_with_a_script_needs_script_access() {
+    use fmp12::security::{LAYOUTS, MODIFIABLE, SCRIPTS};
+    for (scripts, named, made) in [
+        (false, false, true),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let (mut app, _, [d, ..]) = dates_app();
+        restrict(&mut app, |s| {
+            s.set_item(LAYOUTS, None, MODIFIABLE, MODIFIABLE);
+            if scripts {
+                s.set_item(SCRIPTS, None, MODIFIABLE, 0);
+            }
+        });
+        let doc = app.doc.as_ref().unwrap();
+        let to = (doc.layouts[app.layout].table_occurrence & 0xFFF) as u32;
+        let (n, had) = (
+            doc.layouts.len(),
+            app.engine.as_ref().unwrap().scripts.len(),
+        );
+        app.finish_layout(design::Then::Op(design::LayoutOp::Report {
+            name: "R".into(),
+            def: design::report::ReportDef {
+                to,
+                fields: vec![d],
+                categories: Vec::new(),
+                sort: Vec::new(),
+                header: [0; 3],
+                script: named.then(|| "Print R".to_string()),
+            },
+        }));
+        assert_eq!(app.error, None);
+        assert_eq!(app.messages.is_empty(), made);
+        let doc = app.doc.as_ref().unwrap();
+        assert_eq!(doc.layouts.len(), n + usize::from(made));
+        let now = app.engine.as_ref().unwrap().scripts.len();
+        assert_eq!(now, had + usize::from(made && named));
+        assert_eq!(app.dirty, made);
+        assert!(!doc.db.full_access());
+    }
 }

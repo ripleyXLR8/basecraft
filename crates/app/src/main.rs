@@ -41,6 +41,8 @@ mod design_kittests;
 mod display;
 mod editing;
 #[cfg(test)]
+mod entry_tests;
+#[cfg(test)]
 mod external_tests;
 mod external_ui;
 mod fmclip;
@@ -53,6 +55,8 @@ mod journey2_tests;
 mod journey3_tests;
 #[cfg(test)]
 mod journey_tests;
+#[cfg(test)]
+mod large_tests;
 mod launch;
 #[cfg(test)]
 mod lay02_tests;
@@ -66,6 +70,7 @@ mod m4_tests;
 mod manage_db;
 mod manage_layouts;
 mod manage_themes;
+mod memo;
 #[cfg(test)]
 mod menu_tests;
 mod menus;
@@ -124,55 +129,12 @@ struct Doc {
     path: Option<std::path::PathBuf>,
     /// Script triggers of layouts, objects and the file.
     triggers: fmp12::triggers::Triggers,
-    /// Related records already found for drawing ([`Doc::related`]).
-    related_cache: RelatedCache,
+    /// What drawing keeps until the data changes ([`Doc::related`]…).
+    related_cache: memo::Memo,
     /// File › Print Setup…: the paper and orientation (PRN-01 v1.9 §2.8).
     /// ponytail: kept while the file is open, not written into it (the
     /// specs give no storage for it outside the Print step).
     page_setup: print::PageSetup,
-}
-
-/// Related records by (from occurrence, record, to occurrence), valid for
-/// one [`data_fingerprint`]: a portal of thousands of rows is matched and
-/// sorted once, not on every frame. ponytail: keys calculated from
-/// variables or the clock are not tracked; such a portal refreshes on the
-/// next data change.
-#[derive(Default)]
-struct RelatedCache(std::cell::RefCell<(u64, RelatedSets)>);
-
-/// (from occurrence, record, to occurrence) → related records.
-type RelatedSets = BTreeMap<(u32, usize, u32), Vec<usize>>;
-
-impl Doc {
-    /// What the related records depend on: this file's data and the other
-    /// files'.
-    fn revision(&self) -> u64 {
-        data_fingerprint(&self.db).wrapping_add(self.db.foreign_revision())
-    }
-
-    /// [`Database::related`] for drawing, cached until the data changes.
-    fn related(&self, from: u32, record: usize, to: u32) -> Vec<usize> {
-        let key = (from, record, to);
-        if let Some(v) = self.related_cache.0.borrow().1.get(&key) {
-            return v.clone();
-        }
-        let v = self.db.related(from, record, to);
-        let mut c = self.related_cache.0.borrow_mut();
-        if c.1.is_empty() {
-            c.0 = self.revision();
-        }
-        c.1.insert(key, v.clone());
-        v
-    }
-
-    /// Empties the cache when the data changed since it was filled (no
-    /// cost while nothing is cached).
-    fn refresh_related(&self) {
-        let mut c = self.related_cache.0.borrow_mut();
-        if !c.1.is_empty() && c.0 != self.revision() {
-            c.1.clear();
-        }
-    }
 }
 
 /// A script run waiting for the user (custom dialog or pause).
@@ -273,8 +235,11 @@ struct App {
     /// The running script was started by a trigger: its layout changes do
     /// not fire more triggers (no trigger loops).
     from_trigger: bool,
-    /// Sort applied to the found set (for sub-summaries in Preview).
-    last_sort: Vec<(u32, Order)>,
+    /// Sort last applied to each table's found set, read through
+    /// [`App::current_sort`] (sub-summaries, exports).
+    last_sort: BTreeMap<u32, Vec<(u32, Order)>>,
+    /// The user's last sort of each table: the Sort dialog opens on it.
+    kept_sorts: BTreeMap<u32, browse::Kept>,
     /// Preview mode: current page and page count.
     page: usize,
     pages: usize,
@@ -1187,6 +1152,10 @@ impl App {
     /// ponytail: FileMaker's dialog options (details for analysis tools,
     /// binary data) are left off; add a dialog when they are wanted.
     fn save_xml(&mut self) {
+        // IO-07 §2: files open with full access only.
+        if self.doc.as_ref().is_some_and(|d| !d.db.full_access()) {
+            return self.deny();
+        }
         if !self.commit_record() {
             return;
         }
@@ -1254,6 +1223,7 @@ impl App {
             if let (Some((t, r)), Some(d)) = (self.created.take(), self.doc.as_mut()) {
                 d.db.assign_serials(t, r, engine::When::Commit);
                 self.committed(t);
+                self.keep_sort();
             }
             return self.commit_foreign();
         }
@@ -1267,49 +1237,32 @@ impl App {
         let Some((t, r)) = self.editing else {
             return self.commit_foreign();
         };
+        let lines = self.open_lines();
         let Some(d) = self.doc.as_mut() else {
             return true;
         };
-        let own = d.db.validate(t, r).into_iter().map(|e| (t, r, e));
-        let errs: Vec<_> = own.chain(d.db.validate_foreign(true)).collect();
+        let own = std::iter::once((t, r)).chain(lines.iter().map(|l| (l.0, l.1)));
+        let mut errs: Vec<(u32, usize, engine::Invalid)> = Vec::new();
+        for (t, r) in own {
+            errs.extend(d.db.validate(t, r).into_iter().map(|e| (t, r, e)));
+        }
+        errs.extend(d.db.validate_foreign(true));
         if errs.is_empty() {
-            // Only other files' records were typed into (a portal's rows).
-            let elsewhere = self.foreign_pending() && !self.dirty;
-            // The other files first: refused, the record stays open.
-            if !self.save_foreign() {
-                return false;
-            }
-            let Some(d) = self.doc.as_mut() else {
-                return true;
-            };
-            if self.created.take() != Some((t, r)) {
-                if !elsewhere {
-                    d.db.commit_record(t, r);
-                }
-            } else {
-                // REC-06 §2.1: a new record's serials on commit.
-                d.db.assign_serials(t, r, engine::When::Commit);
-                self.committed(t);
-            }
-            self.editing = None;
-            self.scripts_committed((t, r));
-            // APP-04 §2.2: a commit empties the field's history.
-            self.edits.undo.clear();
-            self.window_transaction("Modified", t, &[r]);
-            return true;
+            return self.finish_commit(t, r);
         }
         self.invalid(&errs);
         false
     }
 
-    /// The commit of record `own` takes the records scripts left open with
-    /// it: a later script's Revert Record gives none of them back.
-    fn scripts_committed(&mut self, own: (u32, usize)) {
+    /// The commit of records `own` takes the records scripts left open with
+    /// them: a later script's Revert Record gives none of them back.
+    fn scripts_committed(&mut self, own: &[(u32, usize)]) {
         let me = self.win.id;
         if let (Some(e), Some(d)) = (self.engine.as_mut(), self.doc.as_mut())
-            && e.host_committed(&mut d.db, me, Some(own))
+            && e.host_committed(&mut d.db, me, own)
+            && let Some(&(t, _)) = own.first()
         {
-            self.committed(own.0);
+            self.committed(t);
         }
     }
 
@@ -1369,6 +1322,42 @@ impl App {
         self.doc.as_ref().is_some_and(|d| d.db.foreign_pending())
     }
 
+    /// Record `r` of table `t`, being edited, and the related records
+    /// changed with it are committed: their serial numbers on commit,
+    /// modification counts and place in the kept sort. False, with an
+    /// alert, when another file changed with them is refused: all stay open.
+    fn finish_commit(&mut self, t: u32, r: usize) -> bool {
+        // Only other files' records were typed into (a portal's rows).
+        let elsewhere = self.foreign_pending() && !self.dirty;
+        // The other files first: refused, the record stays open.
+        if !self.save_foreign() {
+            return false;
+        }
+        let mut all = self.open_lines();
+        all.push((t, r, self.created.take() == Some((t, r))));
+        self.m8.lines.clear();
+        for &(at, i, new) in &all {
+            let Some(d) = self.doc.as_mut() else {
+                return true;
+            };
+            if new {
+                // REC-06 §2.1: a new record's serials on commit.
+                d.db.assign_serials(at, i, engine::When::Commit);
+                self.committed(at);
+            } else if (at, i) != (t, r) || !elsewhere {
+                d.db.commit_record(at, i);
+            }
+        }
+        self.editing = None;
+        let own: Vec<(u32, usize)> = all.iter().rev().map(|x| (x.0, x.1)).collect();
+        self.scripts_committed(&own);
+        // APP-04 §2.2: a commit empties the field's history.
+        self.edits.undo.clear();
+        self.window_transaction("Modified", t, &[r]);
+        self.keep_sort();
+        true
+    }
+
     /// The window as scripts see it: layout, mode, found set, record.
     fn script_window(&mut self) -> Option<script::Window> {
         let t = self.table()?;
@@ -1386,12 +1375,10 @@ impl App {
             // Get ( WindowName ) of the file's window: the file name.
             window.name = d.name.clone();
         }
-        window.found = found;
+        window.found = found.into();
         window.current = *self.current.get(&t).unwrap_or(&0);
         window.sorted = self.sorted.get(&t).copied().unwrap_or(false);
-        if window.sorted {
-            window.sort = self.last_sort.iter().map(|(f, _)| *f).collect();
-        }
+        window.sort = self.current_sort().iter().map(|(f, _)| *f).collect();
         window.host = script::HostInfo {
             file_name: d.name.clone(),
             file_path: d.path.as_ref().map_or_else(String::new, |p| {
@@ -1432,11 +1419,10 @@ impl App {
             window.object = name;
             window.selection = sel;
         }
-        // ponytail: only a row the user picked; Go to Portal Row's row
-        // stays until then.
-        if let Some((.., n)) = self.active_row() {
-            window.portal_row = n;
-        }
+        // The row the user or a script (Go to Portal Row) picked.
+        let row = self.active_row();
+        window.portal_row = row.map_or(0, |r| r.1);
+        window.portal_record = row.map(|r| r.0);
         window.mode = match self.mode() {
             Mode::Find => script::Mode::Find,
             Mode::Browse | Mode::Layout => script::Mode::Browse,
@@ -1488,13 +1474,15 @@ impl App {
                 continue;
             }
             let set = kept.cloned().unwrap_or_else(|| {
-                let sort = own.filter(|s| s.found == *found);
+                let sorted = self.sorted.get(&b) == Some(&true);
+                let sort = self.last_sort.get(&b).filter(|_| sorted);
                 std::sync::Arc::new(script::FoundState {
                     table: b,
-                    found: found.clone(),
+                    found: found.clone().into(),
                     current: self.current.get(&b).copied().unwrap_or(0),
-                    sorted: self.sorted.get(&b).copied().unwrap_or(false),
-                    sort: sort.map(|s| s.sort.clone()).unwrap_or_default(),
+                    sorted,
+                    sort: sort.map_or(Vec::new(), |s| s.iter().map(|k| k.0).collect()),
+                    sorted_now: false,
                     left: script::stack_stamp(),
                 })
             });
@@ -1508,26 +1496,53 @@ impl App {
     fn take_found(&mut self, window: script::Window) {
         let t = self.table();
         for (_, s) in in_order(&window.saved).filter(|(_, s)| Some(s.table) != t) {
-            self.found.insert(s.table, s.found.clone());
+            self.found.insert(s.table, s.found.to_vec());
             self.current.insert(s.table, s.current);
             self.sorted.insert(s.table, s.sorted);
+            self.take_sort(s.table, s.sorted.then_some(&s.sort), s.sorted_now);
         }
         if let Some(t) = t {
-            self.found.insert(t, window.found);
+            self.found.insert(t, window.found.into_inner());
             self.current.insert(t, window.current);
             self.sorted.insert(t, window.sorted);
+            let sort = window.sorted.then_some(&window.sort);
+            self.take_sort(t, sort, window.sorted_now);
+        }
+        // Read once: a sort the user makes later is his.
+        self.win.sorted_now = false;
+        for s in self.win.saved.values_mut().filter(|s| s.sorted_now) {
+            std::sync::Arc::make_mut(s).sorted_now = false;
         }
     }
 
-    /// The active portal row: its occurrence, record and row number.
-    fn active_row(&mut self) -> Option<(u32, usize, usize)> {
-        let (pto, _, _) = self.m8.portal_row?;
+    /// LAY-12 §2.4: the script's sort of table `t` (its fields; none when
+    /// unsorted) is the found set's (sub-summaries in List view and
+    /// Preview). `now`: a script made it, so the order is not the one the
+    /// user kept.
+    fn take_sort(&mut self, t: u32, sort: Option<&Vec<u32>>, now: bool) {
+        if now {
+            self.kept_sorts.remove(&t);
+        }
+        let last = self.last_sort.entry(t).or_default();
+        match sort {
+            None => last.clear(),
+            // ponytail: `sort` has no directions; the groups only need the
+            // fields.
+            Some(s) if last.iter().map(|k| k.0).ne(s.iter().copied()) => {
+                *last = s.iter().map(|f| (*f, Order::Ascending)).collect();
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// The active portal row: its record and row number.
+    fn active_row(&mut self) -> Option<(script::PortalRecord, usize)> {
+        let (pto, _, id, portal) = self.m8.portal_row?;
         let (_, ri) = self.portal_row()?;
         let rec = self.current_record()?;
         let d = self.doc.as_ref()?;
         let l = d.layouts.get(self.layout)?;
-        let to = |o: &&fmp12::layouts::LayoutObject| o.portal.map(|p| (p.0 & 0xFFF) as u32);
-        let p = l.objects.iter().find(|o| to(o) == Some(pto))?;
+        let p = l.objects.iter().find(|o| o.id == portal)?;
         let lto = (l.table_occurrence & 0xFFF) as u32;
         let found = self
             .found
@@ -1537,7 +1552,14 @@ impl App {
         let n = portal_rows(d, p, lto, rec, pto, &found)
             .iter()
             .position(|&x| x == ri)?;
-        Some((pto, ri, n + 1))
+        let row = script::PortalRecord {
+            to: pto,
+            record: id,
+            portal,
+            layout: l.id,
+            parent: rec,
+        };
+        Some((row, n + 1))
     }
 
     /// Runs `f` with the app as script host: the window state (layout,
@@ -1549,12 +1571,11 @@ impl App {
         let mode = self.mode();
         let window = self.whole_window()?;
         let other_windows = self.other_windows();
-        let row = self.active_row();
         let open_files = self.open_paths();
+        let open = self.open_ids();
         let d = self.doc.as_mut()?;
-        d.db.windows.portal_row = row.map(|(to, r, _)| (to, r));
         let mut engine = self.engine.take()?;
-        let before = data_fingerprint(&d.db);
+        let before = d.related_cache.fingerprint(&d.db);
         let mut disk = std::mem::take(&mut self.steps_ui.disk);
         disk.folder = d
             .path
@@ -1586,7 +1607,17 @@ impl App {
         let window = host.window;
         let (raised, closed) = (host.raised, host.closed);
         d.db.windows.portal_row = None;
+        let row = window.portal_record.filter(|_| window.portal_row > 0);
+        self.m8.portal_row = row.and_then(|p| {
+            let t = d.db.table_of(p.to)?;
+            Some((p.to, t.id, p.record, p.portal))
+        });
         self.engine = Some(engine);
+        // New Window: the window left behind keeps its sorts.
+        if window.id != self.win.id {
+            self.leave_sorts();
+        }
+        let d = self.doc.as_ref()?;
         self.view = window.view;
         (self.page, self.pages) = (window.page, window.pages);
         self.win = window.clone();
@@ -1617,17 +1648,9 @@ impl App {
                 .map(|r| (r.criteria.iter().cloned().collect(), r.omit))
                 .collect();
         }
-        let (sorted, sort) = (window.sorted, window.sort.clone());
         self.take_found(window);
-        // LAY-12 §2.4: the script's sort is the found set's (sub-summaries
-        // in List view and Preview).
-        if !sorted {
-            self.last_sort.clear();
-        } else if self.last_sort.iter().map(|k| k.0).ne(sort.iter().copied()) {
-            // ponytail: `sort` has no directions; the groups only need the
-            // fields.
-            self.last_sort = sort.iter().map(|f| (*f, Order::Ascending)).collect();
-        }
+        self.find_open(open);
+        self.settle_lines();
         // FND-08: the script's Perform Finds join the recent finds (🔸
         // §5; fmstore's runtime records them too), on the layout now front.
         for (reqs, n) in finds {
@@ -1637,7 +1660,7 @@ impl App {
         if self
             .doc
             .as_ref()
-            .is_some_and(|d| data_fingerprint(&d.db) != before)
+            .is_some_and(|d| d.related_cache.fingerprint(&d.db) != before)
         {
             self.dirty = true;
         }
@@ -1831,12 +1854,33 @@ impl App {
         self.start_run(true, |e, h| e.start(h, script, value));
     }
 
+    /// Does `f`, with [Full Access] when `full`: what a full-access
+    /// script's step leaves to the application (CAL-30 §2.3).
+    fn elevated<T>(&mut self, full: bool, f: impl FnOnce(&mut App) -> T) -> T {
+        let set = |app: &mut App, on| {
+            if let Some(d) = app.doc.as_mut() {
+                d.db.access.elevated = on;
+            }
+        };
+        set(self, full);
+        let out = f(self);
+        set(self, false);
+        out
+    }
+
+    /// Whether [`App::elevated`] is on: kept by a dialog the step opens.
+    fn is_elevated(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.db.access.elevated)
+    }
+
     /// The dialog or the pause bar of the waiting script.
     fn script_wait_ui(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         let mut answer = None;
         if let Some(script::Suspend::Ui(r)) = self.active.as_ref().map(|a| a.wait.clone()) {
-            if let Some(a) = self.ui_request(ctx, &r) {
+            let full = (self.active.as_ref().zip(self.engine.as_ref()))
+                .is_some_and(|(a, e)| a.run.elevates(e, &r));
+            if let Some(a) = self.elevated(full, |app| app.ui_request(ctx, &r)) {
                 self.answer(a, now);
             }
             return;
@@ -2208,10 +2252,24 @@ impl App {
         self.found.entry(t).or_insert_with(|| (0..n).collect())
     }
 
+    /// The sort the current table's found set is in; none when it is not
+    /// sorted (any more).
+    fn current_sort(&self) -> &[(u32, Order)] {
+        self.table()
+            .filter(|t| self.sorted.get(t) == Some(&true))
+            .and_then(|t| self.last_sort.get(&t))
+            .map_or(&[], Vec::as_slice)
+    }
+
     fn current_record(&mut self) -> Option<usize> {
         let t = self.table()?;
         let pos = *self.current.get(&t).unwrap_or(&0);
         self.found(t).get(pos).copied()
+    }
+
+    /// The current layout's table and current record.
+    fn layout_record(&mut self) -> Option<(u32, usize)> {
+        Some((self.table()?, self.current_record()?))
     }
 
     fn new_record(&mut self) {
@@ -2328,6 +2386,9 @@ impl App {
 
     /// View › Layout Mode: edits a copy of the current layout.
     fn enter_layout(&mut self) {
+        if self.mode() != Mode::Layout && self.doc.is_some() && !self.may_edit_layout(self.layout) {
+            return self.deny();
+        }
         // Phone mode: no Layout mode (no room for the inspector).
         if self.phone
             || self.mode() == Mode::Layout
@@ -2379,6 +2440,7 @@ impl App {
                     self.fire(event::MODE_ENTER);
                 }
             }
+            design::Then::Switch(i) if !self.may_edit_layout(i) => self.deny(),
             design::Then::Switch(i) => {
                 self.layout = i;
                 self.designer = self.doc.as_ref().map(|d| design::Designer::new(d, i));
@@ -2386,8 +2448,20 @@ impl App {
             // Layouts menu: written to the file (unsaved edits of the
             // current layout were saved or dropped by the question before).
             design::Then::Op(op) => {
+                // The Report assistant's script is made with the layout,
+                // or neither.
+                if matches!(&op, design::LayoutOp::Report { def, .. } if def.script.is_some())
+                    && !self.may_edit_scripts()
+                {
+                    return self.deny();
+                }
                 let Some(d) = self.doc.as_mut() else { return };
-                match design::run_layout_op(d, self.layout, &op) {
+                // Layouts are made and deleted with « Tous modifiables »
+                // (id 0: the set's choice for all of them), full access or not.
+                d.db.access.elevated = d.db.layout_access(0) == fmp12::security::MODIFIABLE;
+                let done = design::run_layout_op(d, self.layout, &op);
+                d.db.access.elevated = false;
+                match done {
                     Ok(i) => {
                         self.layout = i;
                         self.designer = Some(design::Designer::new(d, i));
@@ -2434,18 +2508,35 @@ impl App {
     }
 
     fn open_workspace(&mut self) {
+        if self.engine.is_some() && !self.may_edit_scripts() {
+            return self.deny();
+        }
         if let Some(e) = self.engine.as_ref() {
             self.workspace.show_scripts(&e.scripts);
         }
+    }
+
+    /// The first field of the current layout's tab order, 0 without one.
+    fn first_field(&self) -> Option<u64> {
+        let l = self.doc.as_ref()?.layouts.get(self.layout)?;
+        let field = |id: &&u64| l.objects.iter().any(|o| o.id == **id && o.kind == 1);
+        Some(l.tab_order.iter().find(field).copied().unwrap_or(0))
     }
 
     /// Draws the current layout: form (current record), list (body part
     /// repeated per record) or table (one row per record).
     fn content(&mut self, ui: &mut egui::Ui) {
         let Some(t) = self.table() else { return };
-        if std::mem::take(&mut self.find_focus) {
-            ui.ctx().data_mut(|d| d.insert_temp(find_focus_id(), true));
-        }
+        // The tab order's first field; when it did not take the insertion
+        // point (hidden, view only), the first drawn.
+        let entry = std::mem::take(&mut self.find_focus)
+            .then(|| self.first_field())
+            .flatten();
+        ui.ctx().data_mut(|d| {
+            if entry.is_some() || d.get_temp::<u64>(find_focus_id()).is_some() {
+                d.insert_temp(find_focus_id(), entry.unwrap_or(0));
+            }
+        });
         let record = self.current_record();
         let found = self.found(t).clone();
         let pos = self.current.get(&t).copied().unwrap_or(0);
@@ -2456,15 +2547,16 @@ impl App {
             .as_ref()
             .map(|e| e.session.globals.clone())
             .unwrap_or_default();
+        let sort = self.current_sort().to_vec();
         let Some(doc) = self.doc.as_mut() else { return };
         // Layout calculations (hide, labels, portal filters) see `$$`.
         doc.db.windows.globals = globals.clone();
-        doc.refresh_related();
+        doc.related_cache.refresh(&doc.db);
         let Some(layout) = doc.layouts.get(self.layout).cloned() else {
             return;
         };
         if mode == Mode::Preview {
-            self.pages = preview::draw(ui, doc, &layout, &found, &self.last_sort, self.page);
+            self.pages = preview::draw(ui, doc, &layout, &found, &sort, self.page);
             self.page = self.page.min(self.pages.saturating_sub(1));
             return;
         }
@@ -2504,23 +2596,17 @@ impl App {
             .find(|p| p.kind == 4)
             .map_or((0.0, 0.0), |p| (p.top, p.height));
         let list = view == View::List && mode == Mode::Browse;
-        let rows: Vec<Option<usize>> = if list {
-            found.iter().map(|r| Some(*r)).collect()
-        } else {
-            vec![record]
-        };
         // LAY-12 §2.4: List view's body rows and sub-summary bands, from
         // `flow_top`; the flowed sub-summaries show only as bands.
-        let sort_fields: Vec<u32> = if self.sorted.get(&t) == Some(&true) {
-            self.last_sort.iter().map(|k| k.0).collect()
+        let sort_fields: Vec<u32> = sort.iter().map(|k| k.0).collect();
+        let sort_keys: &[(u32, Order)] = &sort;
+        let flow_kept = if list {
+            let shown = doc.shown(t, &found, sort_keys);
+            shown.flow(&doc.db, &layout, &sort_fields)
         } else {
-            Vec::new()
+            std::rc::Rc::new((btop, Vec::new(), Vec::new()))
         };
-        let (flow_top, flowed, flow) = if list {
-            list_flow(&doc.db, &layout, &found, &sort_fields)
-        } else {
-            (btop, Vec::new(), Vec::new())
-        };
+        let (flow_top, flowed, flow) = (flow_kept.0, &flow_kept.1, &flow_kept.2);
         let part_h = |i: usize| layout.parts.get(i).map_or(0.0, |p| p.height);
         let body_y: Vec<f64> = flow
             .iter()
@@ -2655,8 +2741,22 @@ impl App {
                 Stroke::new(0.5, Color32::from_gray(210)),
             );
         }
+        // Only the rows in sight are drawn, with some around them: what
+        // overflows its row (turned objects), the next row a Tab enters.
+        let near = {
+            let sizes = layout.objects.iter().map(|o| layout.absolute(o));
+            let over = sizes
+                .map(|b| (b.right - b.left).max(b.bottom - b.top))
+                .fold(bh, f64::max)
+                + bh;
+            let y = |y: f32| f64::from(y - origin.y);
+            let a = flow.partition_point(|e| e.2 + part_h(e.0) < y(free.top()) - over);
+            let b = flow.partition_point(|e| e.2 <= y(free.bottom()) + over);
+            a..b.max(a)
+        };
         // The sub-summary bands' backgrounds.
-        for &(pi, _, y) in flow.iter().filter(|e| flowed.contains(&e.0)) {
+        let bands = flow[near.clone()].iter();
+        for &(pi, _, y) in bands.filter(|e| flowed.contains(&e.0)) {
             let p = &layout.parts[pi];
             let pl = look::resolve(
                 theme.as_ref(),
@@ -2701,6 +2801,7 @@ impl App {
                 clicked_row = body_y.iter().position(|t| y >= *t && y < t + bh);
             }
         }
+        let layout_to = (layout.table_occurrence & 0xFFF) as u32;
         // The active record: the one being edited or with a field entered.
         let active = self
             .editing
@@ -2712,6 +2813,25 @@ impl App {
             })
             .filter(|a| a.0 == t)
             .map(|a| a.1);
+        // The rows drawn: the current record's and the active one's too,
+        // wherever they are (egui takes the focus from an editor not shown).
+        let drawn_rows: Vec<(usize, usize, f64)> = {
+            let kept = |r: Option<usize>| {
+                let i = r.and_then(|r| found.iter().position(|x| *x == r))?;
+                // The body comes last among the entries of a record.
+                let k = flow.partition_point(|e| e.1 <= i).checked_sub(1)?;
+                (!near.contains(&k)).then_some(flow[k])
+            };
+            let (cur, act) = (kept(record), kept(active.filter(|a| Some(*a) != record)));
+            let mut v: Vec<_> = flow[near.clone()]
+                .iter()
+                .copied()
+                .chain(cur)
+                .chain(act)
+                .collect();
+            v.sort_by_key(|e| e.1);
+            v
+        };
         let row_ctx = |rec: Option<usize>| {
             let (frames, plain) = if mode == Mode::Browse {
                 let list = view == View::List;
@@ -2724,10 +2844,14 @@ impl App {
                 mode,
                 frames,
                 plain,
+                record: rec,
+                current: rec == record,
                 globals: &globals,
+                layout_to,
+                found: &found,
+                sort: sort_keys,
             }
         };
-        let layout_to = (layout.table_occurrence & 0xFFF) as u32;
         let by_id: BTreeMap<u64, usize> = layout
             .objects
             .iter()
@@ -2754,9 +2878,18 @@ impl App {
                     .map(|x| x.id)
             })
         };
+        // In a panel that is not the front one.
+        let behind = |o: &fmp12::layouts::LayoutObject, tabs: &BTreeMap<u64, u64>| {
+            ancestors(o).iter().any(|a| {
+                a.kind == 12
+                    && a.parent
+                        .and_then(|tc| by_id.get(&tc))
+                        .is_some_and(|&i| front(&layout.objects[i], tabs) != Some(a.id))
+            })
+        };
         let mut clicked_tab = None;
         // Portal rows drawn: (occurrence, table, record id).
-        let mut rows_shown: Vec<(u32, u32, u32)> = Vec::new();
+        let mut rows_shown: Vec<(u32, u32, u32, u64)> = Vec::new();
         // A field of the layout's own record entered: no portal row is active.
         if toolbar::last_focus(ui.ctx())
             .filter(|f| ui.memory(|m| m.has_focus(f.id)))
@@ -2767,10 +2900,18 @@ impl App {
         }
         let tabs_before = self.tabs.clone();
         let browse = mode == Mode::Browse;
+        let mut tabbed = false;
         if browse {
             let oc = objects::context(t, layout_to, record);
-            objects::tab_navigation(ui, &layout, &mut self.objs, |o| {
+            let (tabs, open) = (&self.tabs, self.objs.popover);
+            tabbed = objects::tab_navigation(ui, &layout, &mut self.objs, |o| {
+                use fmstore::layouts::FieldEntry;
                 print::objects::hidden(&doc.db, o, oc)
+                    || behind(o, tabs)
+                    || objects::popover_of(&layout, o).is_some_and(|p| open != Some(p))
+                    || o.button.is_some()
+                    || FieldEntry::of(o.field_flags, false) == FieldEntry::ViewOnly
+                    || !tab_stop(doc, o, ancestors(o), (t, layout_to, record), &found)
             });
         }
         // The object list runs front to back: paint it in reverse (the open
@@ -2783,12 +2924,7 @@ impl App {
             let (o, lk) = (&layout.objects[i], &looks[i]);
             let anc = ancestors(o);
             // Hidden behind another tab, or drawn by its portal.
-            let hidden = anc.iter().any(|a| {
-                a.kind == 12
-                    && a.parent
-                        .and_then(|tc| by_id.get(&tc))
-                        .is_some_and(|&i| front(&layout.objects[i], &self.tabs) != Some(a.id))
-            });
+            let hidden = behind(o, &self.tabs);
             // Panels are drawn by their tab control; portal rows by their portal.
             if hidden || o.kind == 12 || prow.is_none() && anc.iter().any(|a| a.kind == 9) {
                 continue;
@@ -2811,15 +2947,13 @@ impl App {
                     Some(i) => (i, layout.parts[i].top),
                     None => (usize::MAX, btop),
                 };
-                flow.iter()
+                drawn_rows
+                    .iter()
                     .filter(|e| e.0 == part || part == usize::MAX && layout.parts[e.0].kind == 4)
                     .map(|e| (e.2 - top, found.get(e.1).copied()))
                     .collect()
             } else if in_body {
-                rows.iter()
-                    .enumerate()
-                    .map(|(i, r)| (i as f64 * bh, *r))
-                    .collect()
+                vec![(0.0, record)]
             } else {
                 let dy = pinned.unwrap_or(0.0) as f64;
                 vec![(shift(ab.top) - ab.top + dy, record)]
@@ -2995,6 +3129,7 @@ impl App {
                     // Portal (LAY-08 §2.6): its box and row bands from the
                     // display list, then one row per related record.
                     9 => {
+                        use fmp12::layouts::portal_flags as pf;
                         chrome::object_node(ui, doc, o, lk, r);
                         display::draw(&painter, o, lk, r, None, true);
                         let Some((pto, nrows, first)) = o.portal else {
@@ -3011,12 +3146,32 @@ impl App {
                             _ => Vec::new(),
                         };
                         let nrows = nrows.max(1) as usize;
-                        let skip = first.saturating_sub(1) as usize;
+                        let mut skip = first.saturating_sub(1) as usize;
+                        let creates = rec
+                            .filter(|_| mode == Mode::Browse)
+                            .filter(|_| doc.db.creates_related(layout_to, pto).is_some());
+                        // The rows scrolled past, up to the last one.
+                        let row = if list { rec.unwrap_or(0) } else { 0 };
+                        let key = (layout.id, o.id, row);
+                        let all = related.len() + usize::from(creates.is_some());
+                        let max = all.saturating_sub(skip + nrows) as f32;
+                        let past = self.m8.portal_scroll.get(&key).copied();
+                        let (mut past, wanted) = past
+                            .filter(|p| p.0 == rec || o.portal_flags & pf::NO_RESET != 0)
+                            .map_or((0.0, None), |p| (p.1.min(max), p.2));
+                        // The field edited in it was left for this scroll,
+                        // unless its entry was refused or a trigger kept it.
+                        let refused = entry_refused(ui.ctx());
+                        let focus = objects::focus_id();
+                        let kept = refused || ui.data(|d| d.get_temp::<u64>(focus)).is_some();
+                        if let Some(to) = wanted.filter(|_| !kept) {
+                            past = to.min(max);
+                        }
+                        let mut wanted = None;
+                        skip += past.round() as usize;
                         // The empty last row of a relationship that creates
                         // records: typing in it creates one.
-                        let new_row = rec
-                            .filter(|_| mode == Mode::Browse)
-                            .filter(|_| doc.db.creates_related(layout_to, pto).is_some())
+                        let new_row = creates
                             .map(|_| related.len().saturating_sub(skip))
                             .filter(|n| *n < nrows);
                         // Equal rows inside the border.
@@ -3025,6 +3180,27 @@ impl App {
                         // Windows' scroll column; the rows' fields are cut
                         // at its edge (VIS-01 §6).
                         let rows_right = chrome::portal_bar(&painter, o, r, bw as f32);
+                        // 🔸 Without the scroll bar option FileMaker's wheel
+                        // was not observed: such a portal stays as it is.
+                        if mode == Mode::Browse && o.portal_flags & pf::SCROLL_BAR != 0 {
+                            let by = portal_scrolled(ui, o.id, r, rows_right, row_h as f32, max);
+                            let to = (past + by).clamp(0.0, max);
+                            if to != past && !refused {
+                                // The field being edited in it is left first,
+                                // this frame; its row goes on the next.
+                                if let Some(f) = toolbar::last_focus(ui.ctx())
+                                    && f.record.is_some_and(|x| x.0 == ptable)
+                                    && ui.memory(|m| m.has_focus(f.id))
+                                {
+                                    ui.memory_mut(|m| m.surrender_focus(f.id));
+                                    wanted = Some(to);
+                                } else {
+                                    past = to;
+                                }
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        self.m8.portal_scroll.insert(key, (rec, past, wanted));
                         let painter = painter.with_clip_rect(Rect::from_x_y_ranges(
                             r.left()..=rows_right,
                             r.y_range(),
@@ -3072,6 +3248,7 @@ impl App {
                                             &looks[ci],
                                             child_rect(c),
                                             (o.id, layout_to, from, pto),
+                                            related.is_empty(),
                                         );
                                         match made {
                                             Some(true) => typed(ui, ptable, &mut self.dirty),
@@ -3095,7 +3272,7 @@ impl App {
                                     egui::pos2(r.left(), y0),
                                     Vec2::new(r.width(), row_h as f32),
                                 );
-                                if self.m8.portal_row == Some((pto, ptable, id)) {
+                                if self.m8.portal_row == Some((pto, ptable, id, o.id)) {
                                     let tint = Color32::from_rgba_unmultiplied(0, 90, 180, 40);
                                     painter.rect_filled(band, 0.0, tint);
                                 }
@@ -3107,7 +3284,7 @@ impl App {
                                             m.surrender_focus(f);
                                         }
                                     });
-                                    self.m8.portal_row = Some((pto, ptable, id));
+                                    self.m8.portal_row = Some((pto, ptable, id, o.id));
                                     // A master-detail row makes its record the current one.
                                     if pto == layout_to {
                                         clicked_row = found.iter().position(|&x| Some(x) == rr);
@@ -3124,20 +3301,31 @@ impl App {
                                 to: pto,
                                 rec: rr,
                                 outer: rec,
-                                id: rid.map(|id| (pto, ptable, id)),
+                                id: rid.map(|id| (pto, ptable, id, o.id)),
                                 clip: painter.clip_rect(),
                             };
                             jobs.extend(inside.iter().map(|&j| (j, Some(w))));
-                            // The row whose field has the focus is the active one.
+                            // The row whose field has the focus is the active
+                            // one, in the portal holding that field: another
+                            // may show the same record.
                             let id = rid;
                             let focus = toolbar::last_focus(ui.ctx())
                                 .filter(|f| ui.memory(|m| m.has_focus(f.id)))
                                 .filter(|f| {
-                                    f.record.is_some_and(|f| f.0 == ptable && Some(f.1) == rr)
+                                    let Some((ft, r, key)) = f.record else {
+                                        return false;
+                                    };
+                                    let rep = engine::split_rep_key(key).1;
+                                    let id = |j: usize| {
+                                        let o = layout.objects[j].id;
+                                        ui.scope_id().with(("field", o, r, rep))
+                                    };
+                                    (ft, Some(r)) == (ptable, rr)
+                                        && inside.iter().any(|&j| id(j) == f.id)
                                 });
                             if let Some(id) = id {
                                 if let Some(f) = focus {
-                                    self.m8.portal_row = Some((pto, ptable, id));
+                                    self.m8.portal_row = Some((pto, ptable, id, o.id));
                                     // A master-detail row's field just entered
                                     // (not merely still focused, or record
                                     // navigation would be undone): its record
@@ -3149,7 +3337,7 @@ impl App {
                                         clicked_row = found.iter().position(|&x| Some(x) == rr);
                                     }
                                 }
-                                rows_shown.push((pto, ptable, id));
+                                rows_shown.push((pto, ptable, id, o.id));
                             }
                         }
                         for j in jobs.into_iter().rev() {
@@ -3236,6 +3424,7 @@ impl App {
                             continue;
                         }
                         let owner = owner(doc);
+                        let events = self.obj_events.len();
                         draw_object(
                             ui,
                             &painter,
@@ -3249,6 +3438,10 @@ impl App {
                             &mut self.dirty,
                             &mut self.obj_events,
                         );
+                        let mut new = self.obj_events[events..].iter();
+                        if new.any(|e| e.1 == event::OBJECT_ENTER) {
+                            self.m8.entered_row = prow.and_then(|w| w.id);
+                        }
                     }
                 }
                 // V30: over the field's own widgets, a click in the
@@ -3275,7 +3468,9 @@ impl App {
         if let Some((tc, p)) = clicked_tab {
             self.tabs.insert(tc, p);
         }
-        if self.m8.portal_row.is_some_and(|p| !rows_shown.contains(&p)) {
+        // A script waiting keeps its row, even of a portal not drawn (a
+        // back tab panel): its next Go to Portal Row goes on from there.
+        if self.active.is_none() && self.m8.portal_row.is_some_and(|p| !rows_shown.contains(&p)) {
             self.m8.portal_row = None;
         }
         self.panel_switches(&tabs_before);
@@ -3284,6 +3479,10 @@ impl App {
                 ui.memory_mut(|m| m.surrender_focus(id));
             }
             self.commit();
+        }
+        // Tab's field did not take the focus: no later one has it.
+        if tabbed {
+            objects::focus_taken(ui.ctx());
         }
         if browse {
             objects::close_popover_on_click(ui, &mut self.objs);
@@ -3535,7 +3734,8 @@ fn merge_fields(
             } else {
                 *doc.related(layout_to, rec?, to).first()?
             };
-            Some(doc.db.value(tbl.id, r, f).to_text())
+            let v = doc.db.shown_value(tbl.id, r, f, 1, None);
+            Some(v.map_or(engine::NO_ACCESS_TEXT.into(), |v| v.to_text()))
         });
         out.push_str(&value.unwrap_or_default());
         rest = &rest[a + b + 2..];
@@ -3574,6 +3774,8 @@ fn owner_of(
 /// OnLayoutEnter clearing a filter) changes nothing to save.
 fn data_fingerprint(db: &Database) -> u64 {
     use std::hash::{Hash, Hasher};
+    #[cfg(test)]
+    large_tests::HASHED.with(|n| n.set(n.get() + 1));
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let values = |m: &BTreeMap<u32, String>, h: &mut std::collections::hash_map::DefaultHasher| {
         for (k, v) in m.iter().filter(|(_, v)| !v.is_empty()) {
@@ -3781,7 +3983,7 @@ struct PortalRow {
     to: u32,
     rec: Option<usize>,
     outer: Option<usize>,
-    id: Option<(u32, u32, u32)>,
+    id: Option<(u32, u32, u32, u64)>,
     clip: Rect,
 }
 
@@ -3793,8 +3995,18 @@ struct DrawCtx<'a> {
     /// Fields drawn without fill or border (a list row other than the
     /// current one, "Delineate fields on current row only").
     plain: bool,
+    /// The layout's record behind this instance (a list row's).
+    record: Option<usize>,
+    /// This instance is in the current record's row: a field given the
+    /// focus by its object takes it here.
+    current: bool,
     /// The script globals (`$$`), for LAY-02 v1.19's entry calculation.
     globals: &'a Globals,
+    /// The layout's occurrence, the found set and its sort: with `record`,
+    /// what summary fields summarise.
+    layout_to: u32,
+    found: &'a [usize],
+    sort: &'a [(u32, Order)],
 }
 
 /// The script globals as a calculation's variables (read only).
@@ -3993,8 +4205,8 @@ fn turned_field(
 /// A portal's rows: the related records, through its filter when it is
 /// on, in its sort (else the relationship's). A portal on the layout's
 /// own occurrence lists the found set (`found`), as FileMaker's
-/// master-detail portals do. ponytail: evaluated each frame, on top of
-/// the cached related set.
+/// master-detail portals do. Kept until the data changes, unless its
+/// filter may change by itself ([`steady`]).
 fn portal_rows(
     doc: &Doc,
     o: &fmp12::layouts::LayoutObject,
@@ -4004,42 +4216,141 @@ fn portal_rows(
     found: &[usize],
 ) -> Vec<usize> {
     use fmp12::layouts::portal_flags;
-    let mut v = if to == from {
-        found.to_vec()
+    let filter = o
+        .portal_filter
+        .as_ref()
+        .filter(|_| o.portal_flags & portal_flags::FILTER != 0)
+        .map(|f| doc.db.calc_source(f, to));
+    // A plain portal's rows are the cached related set.
+    if filter.is_none() && o.portal_sort.is_empty() {
+        return if to == from {
+            found.to_vec()
+        } else {
+            doc.related(from, record, to)
+        };
+    }
+    let own: &[usize] = if to == from { found } else { &[] };
+    let make = || {
+        let mut v = if to == from {
+            found.to_vec()
+        } else {
+            doc.related(from, record, to)
+        };
+        doc.db.filter_portal(o, to, &mut v);
+        v
+    };
+    if filter.iter().flatten().all(|src| steady(&doc.db, src)) {
+        doc.portal(o, (from, record, to), own, make)
     } else {
-        doc.related(from, record, to)
-    };
-    let Some(t) = doc.db.table_of(to).map(|t| t.id) else {
-        return v;
-    };
-    if o.portal_flags & portal_flags::FILTER != 0
-        && let Some(f) = &o.portal_filter
+        make()
+    }
+}
+
+/// Whether calculation `src` gives the same until a record or a variable
+/// changes: no Get function or other function of the moment (nor a custom
+/// function, which may call one), no field evaluated when read.
+fn steady(db: &Database, src: &str) -> bool {
+    let s = src.to_lowercase();
+    let moving = ["get", "random", "evaluate", "sql", "names", "layout"];
+    if moving.iter().any(|w| s.contains(w))
+        || (db.custom_functions.list.iter()).any(|f| s.contains(&f.name.to_lowercase()))
     {
-        v.retain(|&r| doc.db.eval_tokens(f, t, to, Some(r)).truth());
+        return false;
     }
-    if !o.portal_sort.is_empty() {
-        let keys: Vec<(u32, engine::Order)> = o
-            .portal_sort
-            .iter()
-            .map(|k| {
-                let o = if k.descending {
-                    engine::Order::Descending
-                } else {
-                    engine::Order::Ascending
+    calc::parser::references(src, &|_| None)
+        .iter()
+        .all(|(_, f)| {
+            let mut named = db
+                .tables
+                .iter()
+                .filter_map(|t| t.field_by_name(f))
+                .peekable();
+            named.peek().is_some() && named.all(|f| f.kind == fmp12::schema::FieldKind::Normal)
+        })
+}
+
+/// The rows portal `id` (at `r`, its rows `row_h` high up to
+/// `rows_right`) is scrolled by this frame: the wheel over it (the layout
+/// then stays, when the portal has `max` rows out of sight), and the
+/// bar's arrows.
+fn portal_scrolled(ui: &egui::Ui, id: u64, r: Rect, rows_right: f32, row_h: f32, max: f32) -> f32 {
+    let mut by = 0.0;
+    if max > 0.0 && ui.rect_contains_pointer(r) {
+        by -= ui.input(|i| i.smooth_scroll_delta().y) / row_h.max(1.0);
+        ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+    }
+    let bar = Rect::from_x_y_ranges(rows_right..=r.right(), r.y_range());
+    if bar.width() >= 20.0 {
+        let half = [
+            (bar.with_max_y(bar.top() + 30.0), -1.0),
+            (bar.with_min_y(bar.bottom() - 30.0), 1.0),
+        ];
+        for (n, (at, step)) in half.into_iter().enumerate() {
+            let key = ui.scope_id().with(("portal_bar", id, n, r.top() as i32));
+            if ui.interact(at, key, egui::Sense::click()).clicked() {
+                by += step;
+            }
+        }
+    }
+    by
+}
+
+/// Whether Tab can give field `o` (its ancestors `anc`) the insertion
+/// point: [`draw_field`] draws an editor for it. A portal's field is
+/// judged on the first row, or is in the row that creates a record.
+fn tab_stop(
+    doc: &Doc,
+    o: &fmp12::layouts::LayoutObject,
+    anc: Vec<&fmp12::layouts::LayoutObject>,
+    (t, layout_to, record): (u32, u32, Option<usize>),
+    found: &[usize],
+) -> bool {
+    let Some((to, field, _)) = o.field else {
+        return false;
+    };
+    let portal = anc.iter().find(|a| a.kind == 9);
+    let owner = match (portal, portal.and_then(|p| p.portal), record) {
+        (None, ..) => owner_of(doc, o, t, layout_to, record),
+        (Some(p), Some((pto, ..)), Some(rec)) => {
+            let pto = (pto & 0xFFF) as u32;
+            let rows = portal_rows(doc, p, layout_to, rec, pto, found);
+            if rows.is_empty() {
+                // As `new_portal_row`, which draws no editor otherwise.
+                let modifiable = |t: &engine::Table| {
+                    doc.db.field_access(t.id, field as u32) == fmp12::security::MODIFIABLE
                 };
-                (k.field, o)
-            })
-            .collect();
-        engine::sort(&doc.db, t, &mut v, &keys);
-    }
-    v
+                return (to & 0xFFF) as u32 == pto
+                    && doc.db.creates_related(layout_to, pto).is_some()
+                    && doc.db.table_of(pto).is_some_and(modifiable);
+            }
+            doc.db.table_of(pto).map(|x| (x.id, rows.first().copied()))
+        }
+        _ => None,
+    };
+    let Some((t, Some(rec))) = owner else {
+        return false;
+    };
+    let field = field as u32;
+    let entered = |f: &engine::Field| {
+        f.calc.is_none()
+            && f.kind != fmp12::schema::FieldKind::Summary
+            && f.data_type != fmp12::schema::DataType::Container
+    };
+    doc.db
+        .table(t)
+        .and_then(|x| x.field(field))
+        .is_some_and(entered)
+        && doc.db.can_see(t, rec, field)
+        && doc.db.can_edit_field(t, rec, field)
 }
 
 /// Field `c` in a portal's empty last row: typing in it creates the
 /// related record (its match fields set) holding the text, and moves the
 /// cursor into that record's field. `Some(true)` when a record was
 /// created, `Some(false)` when the relationship's match field cannot take
-/// the key (APP-07 P10), `None` when nothing was typed.
+/// the key (APP-07 P10), `None` when nothing was typed. `only`: the
+/// portal's only row, which Tab enters.
+#[allow(clippy::too_many_arguments)]
 fn new_portal_row(
     ui: &mut egui::Ui,
     doc: &mut Doc,
@@ -4047,10 +4358,18 @@ fn new_portal_row(
     lk: &Look,
     r: Rect,
     (portal, from, record, to): (u64, u32, usize, u32),
+    only: bool,
 ) -> Option<bool> {
     let (_, field, rep) = c.field.filter(|f| (f.0 & 0xFFF) as u32 == to)?;
     let field = field as u32;
+    if doc.db.field_access(doc.db.table_of(to)?.id, field) != fmp12::security::MODIFIABLE {
+        return None;
+    }
     let id = ui.scope_id().with(("portal_new", portal, c.id));
+    if only && ui.data(|d| d.get_temp::<u64>(objects::focus_id())) == Some(c.id) {
+        objects::focus_taken(ui.ctx());
+        ui.memory_mut(|m| m.request_focus(id));
+    }
     let mut s = String::new();
     display::put_editor(ui, display::edit_rect(c, lk, r, &s), lk.edit(&mut s).id(id));
     if s.is_empty() {
@@ -4062,6 +4381,7 @@ fn new_portal_row(
     let nr = doc.db.new_related_record(from, record, to)?;
     let t = doc.db.table_of(to)?.id;
     doc.db.set_values(t, nr, &[(field, s.clone())]);
+    records::note_line(ui.ctx(), &doc.db, (t, nr), None);
     // The new row's field (as `draw_field` names it), the cursor after the text.
     let to_id = ui.scope_id().with(("field", c.id, nr, (rep as u32).max(1)));
     let mut st = egui::TextEdit::load_state(ui.ctx(), to_id).unwrap_or_default();
@@ -4104,6 +4424,27 @@ fn app_focus(ctx: &egui::Context) -> Option<(fmp12::scripts::FieldRef, String, (
         .then(|| (f.1, f.2, editing::selection(ctx, f.0)))
 }
 
+/// What summary field `field` shows: the found set's value (FND-06 §2.3;
+/// a running one up to the record), or for a field of another occurrence,
+/// that of the records related to the layout's.
+fn summary_value(
+    doc: &Doc,
+    c: &DrawCtx,
+    o: &fmp12::layouts::LayoutObject,
+    (t, rec, field): (u32, usize, u32),
+) -> calc::Value {
+    let to = o.field.map_or(0, |f| (f.0 & 0xFFF) as u32);
+    if t == c.table && (to == c.layout_to || !doc.db.is_related(c.layout_to, to)) {
+        let sort: Vec<u32> = c.sort.iter().map(|k| k.0).collect();
+        let shown = doc.shown(t, c.found, c.sort);
+        return shown.sums.at(&doc.db, (t, field), rec, c.found, &sort);
+    }
+    let set = c
+        .record
+        .map_or_else(Vec::new, |r| doc.related(c.layout_to, r, to));
+    engine::summarize(&doc.db, t, field, &set, &set)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_field(
     ui: &mut egui::Ui,
@@ -4120,7 +4461,9 @@ fn draw_field(
 ) {
     let key = engine::rep_key(field, rep);
     let def = doc.db.table(t).and_then(|x| x.field(field));
-    let is_calc = def.is_some_and(|f| f.calc.is_some());
+    let summary = def.is_some_and(|f| f.kind == fmp12::schema::FieldKind::Summary);
+    // Neither is typed in.
+    let is_calc = summary || def.is_some_and(|f| f.calc.is_some());
     let is_container = def.is_some_and(|f| f.data_type == fmp12::schema::DataType::Container);
     // LAY-08 §2.6: the text box; field text is drawn from the display list.
     let inner = display::text_box(lk, o.kind, r);
@@ -4207,10 +4550,11 @@ fn draw_field(
             }
             // Checkbox and radio button sets stay sets in a find request.
             if let (3 | 4, Some(vl)) = (o.display, o.value_list) {
-                let values = doc.db.value_list_values(vl);
+                let values = doc.list_items(vl);
+                let values = &values.0;
                 if let Some(v) = ui
                     .push_id(id, |ui| {
-                        controls::value_set(ui, lk, inner, o.display, &values, s, None)
+                        controls::value_set(ui, lk, inner, o.display, values, s, None)
                     })
                     .inner
                 {
@@ -4243,11 +4587,7 @@ fn draw_field(
                 };
                 let info = menus::context::field_info(&doc.db, t, plain);
                 menus::context::offer_field(&e, focus, plain, info.as_ref(), lk.font().size);
-                if ui
-                    .ctx()
-                    .data_mut(|d| d.remove_temp::<bool>(find_focus_id()))
-                    .is_some()
-                {
+                if take_find_focus(ui.ctx(), o.id) {
                     e.request_focus();
                 }
                 if e.has_focus() {
@@ -4266,7 +4606,7 @@ fn draw_field(
         (Mode::Find | Mode::Layout | Mode::Preview, _) | (Mode::Browse, None) => {}
         // FileMaker draws <No Access> for a field the account cannot see.
         (Mode::Browse, Some(rec)) if !doc.db.can_see(t, rec, field) => {
-            text(painter, "<No Access>", lk);
+            text(painter, engine::NO_ACCESS_TEXT, lk);
         }
         (Mode::Browse, Some(rec)) if is_container => {
             let v = doc.db.value_rep(t, rec, field, rep);
@@ -4276,8 +4616,12 @@ fn draw_field(
                     container::draw(ui, painter, lk, r, &v, (t, rec, field, rep))
                 })
                 .inner
+                && let was = doc.db.table(t).and_then(|x| x.records.get(rec).cloned())
                 && container::perform(&mut doc.db, a, (t, rec, field, rep))
             {
+                if (t, Some(rec)) != (c.table, c.record) {
+                    records::note_line(ui.ctx(), &doc.db, (t, rec), was);
+                }
                 *dirty = true;
             }
         }
@@ -4287,7 +4631,11 @@ fn draw_field(
                 || entry == FieldEntry::ViewOnly
                 || !doc.db.can_edit_field(t, rec, field) =>
         {
-            let value = doc.db.value_rep(t, rec, field, rep);
+            let value = if summary {
+                summary_value(doc, c, o, (t, rec, field))
+            } else {
+                doc.db.value_rep(t, rec, field, rep)
+            };
             if controls::concealed(o) {
                 let n = value.to_text().chars().count();
                 text(painter, &"\u{2022}".repeat(n), lk);
@@ -4320,8 +4668,14 @@ fn draw_field(
                 let stored = doc.db.stored_rep(t, rec, field, rep);
                 objects::formatted(doc, o, &doc.db.value_rep(t, rec, field, rep), stored)
             };
-            if ui.ctx().data(|d| d.get_temp::<u64>(objects::focus_id())) == Some(o.id) {
-                ui.ctx().data_mut(|d| d.remove::<u64>(objects::focus_id()));
+            let (wanted, row) = ui.ctx().data(|d| {
+                (
+                    d.get_temp::<u64>(objects::focus_id()),
+                    d.get_temp::<usize>(objects::focus_row_id()),
+                )
+            });
+            if c.current && wanted == Some(o.id) && row.is_none_or(|r| r == rec) {
+                objects::focus_taken(ui.ctx());
                 ui.memory_mut(|m| m.request_focus(edit_id));
             }
             // APP-12 §2.3: a Find/Replace match, selected in the field.
@@ -4342,16 +4696,15 @@ fn draw_field(
             // Pop-up menus and drop-down lists offer their value list.
             // So do checkbox sets and radio button sets.
             let choices = match (o.display, o.value_list) {
-                (1..=4, Some(vl)) => Some(doc.db.value_list_values(vl)),
+                (1..=4, Some(vl)) => Some(doc.list_items(vl)),
                 _ => None,
             };
             // Lists showing only their second field's values show those.
-            let labels = match (o.display, o.value_list) {
-                (1 | 2, Some(vl)) => doc.db.value_list_labels(vl),
-                _ => None,
-            }
-            .unwrap_or_default();
-            let label = |v: &String| labels.get(v).cloned().unwrap_or_else(|| v.clone());
+            let labels = choices.clone().filter(|_| o.display <= 2);
+            let label = |v: &String| {
+                let l = labels.as_ref().and_then(|l| l.1.get(v));
+                l.cloned().unwrap_or_else(|| v.clone())
+            };
             // A drop-down calendar writes the day in the file's date format.
             let calendar = (o.display == 6).then(|| doc.db.locale.clone());
             let cal_id = edit_id.with("calendar");
@@ -4365,7 +4718,7 @@ fn draw_field(
                     || ui.data(|d| d.get_temp::<bool>(list_id)).unwrap_or(false))
             {
                 let typed = doc.db.value_rep(t, rec, field, rep).to_text();
-                doc.db.completions(t, field, &typed)
+                doc.completions(t, field, &typed)
             } else {
                 Vec::new()
             };
@@ -4385,6 +4738,7 @@ fn draw_field(
                     .value_lists
                     .iter()
                     .find(|v| v.id == vl && matches!(v.source, Source::Custom(_)))
+                    .filter(|_| doc.db.value_list_access(vl) == fmp12::security::MODIFIABLE)
                     .map(|v| (v.id, v.name.clone())),
                 _ => None,
             };
@@ -4396,9 +4750,10 @@ fn draw_field(
                     .is_ok()
             {
                 *dirty = true;
+                doc.related_cache.refresh(&doc.db);
             }
             let choices = choices.map(|c| match (&editable, o.value_list) {
-                (Some(_), Some(vl)) => doc.db.value_list_values(vl),
+                (Some(_), Some(vl)) => doc.list_items(vl),
                 _ => c,
             });
             let mut changed = false;
@@ -4424,19 +4779,22 @@ fn draw_field(
             let info = menus::context::field_info(&doc.db, t, field);
             // APP-11: the value's style runs, drawn, and kept while typing.
             let styled = doc.db.styled_rep(t, rec, field, rep);
-            if let Some(s) = doc.db.table_mut(t, rec).and_then(|x| x.raw_mut(rec, key)) {
+            // Nothing counts as changed unless the text is, below.
+            let mut wrote = false;
+            if let Some(s) = doc.db.table_mut(t, rec).and_then(|x| x.raw_edit(rec, key)) {
                 let before = s.clone();
                 start = Some(before.clone());
                 match choices {
                     Some(values) => {
+                        let values = &values.0;
                         let mut picked = typed
                             .as_deref()
-                            .map(|v| controls::with_other(o.display, s, &values, v));
+                            .map(|v| controls::with_other(o.display, s, values, v));
                         if o.display >= 3 {
                             let other = allow_other.then_some(ask_id);
                             if let Some(v) = ui
                                 .push_id(edit_id, |ui| {
-                                    controls::value_set(ui, lk, inner, o.display, &values, s, other)
+                                    controls::value_set(ui, lk, inner, o.display, values, s, other)
                                 })
                                 .inner
                             {
@@ -4491,7 +4849,7 @@ fn draw_field(
                                     .selected_text(egui::RichText::new(label(s)).font(lk.font()))
                                     .width(inner.width())
                                     .show_ui(ui, |ui| {
-                                        for v in &values {
+                                        for v in values {
                                             if ui.selectable_label(s == v, label(v)).clicked() {
                                                 picked = Some(v.clone());
                                             }
@@ -4634,13 +4992,9 @@ fn draw_field(
                                 let resp = display::put_editor(ui, at, ed);
                                 menus::context::after_editor(ui, &resp, before);
                                 // New Record: the first field takes the focus.
-                                // ponytail: the first drawn, not the first in
-                                // the tab order.
                                 if entry != FieldEntry::Selectable
-                                    && ui
-                                        .ctx()
-                                        .data_mut(|d| d.remove_temp::<bool>(find_focus_id()))
-                                        .is_some()
+                                    && c.current
+                                    && take_find_focus(ui.ctx(), o.id)
                                 {
                                     resp.request_focus();
                                 }
@@ -4792,25 +5146,41 @@ fn draw_field(
                             read = true;
                         }
                         if leaving.is_some() {
+                            // A portal's row, to go back to (`keep_field`).
+                            let row = ((t, record) != (c.table, c.record)).then_some(rec);
                             // A modified field: OnObjectValidate (which can
                             // keep the focus in it), then OnObjectSave.
                             let m = egui::Id::NULL.with(("modified", t, rec, key));
                             if changed || ui.data(|d| d.get_temp::<bool>(m)).is_some() {
                                 let v = egui::Id::NULL.with(("bc_validate", o.id));
-                                ui.data_mut(|d| d.insert_temp(v, (edit_id, m)));
+                                ui.data_mut(|d| d.insert_temp(v, (edit_id, m, row)));
                                 events.push((o.id, event::OBJECT_VALIDATE));
                                 events.push((o.id, event::OBJECT_SAVE));
                             }
                             let x = egui::Id::NULL.with(("bc_exit", o.id));
-                            ui.data_mut(|d| d.insert_temp(x, edit_id));
+                            ui.data_mut(|d| d.insert_temp(x, (edit_id, row)));
                             events.push((o.id, event::OBJECT_EXIT));
                         }
                         edit_before = edit_before.or(leaving);
                     }
                 }
+                wrote = *s != before;
+            }
+            if wrote && let Some(tb) = doc.db.table_mut(t, rec) {
+                tb.changed();
             }
             if changed {
                 self::typed(ui, t, dirty);
+                let global = doc.db.table(t).is_some_and(|x| x.is_global(key));
+                // A related record: open with the layout's, as it was.
+                if (t, Some(rec)) != (c.table, c.record) && !global {
+                    let was = doc.db.table(t).and_then(|x| x.records.get(rec).cloned());
+                    let was = was.map(|mut x| {
+                        x.values.insert(key, start.clone().unwrap_or_default());
+                        x
+                    });
+                    records::note_line(ui.ctx(), &doc.db, (t, rec), was);
+                }
                 // APP-11: the runs follow the text typed.
                 if let Some(tb) = doc.db.table_mut(t, rec) {
                     let st = tb.styled(rec, key);
@@ -4818,7 +5188,7 @@ fn draw_field(
                 }
                 // A global's value is the table's: the record is neither
                 // opened nor stamped (REC-02 §2.2).
-                if doc.db.table(t).is_some_and(|x| x.is_global(key)) {
+                if global {
                     ui.data_mut(|d| d.insert_temp(global_typed_id(), true));
                     // REC-02 v1.1 §2.2, v1.2 J07–J09: relationships keep the
                     // value from before the typing (or paste) until the
@@ -5002,12 +5372,13 @@ fn commit_field(
     }
     let v = db
         .table(t)
-        .and_then(|x| x.records.get(rec)?.values.get(&field).cloned())
+        .and_then(|x| x.raw(rec, field).cloned())
         .unwrap_or_default();
     let v = if read {
         match db.entered_text(t, field, &v) {
             Ok(v) => v,
-            Err(msg) => {
+            Err(refusal) => {
+                let msg = refusal_text(&refusal);
                 ui.data_mut(|d| d.insert_temp(key, true));
                 return Some(msg);
             }
@@ -5017,6 +5388,30 @@ fn commit_field(
     };
     db.set_values(t, rec, &[(field, v)]);
     None
+}
+
+/// The refusal alert's message in the interface's language, French as in
+/// LAY-03 v1.12 §2.11.2 (🔸 FileMaker's English was not observed).
+fn refusal_text(r: &engine::Refusal) -> String {
+    use engine::Refusal::{Date, Timestamp};
+    match (r, i18n::french()) {
+        (Date(x), true) => format!(
+            "La valeur de cette rubrique doit être une date valable comprise entre \
+             l'an 1 et l'an 4000 au format “{x}”."
+        ),
+        (Timestamp(x), true) => format!(
+            "La valeur de cette rubrique doit être un horodatage valable compris entre \
+             1 et 4000 et inclure une heure correcte au format “{x}”."
+        ),
+        (Date(x), false) => format!(
+            "The value in this field must be a valid date between the years 1 and 4000, \
+             in the format “{x}”."
+        ),
+        (Timestamp(x), false) => format!(
+            "The value in this field must be a valid timestamp between the years 1 and 4000 \
+             and include a valid time, in the format “{x}”."
+        ),
+    }
 }
 
 /// A refused entry waiting for its alert (LAY-03 v1.12 §2.11.2): the
@@ -5033,6 +5428,11 @@ struct Refused {
 
 fn refused_id() -> egui::Id {
     egui::Id::NULL.with("bc_refused")
+}
+
+/// A refused entry waits for its alert's answer.
+fn entry_refused(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Refused>(refused_id())).is_some()
 }
 
 /// The refused-entry alert's size, frame included (LAY-03 v1.13 V71,
@@ -5230,12 +5630,10 @@ impl App {
                     // OnObjectSave and OnObjectExit do not fire.
                     kept = Some(o);
                     let v = egui::Id::NULL.with(("bc_validate", o));
-                    if let Some((edit, m)) = ctx.data(|d| d.get_temp::<(egui::Id, egui::Id)>(v)) {
-                        ctx.data_mut(|d| {
-                            d.insert_temp(m, true);
-                            d.insert_temp(edit.with("refocus"), true);
-                        });
-                        ctx.data_mut(|d| d.insert_temp(objects::focus_id(), o));
+                    type Left = (egui::Id, egui::Id, Option<usize>);
+                    if let Some((edit, m, row)) = ctx.data(|d| d.get_temp::<Left>(v)) {
+                        ctx.data_mut(|d| d.insert_temp(m, true));
+                        self.keep_field(&ctx, o, edit, row);
                     }
                 }
                 continue;
@@ -5252,11 +5650,9 @@ impl App {
                 if !self.run_pre(t, Default::default()) {
                     kept = Some(o);
                     let x = egui::Id::NULL.with(("bc_exit", o));
-                    if let Some(edit) = ctx.data(|d| d.get_temp::<egui::Id>(x)) {
-                        ctx.data_mut(|d| {
-                            d.insert_temp(edit.with("refocus"), true);
-                            d.insert_temp(objects::focus_id(), o);
-                        });
+                    type Left = (egui::Id, Option<usize>);
+                    if let Some((edit, row)) = ctx.data(|d| d.get_temp::<Left>(x)) {
+                        self.keep_field(&ctx, o, edit, row);
                     }
                 }
                 continue;
@@ -5270,6 +5666,7 @@ impl App {
         // Entering another field, unless the one left kept the focus.
         for o in entered.into_iter().filter(|_| kept.is_none()) {
             self.m8.focus = Some(o);
+            self.m8.portal_row = self.m8.entered_row;
             self.fire_object(o, event::OBJECT_ENTER);
         }
         if let Some(step) = self.pending_step.take() {
@@ -5312,14 +5709,32 @@ impl App {
             self.pending_script = Some(id);
         }
         if let Some((title, msg)) = self.messages.first().cloned() {
+            // FND-01 §2.8, alerts A and R: *Annuler* goes back to the found
+            // set before. ponytail: OK stands for *Continuer*, whose effect
+            // (and *Autre requête*'s) is not described.
+            let find = self.mode() == Mode::Find
+                && [toolbar::NO_RECORDS, toolbar::EMPTY_REQUEST]
+                    .iter()
+                    .any(|m| toolbar::tx(m) == msg);
             egui::Modal::new(egui::Id::NULL.with("script_dialog")).show(&ctx, |ui| {
                 ui.set_max_width(420.0);
                 if !title.is_empty() {
                     ui.heading(title);
                 }
                 ui.label(msg);
-                if ui.button("OK").clicked() {
+                // Enter and Escape close it, as an alert's OK.
+                let key = |k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+                let mut ok = key(egui::Key::Enter) | key(egui::Key::Escape);
+                let mut cancel = false;
+                ui.horizontal(|ui| {
+                    ok |= ui.button("OK").clicked();
+                    cancel = find && ui.button(tr("Cancel")).clicked();
+                });
+                if ok || cancel {
                     self.messages.remove(0);
+                }
+                if cancel {
+                    self.cancel_find();
                 }
             });
         }
@@ -5349,10 +5764,11 @@ impl App {
                 self.alert = None;
                 match i {
                     0 => self.revert_record(),
-                    1 if can_override && self.save_foreign() => {
-                        if let Some(own) = self.editing.take() {
-                            self.scripts_committed(own);
-                        }
+                    1 if can_override => {
+                        match self.editing {
+                            Some((t, r)) => self.finish_commit(t, r),
+                            None => self.save_foreign(),
+                        };
                     }
                     _ => {}
                 }
@@ -5368,12 +5784,37 @@ impl App {
         self.others_frame(&ctx);
     }
 
+    /// A trigger's False: the focus goes back to field object `o` (its
+    /// editor `edit`, in the portal row of record `row`), and the shortcut
+    /// it was left for is dropped.
+    fn keep_field(&mut self, ctx: &egui::Context, o: u64, edit: egui::Id, row: Option<usize>) {
+        self.edits.held = None;
+        objects::focus_taken(ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(edit.with("refocus"), true);
+            d.insert_temp(objects::focus_id(), o);
+            if let Some(r) = row {
+                d.insert_temp(objects::focus_row_id(), r);
+            }
+        });
+    }
+
     /// A refused date, time or timestamp entry (LAY-03 v1.12 §2.11.2): the
     /// warning alert with « Rétablir la rubrique » on the left and « OK »
     /// (the default) on the right. OK goes back to the field, its typed
     /// text and the insertion point after it; Rétablir gives the field its
     /// value before the edit back and leaves it, nothing stored.
     fn refused_alert(&mut self, ctx: &egui::Context) {
+        // egui gives a field no focus while the alert is the top layer.
+        if let Some((edit, typed)) = self.edits.back
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+        {
+            self.edits.back = None;
+            if !ctx.memory(|m| m.has_focus(edit)) {
+                ctx.memory_mut(|m| m.request_focus(edit));
+                set_cursor(ctx, edit, typed);
+            }
+        }
         let Some(rf) = ctx.data(|d| d.get_temp::<Refused>(refused_id())) else {
             return;
         };
@@ -5397,6 +5838,8 @@ impl App {
             ctx.data_mut(|d| d.insert_temp(rf.edit.with("refocus"), true));
             ctx.memory_mut(|m| m.request_focus(rf.edit));
             set_cursor(ctx, rf.edit, rf.typed);
+            self.edits.back = Some((rf.edit, rf.typed));
+            ctx.request_repaint();
             return;
         }
         let (t, rec, key) = rf.at;
@@ -5503,7 +5946,10 @@ impl App {
         if busy {
             ui.disable();
         }
-        let keys = keys && !busy;
+        // A modal dialog or alert open: the keys are its own.
+        let modal = ctx.memory(|m| m.top_modal_layer().is_some());
+        let keys = keys && !busy && !modal;
+        self.end_field_first(&ctx, keys);
         // Manage Database takes the keys (its type shortcuts) while open.
         // So does « Définir un Raccourci » (SCH-08 v1.6 §2.10).
         if keys && self.manage_db.is_none() && !custom_menus_ui::capturing(&ctx) {
@@ -5643,7 +6089,7 @@ impl App {
             self.focus_seen = app_focus(ui.ctx());
             // CAL-21, CAL-34: layout calculations see this window.
             let front = self.script_window().map(|mut w| {
-                w.found = Vec::new();
+                w.found = Default::default();
                 w.host.content = Some((content.x as f64, content.y as f64));
                 engine::Front(Some(std::sync::Arc::new(script::FrontWindow(w))))
             });
@@ -5721,6 +6167,7 @@ impl App {
             ]
             .map(f64::from);
             ctx.data_mut(|d| d.insert_temp(seen, now));
+            self.take_lines(ui.ctx());
             // Typing into a global opens no record (REC-02 §2.2).
             let global = ui
                 .ctx()
@@ -5783,6 +6230,17 @@ fn focus_tool_window(ctx: &egui::Context, key: &'static str) {
 /// Set on entering Find mode until a find field takes the focus.
 fn find_focus_id() -> egui::Id {
     egui::Id::NULL.with("bc_find_focus")
+}
+
+/// Field object `o` is the one to enter ([`App::find_focus`]; 0: any).
+fn take_find_focus(ctx: &egui::Context, o: u64) -> bool {
+    ctx.data_mut(|d| {
+        let mine = matches!(d.get_temp::<u64>(find_focus_id()), Some(x) if x == 0 || x == o);
+        if mine {
+            d.remove::<u64>(find_focus_id());
+        }
+        mine
+    })
 }
 
 /// Preferences key of VIS-58's check box: layout changes saved unasked.

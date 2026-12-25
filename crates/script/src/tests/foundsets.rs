@@ -173,7 +173,7 @@ fn layouts_keep_their_found_set() {
     ];
     let (_, o) = go(&mut h, steps);
     assert_eq!(o.result.to_text(), "2/1|2/2");
-    assert_eq!(h.win.found, [1, 2]);
+    assert_eq!(*h.win.found, [1, 2]);
     // The People list shows what the People form found.
     let mut h = TestHost::new(PEOPLE);
     go(
@@ -209,7 +209,7 @@ fn revert_on_another_layout() {
     let (mut h, [inv, _, cl, il]) = cascade_host();
     h.win = Window::new(&h.db, il);
     h.db.new_record(inv).unwrap();
-    h.win.found = vec![0, 1, 2];
+    h.win.found = vec![0, 1, 2].into();
     h.win.current = 2;
     let steps = vec![
         rawp(sid::OPEN_TRANSACTION, &[], 0, 0),
@@ -343,7 +343,7 @@ fn revert_a_delete_on_another_layout() {
         go(&mut h, steps);
         assert_eq!((h.win.layout, count(&h, inv)), (il, 2));
         let want: &[usize] = if seen { &[1] } else { &[0, 1] };
-        assert_eq!(h.win.found, want);
+        assert_eq!(*h.win.found, *want);
     }
 }
 

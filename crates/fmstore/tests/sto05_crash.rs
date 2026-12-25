@@ -571,7 +571,8 @@ fn failed_commit_keeps_the_old_file() {
             });
             assert!(r.is_err());
             if name == "grow" {
-                assert!(outcome(&s.abandon().io.bytes, &old_items, &None).is_old);
+                let o = outcome(&s.abandon().io.bytes, &old_items, &None);
+                assert!(o.is_old && o.check_ok, "{k}: {o:?}");
             }
         }
     }
@@ -598,6 +599,24 @@ fn files_on_disk() {
     #[cfg(windows)]
     assert!(same_file(&path, &dir.join("ONE.fmp12")));
     assert!(!same_file(&path, &dir.join("Two.fmp12")));
+
+    // Through a link: the file it names is replaced, with its mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let link = dir.join("Link.fmp12");
+        ok(symlink(&path, &link));
+        ok(std::fs::set_permissions(
+            &path,
+            PermissionsExt::from_mode(0o600),
+        ));
+        ok(write_atomic(&link, b"new"));
+        assert!(ok(std::fs::symlink_metadata(&link)).is_symlink());
+        assert_eq!(ok(std::fs::read(&path)), b"new");
+        let mode = ok(std::fs::metadata(&path)).permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        ok(write_atomic(&path, &b));
+    }
 
     let mut other = b.clone();
     other[0x801] ^= 1; // page 0 only

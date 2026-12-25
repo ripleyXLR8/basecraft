@@ -91,17 +91,38 @@ impl FileIo {
 /// Writes `bytes` to `path` so that a failure (full disk, crash) leaves
 /// either the old file or the new one, never half of it: a temporary file
 /// next to it, flushed, then renamed over it (an atomic replace on Windows
-/// and Unix).
+/// and Unix). A link stays one: the file it names is replaced; the new file
+/// keeps the old one's mode (std cannot copy a Windows access list: it
+/// takes the folder's).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_if(path, bytes, || Ok(()))
+}
+
+/// [`write_atomic`], given up when `check` fails just before the rename.
+pub fn write_atomic_if(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let real = std::fs::canonicalize(path);
+    let path = real.as_deref().unwrap_or(path);
+    let old = std::fs::metadata(path).ok().map(|m| m.permissions());
     // A rename would replace a read-only file on Unix.
-    if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+    if old.as_ref().is_some_and(|p| p.readonly()) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".basecraft-tmp");
     let tmp = PathBuf::from(tmp);
     let r = File::create(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|mut f| {
+            if let Some(p) = old {
+                f.set_permissions(p)?;
+            }
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
+        .and_then(|()| check())
         .and_then(|()| std::fs::rename(&tmp, path));
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -453,8 +474,12 @@ impl<I: PageIo> Session<I> {
     ///
     /// Spec silent (🔸 §5) on a commit that grows or shrinks the file:
     /// new pages are written and synced before the old ones that link to
-    /// them (a full disk or a crash there leaves the old content), and the
-    /// file is cut after all page writes.
+    /// them, and the file is cut after all page writes. A full disk or a
+    /// crash there leaves the old content. After a crash (not a full disk:
+    /// the commit is undone) in a commit that adds an index level, the next
+    /// opening still refuses the file, and Recover is needed: the added
+    /// index pages have a kind the old page 1 does not allow. The pages a
+    /// crash left at the end stay in the file.
     ///
     /// When a write fails, the pages are put back as they were, page 0
     /// last, and the session goes on from the state before the commit. If

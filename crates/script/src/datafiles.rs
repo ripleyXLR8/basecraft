@@ -211,17 +211,12 @@ impl Engine {
                     _ => encode(&v.to_text(), s.arg, lf),
                 };
                 let f = self.more.files.get(&id).ok_or(FILE_MISSING)?.clone();
-                let mut data = host.file_read(&f.path)?;
                 // 🔸 a position moved past the end: zeros up to it.
-                if data.len() < f.pos {
-                    data.resize(f.pos, 0);
-                }
-                let pos = datasteps::write_at(&mut data, f.pos, &bytes);
-                if let Err(e) = host.file_write(&f.path, &data, false) {
+                if let Err(e) = host.file_write_at(&f.path, f.pos, &bytes) {
                     return write_result(Err(e), &f.path);
                 }
                 if let Some(x) = self.more.files.get_mut(&id) {
-                    x.pos = pos;
+                    x.pos = f.pos + bytes.len();
                 }
                 Ok(Flow::Next)
             }

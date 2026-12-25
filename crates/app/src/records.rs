@@ -473,7 +473,7 @@ struct FolderDialog {
     options: fmstore::textio::FolderOptions,
 }
 
-struct Export {
+pub(crate) struct Export {
     format: Format,
     /// Export order: (table occurrence, field).
     fields: Vec<(u32, u32)>,
@@ -562,7 +562,7 @@ pub struct Dialogs {
     folder: Option<FolderDialog>,
     xml: Option<XmlDialog>,
     odbc: Option<OdbcDialog>,
-    export: Option<Export>,
+    pub(crate) export: Option<Export>,
     /// Omit Multiple's count; whether it was selected on opening.
     omit: Option<(String, bool)>,
     confirm: Option<Confirm>,
@@ -699,7 +699,7 @@ impl App {
     }
 
     /// Record ids of every found set, to rebuild them after deletions.
-    fn found_ids(&self) -> BTreeMap<u32, Vec<u32>> {
+    pub(crate) fn found_ids(&self) -> BTreeMap<u32, Vec<u32>> {
         let Some(d) = self.doc.as_ref() else {
             return BTreeMap::new();
         };
@@ -717,7 +717,7 @@ impl App {
             .collect()
     }
 
-    fn restore_found(&mut self, ids: BTreeMap<u32, Vec<u32>>) {
+    pub(crate) fn restore_found(&mut self, ids: BTreeMap<u32, Vec<u32>>) {
         let Some(d) = self.doc.as_ref() else { return };
         for (t, list) in ids {
             let Some(tbl) = d.db.table(t) else { continue };
@@ -808,7 +808,7 @@ impl App {
         self.current.insert(t, at);
         // A new record: its serials on commit come at its commit (N08).
         self.created = Some((t, r));
-        self.dirty = true;
+        self.changed(t);
         self.fire(fmp12::triggers::event::RECORD_LOAD);
     }
 
@@ -1739,7 +1739,7 @@ impl App {
 
     /// The save dialog offers every type; the file's extension picks it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn write_export(&mut self, _ctx: &egui::Context, ex: &mut Export) {
+    pub(crate) fn write_export(&mut self, _ctx: &egui::Context, ex: &mut Export) {
         let name = self.doc.as_ref().map_or(String::new(), |d| d.name.clone());
         let mut dlg = rfd::FileDialog::new().set_file_name(format!("{name}.csv"));
         for f in EXPORT_FORMATS {
@@ -1755,8 +1755,12 @@ impl App {
         {
             ex.format = f;
         }
+        if crate::windows::is_open(&self.open_paths(), &p) {
+            self.error = Some(crate::windows::open_already(&p));
+            return;
+        }
         if let Some((_, bytes)) = self.export_bytes(ex)
-            && let Err(e) = std::fs::write(p, bytes)
+            && let Err(e) = fmstore::session::write_atomic(&p, &bytes)
         {
             self.error = Some(e.to_string());
         }
@@ -1946,6 +1950,12 @@ impl App {
             self.relookup();
             return;
         }
+        let foreign = |t: u32| fmp12::graph::external_source(t).is_some();
+        if let Some((pt, r)) = row.filter(|r| foreign(r.0)) {
+            self.delete_foreign(pt, r);
+            self.m8.portal_row = None;
+            return;
+        }
         if let Some((pt, r)) = row {
             let ids = self.found_ids();
             if let Some(d) = self.doc.as_mut() {
@@ -1960,7 +1970,16 @@ impl App {
         match c {
             Confirm::Delete => {
                 if let Some(r) = self.current_record() {
-                    self.delete_records(&[r]);
+                    match foreign(tb) {
+                        true => self.delete_foreign(tb, r),
+                        false => self.delete_records(&[r]),
+                    }
+                }
+            }
+            // Not done on another file's table (docs/GAPS.md).
+            Confirm::DeleteAll if foreign(tb) => {
+                if let Some(d) = self.doc.as_mut() {
+                    d.db.access.denied = Some(engine::RECORD_DENIED);
                 }
             }
             Confirm::DeleteAll => {

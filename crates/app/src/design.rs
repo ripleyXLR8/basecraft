@@ -2919,6 +2919,7 @@ impl Designer {
         let size = Vec2::new(ruler + GUTTER + l.width as f32 + 60.0, ruler + total + 60.0)
             .max(ui.available_size());
         let (resp, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
+        let resp = crate::chrome::named(resp, panes::t("Layout area"));
         let o0 = resp.rect.min + Vec2::new(ruler + GUTTER, ruler);
         self.canvas_origin = o0;
         let to_screen = |r: Rect| r.translate(o0.to_vec2());
@@ -3366,9 +3367,11 @@ impl Designer {
                 ui.horizontal(|ui| {
                     ui.label(tr("Layout width"));
                     let mut w = self.layout.width;
-                    if ui
-                        .add(egui::DragValue::new(&mut w).range(1.0..=32000.0))
-                        .changed()
+                    if crate::chrome::named(
+                        ui.add(egui::DragValue::new(&mut w).range(1.0..=32000.0)),
+                        tr("Layout width"),
+                    )
+                    .changed()
                     {
                         self.touch("width");
                         self.layout.width = w;
@@ -3399,13 +3402,15 @@ impl Designer {
         ui.horizontal(|ui| {
             ui.label(tr("Height"));
             let mut h = p.height;
-            if ui
-                .add(
+            if crate::chrome::named(
+                ui.add(
                     egui::DragValue::new(&mut h)
                         .range(1.0..=10000.0)
                         .suffix(" pt"),
-                )
-                .changed()
+                ),
+                tr("Height"),
+            )
+            .changed()
             {
                 self.touch("part-height");
                 resize_part(&mut self.layout, i, h - p.height);
@@ -3439,7 +3444,7 @@ impl Designer {
             ui.horizontal(|ui| {
                 ui.label(tr("Name"));
                 let mut n = o.name.clone();
-                if ui.text_edit_singleline(&mut n).changed() {
+                if crate::chrome::named(ui.text_edit_singleline(&mut n), tr("Name")).changed() {
                     self.touch("name");
                     if let Some(x) = self.object_mut(id) {
                         x.name = n;
@@ -3465,11 +3470,14 @@ impl Designer {
             for row in [[0usize, 1], [2, 3], [4, 5]] {
                 for i in row {
                     ui.label(tr(["Left", "Top", "Right", "Bottom", "Width", "Height"][i]));
-                    ui.add(
-                        egui::DragValue::new(&mut shown[i])
-                            .speed(1.0 / k)
-                            .max_decimals(if k == 1.0 { 1 } else { 3 })
-                            .suffix(unit),
+                    crate::chrome::named(
+                        ui.add(
+                            egui::DragValue::new(&mut shown[i])
+                                .speed(1.0 / k)
+                                .max_decimals(if k == 1.0 { 1 } else { 3 })
+                                .suffix(unit),
+                        ),
+                        tr(["Left", "Top", "Right", "Bottom", "Width", "Height"][i]),
                     );
                 }
                 ui.end_row();
@@ -3699,7 +3707,7 @@ impl Designer {
                         })
                 };
                 let mut pick = None;
-                egui::ComboBox::from_id_salt("font")
+                let r = egui::ComboBox::from_id_salt("font")
                     .selected_text(name(cur))
                     .width(160.0)
                     .show_ui(ui, |ui| {
@@ -3710,19 +3718,22 @@ impl Designer {
                             }
                         }
                     });
+                crate::chrome::named(r.response, tr("Font"));
                 if let Some(i) = pick {
                     self.set_prop(ids, "font", prop::FONT_FAMILY, Some(theme::Value::Enum(i)));
                 }
                 ui.end_row();
                 ui.label(tr("Size"));
                 let mut sz = lk.font_size as f64;
-                if ui
-                    .add(
+                if crate::chrome::named(
+                    ui.add(
                         egui::DragValue::new(&mut sz)
                             .range(4.0..=500.0)
                             .suffix(" pt"),
-                    )
-                    .changed()
+                    ),
+                    tr("Size"),
+                )
+                .changed()
                 {
                     self.set_prop(ids, "size", prop::FONT_SIZE, Some(pt(sz)));
                 }
@@ -3745,11 +3756,9 @@ impl Designer {
                             "underline" => "Underline",
                             _ => "Strikethrough",
                         };
-                        if ui
-                            .selectable_label(on, egui::RichText::new(label).strong())
-                            .on_hover_text(tr(tip))
-                            .clicked()
-                        {
+                        let r = ui.selectable_label(on, egui::RichText::new(label).strong());
+                        let r = crate::chrome::named(r, tr(tip));
+                        if r.on_hover_text(tr(tip)).clicked() {
                             let v = if on { no } else { yes };
                             self.set_prop(ids, what, p, Some(theme::Value::Enum(v)));
                         }
@@ -3758,7 +3767,7 @@ impl Designer {
                 ui.end_row();
                 ui.label(tr("Color"));
                 let mut c = lk.color;
-                if ui.color_edit_button_srgba(&mut c).changed() {
+                if crate::chrome::named(ui.color_edit_button_srgba(&mut c), tr("Color")).changed() {
                     let v = theme::Value::Color(rgba(c));
                     self.set_styles(ids, "text", |s| {
                         let s = theme::with_local_prop(s, TEXT, NORMAL, prop::COLOR, None);
@@ -3775,11 +3784,8 @@ impl Designer {
                         (3, "R", "Align Right"),
                         (4, "J", "Justify"),
                     ] {
-                        if ui
-                            .selectable_label(cur == v, label)
-                            .on_hover_text(tr(tip))
-                            .clicked()
-                        {
+                        let r = crate::chrome::named(ui.selectable_label(cur == v, label), tr(tip));
+                        if r.on_hover_text(tr(tip)).clicked() {
                             self.set_prop(
                                 ids,
                                 "align",
@@ -3955,7 +3961,7 @@ impl Designer {
         let to = (to_ref & 0xFFF) as u32;
         ui.label(tr("Field"));
         let mut new_to = to;
-        egui::ComboBox::from_id_salt("data_to")
+        let r = egui::ComboBox::from_id_salt("data_to")
             .selected_text(
                 doc.db
                     .occurrences
@@ -3968,13 +3974,14 @@ impl Designer {
                     ui.selectable_value(&mut new_to, t.id, &t.name);
                 }
             });
+        crate::chrome::named(r.response, tr("Table"));
         let fields: Vec<(u32, String)> = doc
             .db
             .table_of(new_to)
             .map(|t| t.fields.iter().map(|f| (f.id, f.name.clone())).collect())
             .unwrap_or_default();
         let mut new_field = field as u32;
-        egui::ComboBox::from_id_salt("data_field")
+        let r = egui::ComboBox::from_id_salt("data_field")
             .selected_text(
                 fields
                     .iter()
@@ -3986,6 +3993,7 @@ impl Designer {
                     ui.selectable_value(&mut new_field, *id, name);
                 }
             });
+        crate::chrome::named(r.response, tr("Field"));
         if (new_to, new_field) != (to, field as u32) && fields.iter().any(|f| f.0 == new_field) {
             self.touch("field");
             if let Some(x) = self.object_mut(o.id) {
@@ -4002,13 +4010,14 @@ impl Designer {
             CONTROLS[..last].iter().position(|c| c.0 == o.display)
         };
         let mut d = cur;
-        egui::ComboBox::from_id_salt("data_display")
+        let r = egui::ComboBox::from_id_salt("data_display")
             .selected_text(cur.map_or("…", |i| tr(CONTROLS[i].2)))
             .show_ui(ui, |ui| {
                 for (i, c) in CONTROLS.iter().enumerate() {
                     ui.selectable_value(&mut d, Some(i), tr(c.2));
                 }
             });
+        crate::chrome::named(r.response, tr("Control style"));
         if d != cur
             && let Some(i) = d
         {
@@ -4053,7 +4062,7 @@ impl Designer {
                 v.and_then(|v| doc.db.value_lists.iter().find(|x| x.id == v))
                     .map_or(tr("<None>").to_string(), |x| x.name.clone())
             };
-            egui::ComboBox::from_id_salt("data_vl")
+            let r = egui::ComboBox::from_id_salt("data_vl")
                 .selected_text(name(vl))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut vl, None, tr("<None>"));
@@ -4061,6 +4070,7 @@ impl Designer {
                         ui.selectable_value(&mut vl, Some(v.id), &v.name);
                     }
                 });
+            crate::chrome::named(r.response, tr("Value list"));
             if vl != o.value_list {
                 self.touch("valuelist");
                 for x in self
@@ -4107,7 +4117,7 @@ impl Designer {
         let t = (to & 0xFFF) as u32;
         ui.label(tr("Show related records from"));
         let mut nt = t;
-        egui::ComboBox::from_id_salt("portal_to")
+        let r = egui::ComboBox::from_id_salt("portal_to")
             .selected_text(
                 doc.db
                     .occurrences
@@ -4120,12 +4130,19 @@ impl Designer {
                     ui.selectable_value(&mut nt, x.0, x.1);
                 }
             });
+        crate::chrome::named(r.response, tr("Show related records from"));
         let (mut r, mut f) = (rows, first);
         ui.horizontal(|ui| {
             ui.label(tr("Initial row"));
-            ui.add(egui::DragValue::new(&mut f).range(1..=1000));
+            crate::chrome::named(
+                ui.add(egui::DragValue::new(&mut f).range(1..=1000)),
+                tr("Initial row"),
+            );
             ui.label(tr("Number of rows"));
-            ui.add(egui::DragValue::new(&mut r).range(1..=1000));
+            crate::chrome::named(
+                ui.add(egui::DragValue::new(&mut r).range(1..=1000)),
+                tr("Number of rows"),
+            );
         });
         if (nt, r, f) != (t, rows, first) {
             self.touch("portal");

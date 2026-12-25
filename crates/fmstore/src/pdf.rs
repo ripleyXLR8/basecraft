@@ -845,8 +845,14 @@ fn put_shape(o: &mut Out, shape: &Shape, g: &Group, fonts: &mut [FontUse]) {
     {
         // y is down here: q clockwise quarter turns about the centre are
         // (x, y) → (x cos − y sin, x sin + y cos).
-        let q = crate::layouts::clockwise_quarters(*tenths).unwrap_or(0);
-        let (cos, sin) = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][usize::from(q)];
+        // Other angles (a chart's axis labels) turn the same way.
+        let (cos, sin) = match crate::layouts::clockwise_quarters(*tenths) {
+            Some(q) => [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][usize::from(q)],
+            None => {
+                let a = -((*tenths % 3600) as f64 / 10.0).to_radians();
+                (a.cos(), a.sin())
+            }
+        };
         let (cx, cy) = (
             (bounds.left + bounds.right) / 2.0,
             (bounds.top + bounds.bottom) / 2.0,

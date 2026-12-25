@@ -14,6 +14,17 @@ pub(crate) struct Recs<'a> {
     pub host: &'a mut dyn Host,
 }
 
+impl Recs<'_> {
+    /// The found set without records that no longer exist.
+    fn drop_missing(&mut self) {
+        let table = Engine::context(self.host).0;
+        let n = self.host.db().table(table).map_or(0, |t| t.records.len());
+        let w = self.host.window();
+        w.found.retain(|&r| r < n);
+        w.current = w.current.min(w.found.len().saturating_sub(1));
+    }
+}
+
 /// A record step's result as the engine's: 0 is `Ok`.
 pub(crate) fn code(r: Result<u16, RecordError>) -> Result<(), u32> {
     match r {
@@ -124,6 +135,12 @@ impl Records for Recs<'_> {
     fn discard(&mut self) {
         let open = self.e.open.clone();
         self.e.close_open();
+        self.host.db().undo_foreign();
+        // A new record of another file is gone with it: [`Self::delete`]
+        // takes it out of the found set, here when it is not the open one.
+        if !matches!(open, Some((_, _, None))) {
+            self.drop_missing();
+        }
         if let Some((table, r, Some(rec))) = open
             && let Some(t) = self.host.db().tables.iter_mut().find(|t| t.id == table)
             && let Some(x) = t.records.get_mut(r)
@@ -133,8 +150,18 @@ impl Records for Recs<'_> {
     }
 
     fn delete(&mut self) -> Result<(), RecordError> {
-        if let (table, _, Some(r)) = Engine::context(self.host) {
+        let (table, _, Some(r)) = Engine::context(self.host) else {
+            return Ok(());
+        };
+        let db = self.host.db();
+        let Some(t) = db.foreign(table).and_then(|d| d.table(table)) else {
             delete_records(self.host, table, &[r]);
+            return Ok(());
+        };
+        if r >= t.records.len() {
+            self.drop_missing();
+        } else if let Err(code) = self.e.delete_foreign(self.host, table, r) {
+            self.host.db().access.denied = Some(code);
         }
         Ok(())
     }

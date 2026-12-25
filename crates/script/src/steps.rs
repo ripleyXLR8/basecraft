@@ -1022,11 +1022,18 @@ impl Engine {
             // revert on error says; the detail names this step (§2.10, X42,
             // X46).
             COMMIT_TRANSACTION => (|| {
-                if let Err(c) = self.commit(host) {
+                // Other files are written now, before this one: the block
+                // is reverted when one cannot be. 🔸 The detail then says why
+                // too: of several files, some may be written already.
+                let r = self.commit(host).map_err(|c| (c, String::new()));
+                if let Err((c, why)) = r.and_then(|()| host.save_external()) {
                     let Some(level) = self.revert_transaction(host) else {
                         return Err(c);
                     };
                     self.error_detail = crate::location(frame, s);
+                    if !why.is_empty() {
+                        self.error_detail += &format!("\r{why}");
+                    }
                     return Ok(Flow::Reverted(level, c));
                 }
                 self.transaction = None;
@@ -1160,13 +1167,15 @@ impl Engine {
             .ok_or(error::RECORD_MISSING)?;
         let table = host.db().table_of(pto).ok_or(err::TABLE_MISSING)?.id;
         if dialog {
-            return Ok(confirm_delete(
-                "Permanently delete this related record?",
-                table,
-                vec![r],
-            ));
+            let d = Dialog {
+                message: "Permanently delete this related record?".into(),
+                buttons: vec!["Delete".into(), "Cancel".into()],
+                ..Default::default()
+            };
+            let pending = Pending::PortalRow { table, record: r };
+            return Ok(Flow::Suspend(Suspend::Dialog(d), pending));
         }
-        delete_records(host, table, &[r]);
+        self.delete_portal_record(host, table, r)?;
         host.window().portal_row = 0;
         Ok(Flow::Next)
     }

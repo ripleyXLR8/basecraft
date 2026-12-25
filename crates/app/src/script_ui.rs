@@ -615,8 +615,8 @@ impl App {
         let db = if c.records == PrintRecords::Blank {
             // A copy with one empty record (no auto-enter): the file's
             // records are left alone.
-            let mut db = d.db.clone();
-            found = vec![db.tables.iter_mut().find(|x| x.id == t)?.new_record()];
+            let (db, r) = d.db.with_blank_record(t)?;
+            found = vec![r];
             blank = db;
             &blank
         } else {

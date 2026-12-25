@@ -311,13 +311,14 @@ impl Database {
     /// Whether the account may do `action` on `record` of `table` (`None`
     /// for a record not created yet). An action limited by a calculation
     /// is allowed where the calculation is true for the record.
-    /// Another file's table is only viewed, as its own account may.
+    /// Another file's table: as its own account may, and only viewed when
+    /// that file is not written ([`crate::Origin`]).
     pub fn can(&self, action: Action, table: u32, record: Option<usize>) -> bool {
         if fmp12::graph::external_source(table).is_some() {
             let db = self.foreign(table).unwrap_or(self);
-            return action == Action::View
-                && db.table(table).is_some()
-                && record.is_none_or(|r| !db.access.hidden.contains(&(table, r)));
+            return db.table(table).is_some()
+                && record.is_none_or(|r| !db.access.hidden.contains(&(table, r)))
+                && (action == Action::View || self.origin_can(action, table, record));
         }
         let Some(set) = self.set() else {
             return true;
@@ -342,6 +343,9 @@ impl Database {
     /// [`security::NO_ACCESS`].
     pub fn field_access(&self, table: u32, field: u32) -> u8 {
         if fmp12::graph::external_source(table).is_some() {
+            if let Some(a) = self.origin_access(table, field) {
+                return a;
+            }
             let set = self.foreign(table).unwrap_or(self).set();
             let id = fmp12::graph::native_id(table);
             return set.map_or(security::VIEW_ONLY, |s| {

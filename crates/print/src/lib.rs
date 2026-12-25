@@ -1208,20 +1208,32 @@ impl Out {
                 chart::Shape::Polygon { points, fill } => {
                     self.poly(points, true, Some(rgb(*fill)), None)
                 }
-                chart::Shape::Circle { c, r, fill, .. } => self.shape(Shape::Path {
+                chart::Shape::Circle { c, r, fill, stroke } => self.shape(Shape::Path {
                     bounds: bounds((c.0 - r, c.1 - r, 2.0 * r, 2.0 * r)),
                     geometry: Geometry::Ellipse,
                     fill: Some(rgb(*fill)),
-                    stroke: None,
+                    stroke: Some(Stroke {
+                        width: 1.0,
+                        rgb: rgb(*stroke),
+                    }),
                     dash: Dash::Solid,
                 }),
                 chart::Shape::Text {
                     x,
                     y,
+                    angle,
                     size,
                     color,
                     text,
-                } => self.chart_text(*x, *y, *size, *color, text),
+                } => {
+                    let from = self.shape_count();
+                    self.chart_text(*x, *y, *size, *color, text);
+                    let tenths = (f64::from(*angle) * 10.0).round() as u64;
+                    if tenths > 0 {
+                        let about = bounds((*x - 1.0, *y - 1.0, 2.0, 2.0));
+                        self.turn_since(from, about, tenths);
+                    }
+                }
             }
         }
     }
@@ -1732,7 +1744,8 @@ fn draw_band(
         if o.kind == 9 {
             portal(out, ctx, o, looks, fr, band.record);
         }
-        if !tenths.is_multiple_of(3600) {
+        // An object turns by quarters only (LAY-06 v1.7).
+        if !tenths.is_multiple_of(3600) && tenths.is_multiple_of(900) {
             out.turn_since(from, bounds(r), tenths);
         }
     }

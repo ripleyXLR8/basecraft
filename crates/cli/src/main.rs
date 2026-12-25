@@ -197,6 +197,15 @@ impl Doc {
         json!({ "id": t.records[i].id, "fields": fields })
     }
 
+    /// Refuses `out` when it names the open file: a copy, an export or an
+    /// XML file there would destroy it.
+    fn not_itself(&self, out: &str) -> Res<()> {
+        match same_file(std::path::Path::new(out), std::path::Path::new(&self.path)) {
+            true => Err(format!("{out}: this would replace the open file")),
+            false => Ok(()),
+        }
+    }
+
     /// Save a Copy As (STO-07, `fmstore::copies`): `kind` copy,
     /// compacted, clone or self-contained; the open file is unchanged.
     fn save_copy(&mut self, out: &str, kind: &str) -> Res<Json> {
@@ -215,12 +224,9 @@ impl Doc {
         let bytes = self.db.save(&self.file).map_err(|e| e.to_string())?;
         let copy = fmstore::copies::save_copy(&bytes, k).map_err(|e| e.to_string())?;
         let disk = self.file.to_disk(copy).map_err(|e| e.to_string())?;
-        let to = std::path::Path::new(out);
         // A clone there would lose every record.
-        if same_file(to, std::path::Path::new(&self.path)) {
-            return Err(format!("{out}: a copy must not replace the open file"));
-        }
-        write_atomic(to, &disk).map_err(|e| format!("{out}: {e}"))?;
+        self.not_itself(out)?;
+        write_atomic(std::path::Path::new(out), &disk).map_err(|e| format!("{out}: {e}"))?;
         // A clone has no records, so no container data.
         if k != CopyKind::Clone
             && let Some(dir) = std::path::Path::new(out).parent()
@@ -242,6 +248,7 @@ impl Doc {
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         let xml = script::xmlcopy::save_as_xml(&file, name, false, false)?;
+        self.not_itself(out)?;
         std::fs::write(out, xml).map_err(|e| format!("{out}: {e}"))?;
         Ok(json!({ "saved": out }))
     }
@@ -253,6 +260,7 @@ impl Doc {
     /// leaves the file as it was; the file it opened is refused when
     /// another program changed it since.
     fn save(&mut self, out: &str, in_place: bool) -> Res<Json> {
+        use std::io::ErrorKind::NotFound;
         let bytes = self.db.save(&self.file).map_err(|e| e.to_string())?;
         // An encrypted file is written encrypted again (FORMAT.md §17).
         let disk = self
@@ -268,6 +276,8 @@ impl Doc {
         let session = match in_place && own && !self.file.is_encrypted() {
             true => match Session::open_path(path) {
                 Ok(s) => Some(s),
+                // Deleted or moved since: written whole, below.
+                Err(SessionError::Io(e)) if e.kind() == NotFound => None,
                 Err(SessionError::Io(e)) => return Err(format!("{out}: {e}")),
                 Err(_) => None,
             },
@@ -285,7 +295,11 @@ impl Doc {
             s.close().map_err(|e| format!("{out}: {e}"))?;
         } else {
             if own {
-                check(&std::fs::read(path).map_err(|e| format!("{out}: {e}"))?)?;
+                match std::fs::read(path) {
+                    Ok(now) => check(&now)?,
+                    Err(e) if e.kind() == NotFound => {}
+                    Err(e) => return Err(format!("{out}: {e}")),
+                }
             }
             write_atomic(path, &disk).map_err(|e| format!("{out}: {e}"))?;
             if own {
@@ -1017,6 +1031,10 @@ mod tests {
             assert!(std::fs::read(&p).unwrap() == theirs);
             a.save(&p, in_place).unwrap();
             b.save(&format!("{p}.other.fmp12"), false).unwrap();
+            // Deleted since: nothing there to protect, written again.
+            std::fs::remove_file(&p).unwrap();
+            a.save(&p, in_place).unwrap();
+            assert!(Doc::open(&p, None).is_ok());
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1031,6 +1049,10 @@ mod tests {
         for kind in ["clone", "copy"] {
             assert!(d.save_copy(&p, kind).is_err());
         }
+        assert!(d.save_xml(&p).is_err());
+        let to_itself = ["Shop", "--format", "fmp12", "-o", &p].map(String::from);
+        assert!(run(&mut d, "export", &opts(&to_itself).unwrap()).is_err());
+        assert!(std::fs::read(&p).unwrap() == before);
         let blocked = dir.join("Shop.fmp12.basecraft-tmp");
         std::fs::create_dir(&blocked).unwrap();
         let t = d.db.tables[0].id;

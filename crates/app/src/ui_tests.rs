@@ -20,6 +20,26 @@ pub(crate) fn harness_for(app: App) -> Harness<'static, App> {
     harness_dt(app, 0.25)
 }
 
+/// The controls on screen that take a click or the keyboard and have no
+/// name for screen readers.
+pub(crate) fn unnamed(h: &Harness<'_, App>) -> Vec<String> {
+    use egui::accesskit::{Action, Role};
+    (h.root().query_all(egui_kittest::kittest::by()))
+        .filter(|n| {
+            let a = n.accesskit_node();
+            let takes = |x| a.data().supports_action(x);
+            (takes(Action::Click) || takes(Action::Focus))
+                && a.label().is_none_or(|l| l.trim().is_empty())
+                // Selectable words, and egui's own scroll bars.
+                && !matches!(a.role(), Role::Label | Role::ScrollBar)
+        })
+        .map(|n| {
+            let a = n.accesskit_node();
+            format!("{:?} {:?} at {:?}", a.role(), a.value(), n.rect())
+        })
+        .collect()
+}
+
 /// A harness whose steps last `step_dt` seconds (a double click needs
 /// two clicks within 0.3 s).
 pub(crate) fn harness_dt(app: App, step_dt: f32) -> Harness<'static, App> {
@@ -4729,9 +4749,26 @@ fn open_files_are_not_replaced() {
         assert!(std::fs::read(&p).unwrap() == bytes);
         assert!(std::fs::read(&second).unwrap() == bytes);
     }
+    // Nor do exported records, which FileMaker's format is offered for.
+    app.open_export();
+    let mut ex = app.m8.export.take().unwrap();
+    for t in [&p, &second] {
+        launch::SAVE_AS.with(|s| *s.borrow_mut() = Some(t.clone()));
+        app.write_export(&ctx, &mut ex);
+        assert!(app.error.take().is_some(), "{}", t.display());
+        assert!(std::fs::read(t).unwrap() == bytes);
+    }
     let copy = dir.join("Copy.fmp12");
     app.save_to(&ctx, true, Some(copy.clone()), CopyKind::Clone, true);
     assert!(app.error.is_none() && copy.exists());
+    // A file waiting for its encryption password is open too.
+    let enc = include_bytes!("../../fmp12/tests/fixtures/ear/blank_abc.fmp12");
+    std::fs::write(&copy, enc).unwrap();
+    app = App::default();
+    app.open_path(&copy);
+    assert!(app.doc.is_none() && app.security.ear.is_some());
+    assert!(app.create_blank_at(&copy).is_err());
+    assert!(std::fs::read(&copy).unwrap() == enc);
     drop(app);
     let _ = std::fs::remove_dir_all(dir);
 }

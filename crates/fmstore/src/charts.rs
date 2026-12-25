@@ -1455,6 +1455,11 @@ fn rewrite_series(
 pub struct YSeries {
     pub name: Option<String>,
     pub values: Vec<String>,
+    /// *Bulles* (v1.1 §2.4): the series' own X data, radius and labels;
+    /// empty for the other types and without a calculation.
+    pub x: Vec<String>,
+    pub radius: Vec<String>,
+    pub labels: Vec<String>,
 }
 
 /// The data a chart shows (§2.1): one category per column, and one value
@@ -1549,6 +1554,13 @@ pub fn series_related<R>(
         Some(rs) => rs.iter().map(|r| ev(sub, Some(r))).collect(),
         None => split(ev(sub, cur)),
     };
+    let bubble = chart.settings.as_ref().and_then(Settings::kind) == Some(ChartKind::Bubble);
+    let own = |sub: u16, ev: &mut dyn FnMut(u16, Option<&R>) -> String| match bubble
+        && chart.calc(sub).is_some()
+    {
+        true => column(sub, ev),
+        false => vec![],
+    };
     let categories = column(X_DATA, &mut ev);
     let ys = (1..=n)
         .map(|k| YSeries {
@@ -1556,6 +1568,9 @@ pub fn series_related<R>(
                 .filter(|_| chart.calc(series_name(k)).is_some())
                 .map(|r| ev(series_name(k), Some(r))),
             values: column(y_data(k), &mut ev),
+            x: own(bubble_x(n, k), &mut ev),
+            radius: own(bubble_radius(n, k), &mut ev),
+            labels: own(bubble_labels(n, k), &mut ev),
         })
         .collect();
     Ok(Series { categories, ys })

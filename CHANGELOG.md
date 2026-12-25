@@ -45,9 +45,15 @@ Measured state (counts asserted by tests, see the linked pages):
   Themes, Custom Menus, Containers, External Data Sources (in part).
 - Tables of another FileMaker file (File › Manage › External Data Sources,
   then Specify Table in the relationships graph): their fields and records show
-  on layouts, in portals, calculations, finds and sorts, read-only, under the
-  other file's own accounts and privileges. Copied formulas, the XML copy and
-  the design report name their fields.
+  on layouts, in portals, calculations, finds and sorts, under the other file's
+  own accounts and privileges. Copied formulas, the XML copy and the design
+  report name their fields.
+- Records of another file's table can be edited, created (from a portal's empty
+  row too), duplicated, reverted and deleted one at a time, by hand or by
+  script. The commit writes the other file, under its own privileges, field
+  validation and auto-enter options; a file that is read-only, in use, open in
+  another window or changed since it was read is left as it is, with an alert,
+  and so are the other files of the same commit.
 - Save a Copy As (copy, compacted, clone, self-contained, encrypted), Save a
   Copy as XML, Recover and consistency check.
 - Encryption at rest: encrypted files open with their password and are saved
@@ -62,6 +68,13 @@ Measured state (counts asserted by tests, see the linked pages):
 - Object kinds: fields with every control style, text, shapes, pictures,
   portals, tab and slide controls, popovers, button bars, buttons, web
   viewers, charts.
+- Charts drawn as the file describes, the same in Browse, Preview, PDF and
+  Layout mode (there with sample data): background, legend position, frame
+  and colours, major grid, X label angle, shaded and 3D styles, pie values and
+  percentages, bubbles' own X, radius and label data. Chart Setup › Styles
+  edits them and leaves every other byte as stored. A half-transparent
+  colour stored in a file prints opaque. The size of bubbles saved by earlier
+  BaseCraft versions shows as their radius data and moves there when edited.
 - Parts and Part Setup, Layout Setup, New Layout/Report with the report
   assistant, label and envelope layouts, Set Tab Order on the layout.
 - Conditional formatting, hide-object-when, merge fields, symbols and layout
@@ -195,6 +208,9 @@ issue #1, among others:
   save on a 36 MB file from 13 s to 0.6 s); in-place commits no longer
   corrupt index pages written in a non-shortest form; rewrites are refused
   when a table's leaf chain misses sectors.
+- Screen readers: the controls of the Inspector and of Layout mode's toolbars,
+  and the colours and boxes of the « Color » dialog, have names.
+- Print's blank record printed nothing on a layout of another file's table.
 
 ### Known limitations
 
@@ -208,8 +224,8 @@ issue #1, among others:
   FileMaker's own "not available" error. No iOS-only features (Live Text).
 - Plug-ins: installation is recorded, but no native plug-in code is loaded.
 - 21 of 86 user capabilities are partial or missing, among them External Data
-  Sources (another file's occurrence shows no records; ODBC sources not
-  saved), container Transfer Data, parts of Custom Menus, themes and text
+  Sources (no import, replace or delete-all on another file's table; ODBC
+  sources not saved), container Transfer Data, parts of Custom Menus, themes and text
   formatting in Layout mode (see [GAPS.md](docs/GAPS.md)).
 - Encryption: encrypting a plain file from the app and AES-128 files are not
   supported. External-server and OAuth accounts cannot log in; "Run script

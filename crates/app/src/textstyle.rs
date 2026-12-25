@@ -583,13 +583,13 @@ impl App {
     /// Stores runs `st` as value `key` of record `rec`.
     fn store_styled(&mut self, t: u32, rec: usize, key: u32, st: Styled) -> Option<()> {
         let d = self.doc.as_mut()?;
-        let tb = d.db.tables.iter_mut().find(|x| x.id == t)?;
+        let tb = d.db.table_mut(t, rec)?;
         let global = tb.is_global(key);
         tb.set_styled(rec, key, Some(st));
         if !global {
             d.db.touch(t, rec);
         }
-        self.dirty = true;
+        self.changed(t);
         Some(())
     }
 
@@ -715,7 +715,7 @@ impl App {
         ui.add_enabled_ui(cur.is_some(), |ui| {
             ui.horizontal_centered(|ui| {
                 let family = cur.as_ref().map_or("", |c| c.family.as_str());
-                egui::ComboBox::from_id_salt("app11_font")
+                let r = egui::ComboBox::from_id_salt("app11_font")
                     .selected_text(family)
                     .width(140.0)
                     .show_ui(ui, |ui| {
@@ -725,8 +725,9 @@ impl App {
                             }
                         }
                     });
+                crate::chrome::named(r.response, crate::tr("Font"));
                 let size = cur.as_ref().map_or(0, |c| c.size);
-                egui::ComboBox::from_id_salt("app11_size")
+                let r = egui::ComboBox::from_id_salt("app11_size")
                     .selected_text(format!("{size} pt"))
                     .width(60.0)
                     .show_ui(ui, |ui| {
@@ -736,6 +737,7 @@ impl App {
                             }
                         }
                     });
+                crate::chrome::named(r.response, crate::tr("Size"));
                 let rgb = cur.as_ref().map_or([0; 3], |c| c.rgb);
                 let [r, g, b] = rgb;
                 let swatch = egui::Button::new("A")
@@ -775,7 +777,7 @@ impl App {
                 ui.separator();
                 let now = cur.as_ref().map_or(0, Current::align);
                 for (_, en, _, a) in ALIGNS {
-                    let r = ui.add(AlignIcon(a, now == a));
+                    let r = crate::chrome::named(ui.add(AlignIcon(a, now == a)), crate::tr(en));
                     if r.on_hover_text(crate::tr(en)).clicked() {
                         cmd = Some(Fmt::Align(a));
                     }
@@ -799,6 +801,9 @@ pub fn swatches(ui: &mut egui::Ui, colors: &[[u8; 3]]) -> Option<[u8; 3]> {
                 let [r, g, b] = *c;
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, crate::app15::hex(*c))
+                });
                 ui.painter()
                     .rect_filled(rect, 0.0, egui::Color32::from_rgb(r, g, b));
                 ui.painter().rect_stroke(

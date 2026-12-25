@@ -196,6 +196,28 @@ impl Disk {
         fmstore::session::write_atomic(&p, data).map_err(|_| FILE_WRITE)
     }
 
+    /// Writes `data` at `pos` in the file there, in place (zeros up to a
+    /// `pos` past its end), as Write to Data File does step after step: no
+    /// flush, and another program may have the file open.
+    pub fn write_at(&self, fm: &str, pos: usize, data: &[u8]) -> Result<(), u32> {
+        use std::io::{Seek, SeekFrom, Write};
+        let code = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::NotFound => FILE_MISSING,
+            _ => FILE_WRITE,
+        };
+        let p = self.writable(fm)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .map_err(code)?;
+        let pos = pos as u64;
+        if f.metadata().map_err(code)?.len() < pos {
+            f.set_len(pos).map_err(code)?;
+        }
+        f.seek(SeekFrom::Start(pos)).map_err(code)?;
+        f.write_all(data).map_err(code)
+    }
+
     pub fn delete(&self, fm: &str) -> Result<(), u32> {
         let p = self.writable(fm)?;
         if !p.is_file() {

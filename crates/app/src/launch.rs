@@ -462,8 +462,7 @@ impl App {
     /// asked) unless a window has it open.
     #[cfg(not(target_arch = "wasm32"))]
     fn write_new(&self, p: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-        let own = self.doc.as_ref().and_then(|d| d.path.as_deref());
-        if crate::windows::is_open(own, &self.others, p) {
+        if crate::windows::is_open(&self.open_paths(), p) {
             return Err(crate::windows::open_already(p));
         }
         fmstore::session::write_atomic(p, bytes).map_err(|e| e.to_string())

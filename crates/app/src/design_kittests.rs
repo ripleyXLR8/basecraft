@@ -141,6 +141,385 @@ fn chart_created_retyped_and_saved() {
     assert_eq!(kind(&back), Some(fmstore::charts::ChartKind::Line));
 }
 
+/// Layout mode on the 14 charts of `fmp12/tests/fixtures/charts.fmp12`.
+fn charts_layout() -> Harness<'static, App> {
+    let bytes = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fmp12/tests/fixtures/charts.fmp12"
+    ))
+    .unwrap();
+    let mut app = App::default();
+    app.open("charts".into(), bytes);
+    layout_mode_in(harness_for(app))
+}
+
+/// Format › Chart Setup… on chart `id`.
+fn chart_setup(h: &mut Harness<'_, App>, id: u64) {
+    let app = h.state_mut();
+    let (ds, doc) = (app.designer.as_mut().unwrap(), app.doc.as_ref().unwrap());
+    ds.select([id]);
+    ds.open_chart_setup_selected(doc);
+    h.run_steps(2);
+}
+
+fn chart_done(h: &mut Harness<'_, App>) {
+    let fr = crate::i18n::french();
+    h.get_by_label(if fr { "Fin" } else { "Done" }).click();
+    h.run_steps(3);
+}
+
+fn chart_of(h: &Harness<'_, App>, id: u64) -> fmstore::charts::Chart {
+    let o = designer(h).layout.objects.iter().find(|o| o.id == id);
+    o.and_then(|o| o.chart.as_deref()).unwrap().clone()
+}
+
+/// Every text painted in the last frame, with its angle.
+fn painted(h: &Harness<'_, App>) -> Vec<(String, f32)> {
+    fn walk(s: &egui::Shape, out: &mut Vec<(String, f32)>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.angle)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    h.output()
+        .shapes
+        .iter()
+        .for_each(|s| walk(&s.shape, &mut out));
+    out
+}
+
+/// Chart Setup opened and closed with Done changes nothing: the block and
+/// the calculations keep their bytes, for FileMaker's 14 charts and for a
+/// *Bulles* chart with its own X, radius and labels (CHT-01 v1.1 H10), and
+/// no undo step is made.
+#[test]
+fn chart_setup_without_change_keeps_every_byte() {
+    use fmstore::charts::{bubble_labels, bubble_radius, bubble_x};
+    let mut h = charts_layout();
+    let ids: Vec<u64> = designer(&h)
+        .layout
+        .objects
+        .iter()
+        .filter(|o| o.chart.is_some())
+        .map(|o| o.id)
+        .collect();
+    assert_eq!(ids.len(), 14);
+    // Chart 11 (Bubble, two series) gets the sub-nodes of H10.
+    let ds = h.state_mut().designer.as_mut().unwrap();
+    let o = ds.layout.objects.iter_mut().find(|o| o.id == 11).unwrap();
+    let c = o.chart.as_mut().unwrap();
+    let y = c.calc(fmstore::charts::y_data(1)).cloned();
+    for p in 1..=2 {
+        for sub in [bubble_x(2, p), bubble_radius(2, p), bubble_labels(2, p)] {
+            c.set_calc(sub, y.clone());
+        }
+    }
+    // A byte no spec explains.
+    c.settings.as_mut().unwrap().bytes[300] = 0x5A;
+    for id in ids {
+        let before = chart_of(&h, id);
+        chart_setup(&mut h, id);
+        chart_done(&mut h);
+        assert_eq!(chart_of(&h, id), before, "chart {id}");
+    }
+    let steps = h.state_mut().designer.as_mut().unwrap().undo_steps();
+    assert_eq!(steps.0, None);
+}
+
+/// Chart Setup's text box named `name`.
+fn chart_box(h: &Harness<'_, App>, name: &str) -> egui::Rect {
+    h.get_all_by_role(egui::accesskit::Role::TextInput)
+        .find(|n| n.accesskit_node().label().as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("{name}"))
+        .rect()
+}
+
+/// Replaces the text of Chart Setup's box `name`.
+fn retype(h: &mut Harness<'_, App>, name: &str, text: &str) {
+    let at = chart_box(h, name).center();
+    type_at(h, at, "");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    match text {
+        "" => h.key_press(egui::Key::Delete),
+        t => h.event(egui::Event::Text(t.into())),
+    }
+    h.run_steps(2);
+}
+
+/// Opens Chart Setup's section `en` / `fr`.
+fn chart_section(h: &mut Harness<'_, App>, en: &'static str, fr: &'static str) {
+    let name = if crate::i18n::french() { fr } else { en };
+    h.get_all_by_label(name).last().unwrap().click();
+    h.run_steps(2);
+}
+
+/// The *Bulles* boxes' name for series `k`.
+fn bubble_box(en: &'static str, k: u8) -> String {
+    let fr = crate::i18n::french();
+    format!("{} ({} {k})", tr(en), if fr { "Série" } else { "Series" })
+}
+
+/// A calculation from its text.
+fn calc_from(h: &Harness<'_, App>, s: &str) -> fmstore::scripts::Calc {
+    let source = design::objects::compile(h.state().doc.as_ref().unwrap(), s).unwrap();
+    let exec = fmp12::calc::compiled(&source).unwrap();
+    fmstore::scripts::Calc { source, exec }
+}
+
+/// The chart's calculations from the X data on, as text.
+fn chart_calcs(h: &Harness<'_, App>, c: &fmstore::charts::Chart) -> Vec<(u16, String)> {
+    let doc = h.state().doc.as_ref().unwrap();
+    let text = |k: &fmstore::scripts::Calc| design::objects::calc_text(doc, &k.source);
+    c.calcs
+        .iter()
+        .filter(|k| k.0 > fmstore::charts::X_DATA)
+        .map(|k| (k.0, text(&k.1)))
+        .collect()
+}
+
+/// Gives chart 11 (*Bulles*, two series) `calcs` in place of every series
+/// calculation.
+fn set_bubbles(h: &mut Harness<'_, App>, calcs: &[(u16, &str)]) {
+    let calcs: Vec<_> = calcs.iter().map(|(k, s)| (*k, calc_from(h, s))).collect();
+    let ds = h.state_mut().designer.as_mut().unwrap();
+    let o = ds.layout.objects.iter_mut().find(|o| o.id == 11).unwrap();
+    let c = o.chart.as_mut().unwrap();
+    c.calcs.retain(|k| k.0 <= fmstore::charts::X_DATA);
+    for (sub, k) in calcs {
+        c.set_calc(sub, Some(k));
+    }
+}
+
+/// Chart 11 as File › Save writes it.
+fn saved_bubbles(h: &mut Harness<'_, App>) -> fmstore::charts::Chart {
+    save_layout(h);
+    let lid = designer(h).layout.id;
+    let out = crate::saved_bytes(h.state().doc.as_ref().unwrap(), None).unwrap();
+    fmstore::charts::read_chart(&out, lid, 11).unwrap()
+}
+
+/// A *Bulles* chart of two series: two added, the first removed, one radius
+/// edited. Every calculation is renumbered for three series (CHT-01 v1.1
+/// §2.4), nothing is left at the old numbers.
+#[test]
+fn bubble_series_edited_and_saved() {
+    use fmstore::charts::{bubble_labels, bubble_radius, bubble_unseen, bubble_x};
+    use fmstore::charts::{series_name, y_data};
+    let mut h = charts_layout();
+    let texts: Vec<[String; 6]> = (1..=2)
+        .map(|p| [1, 2, 3, 4, 5, 6].map(|i| format!("{}", 10 * p + i)))
+        .collect();
+    let slots = |n: u16, p: u16| {
+        [
+            y_data(p),
+            series_name(p),
+            bubble_x(n, p),
+            bubble_unseen(n, p),
+            bubble_radius(n, p),
+            bubble_labels(n, p),
+        ]
+    };
+    let calcs: Vec<(u16, &str)> = (1..=2)
+        .flat_map(|p| {
+            let t = texts[usize::from(p) - 1].iter().map(String::as_str);
+            slots(2, p).into_iter().zip(t)
+        })
+        .collect();
+    set_bubbles(&mut h, &calcs);
+    let fr = crate::i18n::french();
+    let l = |en: &'static str, f: &'static str| if fr { f } else { en };
+    let y = l("Y-axis data", "Données de l’axe Y");
+    chart_setup(&mut h, 11);
+    for (k, v) in [(3, "31"), (4, "41")] {
+        h.get_by_label(l("Add Y Series", "Ajouter une série de Y"))
+            .click();
+        h.run_steps(2);
+        retype(&mut h, y, v);
+        if k == 3 {
+            chart_section(&mut h, "Data Source", "Source de données");
+            retype(&mut h, &bubble_box("X-axis data", 3), "33");
+            retype(&mut h, &bubble_box("Radius data", 3), "35");
+            retype(&mut h, &bubble_box("Label data", 3), "36");
+            chart_section(&mut h, "Chart", "Graphique");
+        }
+    }
+    // The first series, by the list, then « − ».
+    let name = |k: u8| format!("{} {k}", l("Series", "Série"));
+    h.get_all_by_role(egui::accesskit::Role::ComboBox)
+        .find(|n| n.accesskit_node().value().as_deref() == Some(name(4).as_str()))
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    h.get_by_label(&name(1)).click();
+    h.run_steps(2);
+    h.get_by_label("−").click();
+    h.run_steps(2);
+    chart_section(&mut h, "Data Source", "Source de données");
+    retype(&mut h, &bubble_box("Radius data", 1), "99");
+    chart_done(&mut h);
+    let c = saved_bubbles(&mut h);
+    let mut want: Vec<(u16, String)> = [
+        (1, ["21", "22", "23", "24", "99", "26"]),
+        (2, ["31", "", "33", "", "35", "36"]),
+        (3, ["41", "", "", "", "", ""]),
+    ]
+    .into_iter()
+    .flat_map(|(p, t)| slots(3, p).into_iter().zip(t.map(String::from)))
+    .filter(|k| !k.1.is_empty())
+    .collect();
+    want.sort();
+    assert_eq!(chart_calcs(&h, &c), want);
+    let s = c.settings.unwrap();
+    assert_eq!((s.bytes.len(), s.y_series()), (1110 + 2 * 75, Some(3)));
+}
+
+/// The size earlier BaseCraft versions wrote in sub-node 0004: shown as each
+/// series' radius, kept as stored without a change; clearing one series'
+/// radius moves it to the other's and removes 0004.
+#[test]
+fn old_bubble_size_is_shown_and_moved() {
+    use fmstore::charts::{SUB_0004, bubble_radius, y_data};
+    let mut h = charts_layout();
+    set_bubbles(
+        &mut h,
+        &[(y_data(1), "1"), (y_data(2), "2"), (SUB_0004, "7")],
+    );
+    let before = chart_of(&h, 11);
+    chart_setup(&mut h, 11);
+    chart_section(&mut h, "Data Source", "Source de données");
+    let radius = bubble_box("Radius data", 1);
+    let shown = |h: &Harness<'_, App>| {
+        h.get_all_by_role(egui::accesskit::Role::TextInput)
+            .find(|n| n.accesskit_node().label().as_deref() == Some(radius.as_str()))
+            .unwrap()
+            .accesskit_node()
+            .value()
+    };
+    assert_eq!(shown(&h).as_deref(), Some("7"));
+    chart_done(&mut h);
+    assert_eq!(chart_of(&h, 11), before);
+    chart_setup(&mut h, 11);
+    chart_section(&mut h, "Data Source", "Source de données");
+    retype(&mut h, &radius, "");
+    chart_done(&mut h);
+    let c = saved_bubbles(&mut h);
+    let want = [
+        (y_data(1), "1"),
+        (y_data(2), "2"),
+        (bubble_radius(2, 2), "7"),
+    ];
+    assert_eq!(chart_calcs(&h, &c), want.map(|(k, s)| (k, s.to_string())));
+}
+
+/// Chart Setup's colours have no opacity to pick (the PDF draws none): a
+/// colour typed keeps the stored one.
+#[test]
+fn chart_colours_keep_their_opacity() {
+    let mut h = charts_layout();
+    let ds = h.state_mut().designer.as_mut().unwrap();
+    let o = ds.layout.objects.iter_mut().find(|o| o.id == 2).unwrap();
+    let s = o.chart.as_mut().unwrap().settings.as_mut().unwrap();
+    s.set_background_colour([10, 20, 30, 128]).unwrap();
+    chart_setup(&mut h, 2);
+    chart_section(&mut h, "Styles", "Styles");
+    let spins = |h: &Harness<'_, App>| -> Vec<egui::Rect> {
+        h.get_all_by_role(egui::accesskit::Role::SpinButton)
+            .map(|n| n.rect())
+            .collect()
+    };
+    let behind = h
+        .query_all_by_role(egui::accesskit::Role::SpinButton)
+        .count();
+    h.get_all_by_label(tr("Background color"))
+        .find(|n| n.accesskit_node().role() != egui::accesskit::Role::Label)
+        .unwrap()
+        .click();
+    h.run_steps(3);
+    let all = spins(&h);
+    assert_eq!(all.len() - behind, 3, "red, green, blue");
+    let red = all[behind].center();
+    type_at(&mut h, red, "");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("200".into()));
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    chart_done(&mut h);
+    let c = chart_of(&h, 2).settings.unwrap().background_colour();
+    assert_eq!(c, Some([200, 20, 30, 128]));
+}
+
+/// Chart Setup's Styles and label angle write CHT-02's bytes and no other,
+/// and Layout mode draws the chart with them over its sample data.
+#[test]
+fn chart_styles_are_set_and_drawn() {
+    let mut h = charts_layout();
+    let fr = crate::i18n::french();
+    let l = |en: &'static str, f: &'static str| if fr { f } else { en };
+    let drawn = painted(&h);
+    assert!(drawn.iter().any(|t| t.0 == tr("SAMPLE DATA")));
+    assert!(!drawn.iter().any(|t| t.1 != 0.0 && t.0 == "E"));
+    let before = chart_of(&h, 2).settings.unwrap().bytes;
+    chart_setup(&mut h, 2);
+    let name = l("Label angle", "Angle d'étiquette");
+    let at = h
+        .get_all_by_role(egui::accesskit::Role::TextInput)
+        .find(|n| n.accesskit_node().label().as_deref() == Some(name))
+        .unwrap()
+        .rect()
+        .center();
+    type_at(&mut h, at, "45");
+    // The Inspector behind has a Styles button too.
+    h.get_all_by_label("Styles").last().unwrap().click();
+    h.run_steps(2);
+    shot(&mut h, "cht_setup_styles");
+    for (list, pick) in [
+        ("Chart style", "Shaded - 3D"),
+        ("Color scheme", "Pastel"),
+        ("Chart background", "Solid fill"),
+        ("Legend position", "Bottom"),
+        ("Legend frame", "Rectangular frame"),
+    ] {
+        h.get_all_by_role(egui::accesskit::Role::ComboBox)
+            .find(|n| n.accesskit_node().label().as_deref() == Some(tr(list)))
+            .unwrap_or_else(|| panic!("{list}"))
+            .click();
+        h.run_steps(2);
+        // The list's entry (the Inspector behind has a « Bottom » box too).
+        h.get_by_role_and_label(egui::accesskit::Role::Button, tr(pick))
+            .click();
+        h.run_steps(2);
+    }
+    h.get_by_label(tr("Major grid")).click();
+    h.run_steps(2);
+    chart_done(&mut h);
+    let after = chart_of(&h, 2).settings.unwrap().bytes;
+    let changed: Vec<(usize, u8)> = (0..before.len())
+        .filter(|&i| before[i] != after[i])
+        .map(|i| (i, after[i]))
+        .collect();
+    // 398 is at 473 in a block of two series (CHT-02 §2.3).
+    let want = [
+        (15, 1),
+        (19, 1),
+        (23, 5),
+        (27, 0),
+        (55, 1),
+        (80, 1),
+        (161, 45),
+        (473, 2),
+    ];
+    assert_eq!((before.len(), changed), (after.len(), want.to_vec()));
+    let turned = |t: &(String, f32)| t.0 == "E" && (t.1.to_degrees() + 45.0).abs() < 0.1;
+    assert!(painted(&h).iter().any(turned));
+    shot(&mut h, "cht_styles_layout");
+}
+
 /// Layouts › Save Layout through the menu.
 fn save_layout(h: &mut Harness<'_, App>) {
     h.get_by_label(tr("Layouts")).click();
@@ -1810,4 +2189,57 @@ fn tab_order_cancel_leaves_file() {
     save_layout(&mut h);
     let after = crate::saved_bytes(h.state().doc.as_ref().unwrap(), None).unwrap();
     assert!(before == after, "Annuler changed the file");
+}
+
+/// Every control of Layout mode that takes a click or the keyboard has a
+/// name for screen readers: the toolbars and the Inspector's four tabs,
+/// with nothing, each kind of object and two objects selected.
+#[test]
+fn layout_mode_controls_have_names() {
+    use design::Tool;
+    let mut h = layout_mode_fast();
+    let app = h.state_mut();
+    let (ds, d) = (app.designer.as_mut().unwrap(), app.doc.as_ref().unwrap());
+    ds.set_place(egui::pos2(300.0, 100.0));
+    ds.insert_new_text("Words".into(), 0);
+    for k in [4, 5, 7] {
+        ds.insert_shape(k);
+    }
+    for tool in [Tool::PopoverButton, Tool::ButtonBar, Tool::SlideControl] {
+        ds.insert_now(tool);
+    }
+    let rect = |top| fmp12::layouts::Bounds {
+        top,
+        left: 300.0,
+        bottom: top + 60.0,
+        right: 500.0,
+    };
+    let to = (ds.layout.table_occurrence & 0xFFF) as u32;
+    ds.insert_portal(d, rect(200.0), to, 2, &[]);
+    ds.insert_tab_control(rect(300.0), &["A".into(), "B".into()]);
+    h.run_steps(2);
+    let mut kinds = std::collections::BTreeSet::new();
+    let objects = &designer(&h).layout.objects;
+    let mut picks: Vec<Vec<u64>> = (objects.iter())
+        .filter(|o| kinds.insert(o.kind))
+        .map(|o| vec![o.id])
+        .collect();
+    picks.push(objects[..2].iter().map(|o| o.id).collect());
+    picks.push(vec![]);
+    assert!(kinds.len() > 9, "{kinds:?}");
+    let mut found = std::collections::BTreeSet::new();
+    for ids in picks {
+        let kind = |i: &u64| designer(&h).layout.objects.iter().find(|o| o.id == *i);
+        let what: Vec<u64> = ids.iter().filter_map(kind).map(|o| o.kind).collect();
+        for tab in ["Position", "Styles", "Appearance", "Data"] {
+            let ds = h.state_mut().designer.as_mut().unwrap();
+            ds.select(ids.clone());
+            h.run_steps(2);
+            h.get_by_label(crate::design::panes::t(tab)).click();
+            h.run_steps(3);
+            let bad = crate::ui_tests::unnamed(&h);
+            found.extend(bad.into_iter().map(|b| format!("{what:?} {tab}: {b}")));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
 }

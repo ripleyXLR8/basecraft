@@ -333,6 +333,16 @@ pub trait Host {
         None
     }
     fn refresh(&mut self) {}
+    /// A commit changed records of other files
+    /// ([`engine::Database::foreign_pending`]): writes those files, all
+    /// changes left pending in one that cannot be. A host that writes none
+    /// (the default) refuses. The error, and why in words.
+    fn save_external(&mut self) -> Result<(), (u32, String)> {
+        match self.db().foreign_pending() {
+            true => Err((engine::FIELD_DENIED, String::new())),
+            false => Ok(()),
+        }
+    }
     /// Perform Find found `found` records with `requests` on occurrence
     /// `to`: FND-08 records it in the recent finds (the host's file).
     fn find_performed(&mut self, to: u32, requests: &[Request], found: usize) {
@@ -427,6 +437,12 @@ pub trait Host {
     /// user has not agreed yet ([`Host::file_confirm`]).
     fn file_write(&mut self, path: &str, data: &[u8], folders: bool) -> Result<(), u32> {
         let _ = (path, data, folders);
+        Err(error::UNAVAILABLE)
+    }
+    /// Writes `data` at `pos` in an existing file, in place
+    /// ([`files::Disk::write_at`]); refusals as [`Host::file_write`].
+    fn file_write_at(&mut self, path: &str, pos: usize, data: &[u8]) -> Result<(), u32> {
+        let _ = (path, pos, data);
         Err(error::UNAVAILABLE)
     }
     fn file_delete(&mut self, path: &str) -> Result<(), u32> {
@@ -782,6 +798,11 @@ enum Pending {
     Relogin,
     /// An error alert of [`Run::alerts`]: button 1 goes on.
     Alert,
+    /// Delete Portal Row's confirmation (button 1 deletes).
+    PortalRow {
+        table: u32,
+        record: usize,
+    },
     /// Delete All Records / Truncate Table confirmation (button 1 deletes).
     Delete {
         table: u32,
@@ -1700,6 +1721,7 @@ impl Engine {
         {
             self.close_open();
         }
+        host.db().revert_foreign();
         for (id, records) in t.records {
             if let Some(x) = host.db().tables.iter_mut().find(|x| x.id == id) {
                 x.records = records;
@@ -1909,7 +1931,10 @@ impl Engine {
                 let err = Self::answer_relogin(host, &a);
                 self.complete(run, host, Flow::Next, err);
             }
-            (p @ (Pending::Delete { .. } | Pending::DeleteRecord), a) => {
+            (
+                p @ (Pending::Delete { .. } | Pending::PortalRow { .. } | Pending::DeleteRecord),
+                a,
+            ) => {
                 let yes = match a {
                     Answer::Dialog(d) => d.button == 1,
                     Answer::Cancel => false,
@@ -1917,6 +1942,12 @@ impl Engine {
                 };
                 let err = match p {
                     _ if !yes => error::USER_CANCELED,
+                    Pending::PortalRow { table, record } => {
+                        self.close_open();
+                        self.delete_portal_record(host, table, record)
+                            .err()
+                            .unwrap_or(0)
+                    }
                     Pending::Delete { table, records } => {
                         self.close_open();
                         delete_records(host, table, &records);
@@ -1926,6 +1957,8 @@ impl Engine {
                         .err()
                         .unwrap_or(0),
                 };
+                let denied = host.db().last_denied();
+                let err = if err == 0 { denied.unwrap_or(0) } else { err };
                 self.complete(run, host, Flow::Next, err);
             }
         }
@@ -2198,10 +2231,74 @@ impl Engine {
         !self.transaction.as_ref().is_some_and(|t| t.skip_auto)
     }
 
+    /// Commits the changed records of other files: their files' validation,
+    /// then the files are written; inside a transaction, by its commit.
+    fn commit_foreign(&self, host: &mut dyn Host, skip: bool) -> Result<(), u32> {
+        if !host.db().foreign_pending() {
+            return Ok(());
+        }
+        let t = self.transaction.as_ref();
+        let skip = skip || t.is_some_and(|t| t.skip_validation);
+        let mut errs = host.db().validate_foreign(false);
+        // Insert Text's fields, as in [`Self::commit_with`].
+        if let Some(t) = t.filter(|t| !t.entered.is_empty()) {
+            let entry = host.db().validate_foreign(true).into_iter();
+            errs.extend(entry.filter(|(t2, r, e)| t.entered.contains(&(*t2, *r, e.field))));
+        }
+        if let Some((_, _, e)) = errs.iter().find(|(_, _, e)| rs::validates(skip, e.always)) {
+            return Err(e.rule.code());
+        }
+        if self.transaction.is_some() {
+            host.db().settle_foreign();
+            return Ok(());
+        }
+        host.save_external().map_err(|e| e.0)
+    }
+
+    /// Deletes record `r` of another file's table and writes that file
+    /// (inside a transaction, its commit does); the record stays when it
+    /// cannot be written.
+    fn delete_foreign(&mut self, host: &mut dyn Host, table: u32, r: usize) -> Result<(), u32> {
+        let foreign = |t: u32| fmp12::graph::external_source(t).is_some();
+        self.commit_foreign(host, false)?;
+        if self.open.as_ref().is_some_and(|o| foreign(o.0)) {
+            self.close_open();
+        }
+        // The found set by record id: that file's cascades delete too.
+        let shown = Self::context(host).0;
+        let found = host.window().found.clone();
+        let ids = |db: &Database| -> Vec<u32> {
+            let t = db.table(shown);
+            t.map_or(Vec::new(), |t| t.records.iter().map(|r| r.id).collect())
+        };
+        let before = ids(host.db());
+        host.db().delete_record(table, r);
+        if let Some(code) = host.db().last_denied() {
+            return Err(code);
+        }
+        if self.transaction.is_some() {
+            host.db().settle_foreign();
+        } else if let Err((code, _)) = host.save_external() {
+            host.db().revert_foreign();
+            return Err(code);
+        }
+        if foreign(shown) {
+            let after = ids(host.db());
+            let w = host.window();
+            w.found = found
+                .iter()
+                .filter_map(|&r| after.iter().position(|id| before.get(r) == Some(id)))
+                .collect();
+            w.current = w.current.min(w.found.len().saturating_sub(1));
+        }
+        Ok(())
+    }
+
     /// Commit Records; `skip` = "Skip data entry validation" (fields
     /// validated "always" are still checked).
     fn commit_with(&mut self, host: &mut dyn Host, skip: bool) -> Result<(), u32> {
         let Some((table, r, ref old)) = self.open else {
+            self.commit_foreign(host, skip)?;
             if let (t, _, Some(r)) = Self::context(host) {
                 self.last_visited = Some((t, r));
             }
@@ -2243,6 +2340,7 @@ impl Engine {
                 return Err(e.rule.code());
             }
         }
+        self.commit_foreign(host, skip)?;
         // Counted when an existing record changed (`old` is `None` for a
         // record this edit created).
         // CAL-33 v1.2 §2.4: one per commit of a record a step wrote to,
@@ -3329,7 +3427,7 @@ impl Engine {
         let out_of_range = !self.entry_skip && Self::out_of_range(host, f, &v);
         let db = host.db();
         if mode != Mode::Find
-            && let Some(code) = db.external_error(f.to)
+            && let Some(code) = db.write_error(f.to)
         {
             return Err(code);
         }
@@ -3373,6 +3471,9 @@ impl Engine {
         // Containers join the table's store (Base64Decode, Insert File…).
         let text = db.store_value(tid, f.field, &v);
         let key = engine::rep_key(f.field, f.repetition.max(1) as u32);
+        if db.foreign(tid).is_some() {
+            return self.set_foreign(host, (tid, r, f.field), key, text, &v);
+        }
         let ti = db
             .tables
             .iter()
@@ -3402,6 +3503,42 @@ impl Engine {
         // CAL-11: styled text keeps its runs.
         if matches!(v.plain_ref(), calc::Value::Styled { .. }) {
             host.db().store_styles(tid, r, key, &v);
+        }
+        Ok(())
+    }
+
+    /// Set Field on record `(table, record, field)` of another file. A
+    /// record of this file already open stays the open one: a commit or a
+    /// revert takes both.
+    fn set_foreign(
+        &mut self,
+        host: &mut dyn Host,
+        (table, r, field): (u32, usize, u32),
+        key: u32,
+        text: String,
+        v: &Value,
+    ) -> Result<(), u32> {
+        self.lock(host, table, r).map_err(u32::from)?;
+        match &self.open {
+            Some((t, x, _)) if (*t, *x) == (table, r) => {}
+            Some((t, ..)) if fmp12::graph::external_source(*t).is_none() => {
+                let me = host.window().id;
+                self.locks.release(me, table, r as u32);
+            }
+            _ => {
+                self.close_open();
+                let was = host.db().table(table).and_then(|t| t.records.get(r));
+                self.open = Some((table, r, Some(was.cloned().ok_or(error::RECORD_MISSING)?)));
+            }
+        }
+        let auto = self.auto_enter();
+        let db = host.db();
+        db.set_values_with(table, r, &[(key, text)], auto);
+        if matches!(v.plain_ref(), calc::Value::Styled { .. }) {
+            db.store_styles(table, r, key, v);
+        }
+        if !self.written.contains(&(table, r, field)) {
+            self.written.push((table, r, field));
         }
         Ok(())
     }
@@ -3556,6 +3693,22 @@ fn confirm_delete(message: &str, table: u32, records: Vec<usize>) -> Flow {
         ..Default::default()
     };
     Flow::Suspend(Suspend::Dialog(d), Pending::Delete { table, records })
+}
+
+impl Engine {
+    /// Deletes a portal row's record.
+    fn delete_portal_record(
+        &mut self,
+        host: &mut dyn Host,
+        table: u32,
+        record: usize,
+    ) -> Result<(), u32> {
+        if host.db().foreign(table).is_some() {
+            return self.delete_foreign(host, table, record);
+        }
+        delete_records(host, table, &[record]);
+        Ok(())
+    }
 }
 
 /// Deletes records (table indexes) and fixes the window's found set.

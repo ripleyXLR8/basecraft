@@ -5,7 +5,7 @@ use super::steps::{calc, exit_c, go, rawp, var_c};
 use super::*;
 use crate::steps::sid;
 
-fn delete(id: u16) -> Step {
+pub(super) fn delete(id: u16) -> Step {
     step(
         id,
         StepParams::Records {
@@ -25,7 +25,7 @@ fn to_layout(l: u32) -> Step {
     )
 }
 
-fn to_record(h: &TestHost, n: &str) -> Step {
+pub(super) fn to_record(h: &TestHost, n: &str) -> Step {
     step(
         id::GO_TO_RECORD,
         StepParams::GoToRecord {
@@ -207,8 +207,8 @@ fn deletes_reach_every_window() {
     assert_eq!(h.db.tables[0].records[1].values[&AGE], "99");
 }
 
-/// A revert gives the layout the block was opened on its found set back,
-/// not the layout now shown.
+/// A revert gives the layout the block was opened on its records back, not
+/// the layout now shown; the record current after the deletion stays so.
 #[test]
 fn revert_on_another_layout() {
     let (mut h, [inv, _, cl, il]) = cascade_host();
@@ -235,7 +235,7 @@ fn revert_on_another_layout() {
         ),
     ];
     let (_, o) = go(&mut h, steps);
-    assert_eq!(o.result.to_text(), "2/2|3/3");
+    assert_eq!(o.result.to_text(), "2/2|3/2");
     assert_eq!(count(&h, inv), 3);
 }
 
@@ -327,8 +327,9 @@ fn a_refused_delete_keeps_the_record_open() {
     assert_eq!(h.names(), ["Ann", "Bob", "Cid", "Dee"]);
 }
 
-/// Revert Transaction gives back the found set of the layout the block went
-/// to as well, with the records deleted there.
+/// Revert Transaction gives back the records deleted on another layout; its
+/// found set takes them when it was every record, and stays without them
+/// when one was omitted.
 #[test]
 fn revert_a_delete_on_another_layout() {
     // The Invoices layout with a found set of its own, then never shown.
@@ -347,7 +348,7 @@ fn revert_a_delete_on_another_layout() {
         ]);
         go(&mut h, steps);
         assert_eq!((h.win.layout, count(&h, inv)), (il, 2));
-        let want: &[usize] = if seen { &[1] } else { &[0, 1] };
+        let want: &[usize] = if seen { &[] } else { &[0, 1] };
         assert_eq!(*h.win.found, *want);
     }
 }

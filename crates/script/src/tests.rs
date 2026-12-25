@@ -1531,6 +1531,7 @@ mod front;
 mod large;
 #[cfg(not(target_arch = "wasm32"))]
 mod net;
+mod portals;
 mod privileges;
 mod rec07;
 mod steps;
@@ -2328,17 +2329,17 @@ fn column(h: &TestHost, [t, f]: [u32; 2]) -> Vec<String> {
     (0..n).map(|r| h.db.value(t, r, f).to_text()).collect()
 }
 
-/// Delete Portal Row of the record a Set Field opened: Revert Record has
-/// nothing left to put back, and the row after it stays.
+/// Delete Portal Row of the record a Set Field opened: Revert Record brings
+/// it back as it was before (FileMaker 26), and the row after it stays.
 #[test]
-fn delete_portal_row_closes_its_open_record() {
+fn delete_portal_row_of_an_open_record() {
     let (mut h, _, tto, _, tasks) = staff_host();
     let mut e = Engine::new(vec![]);
     let set = set_to(tto, tasks[1], "\"x\"");
     for s in [go_row(1), set, delete_row(), plain(id::REVERT_RECORD)] {
         assert_eq!(e.run_step(&mut h, &s).last_error, 0, "{s:?}");
     }
-    assert_eq!(column(&h, tasks), ["b", "c"]);
+    assert_eq!(column(&h, tasks), ["a", "b", "c"]);
 }
 
 /// The active row is a record, not a place in the table: a deletion from

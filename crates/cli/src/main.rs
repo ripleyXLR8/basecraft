@@ -734,7 +734,15 @@ fn opts(args: &[String]) -> Res<Opts> {
                 };
                 o.query.sort.push((f, ord));
             }
-            "--limit" => o.query.limit = Some(val("--limit")?.parse().map_err(|_| "bad --limit")?),
+            "--limit" => {
+                let v = val("--limit")?;
+                match v.parse() {
+                    Ok(n) => o.query.limit = Some(n),
+                    // `privileges --limit "Table:view=calculation"`.
+                    Err(_) if v.contains(':') => o.rest.extend(["--limit".to_string(), v]),
+                    Err(_) => return Err("bad --limit".into()),
+                }
+            }
             "--table" => o.table = Some(val("--table")?),
             "--record" => o.record = Some(val("--record")?.parse().map_err(|_| "bad --record")?),
             "-o" | "--out" => o.out = Some(val("-o")?),
@@ -1008,6 +1016,12 @@ mod tests {
         assert_eq!(o.query.sort[0].1, Order::Descending);
         assert_eq!(o.query.limit, Some(5));
         assert_eq!(o.out.as_deref(), Some("x.fmp12"));
+        // The `privileges` command's own --limit goes through to it.
+        let a = ["add", "F", "Lim", "--limit", "T:view=T::A = 1"].map(String::from);
+        let o = opts(&a).unwrap();
+        assert_eq!(o.rest, a);
+        assert_eq!(o.query.limit, None);
+        assert!(opts(&["--limit".to_string(), "x".to_string()]).is_err());
     }
 
     #[test]

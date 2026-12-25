@@ -192,7 +192,7 @@ fn nothing_writes_the_other_file() {
     assert!(db.delete_record(ext, 0).is_empty());
     db.last_denied();
     assert!(db.creates_related(x.here, to).is_none());
-    assert_eq!(db.new_related_record(x.here, 1, to), None);
+    assert_eq!(db.new_related_record(x.here, 1, to, true), None);
     db.insert_file(ext, 0, amount, 1, "a.txt", vec![1]);
     db.relookup(ext, &[0, 1], amount);
     db.commit_record(ext, 0);
@@ -393,7 +393,7 @@ fn changes_go_to_the_other_file() {
     assert_eq!(eval(&x, "Sum ( Orders::Amount )"), "60");
 
     *x.db.table_mut(ext, 1).unwrap().raw_mut(1, amount).unwrap() = "6".into();
-    let r = x.db.new_related_record(x.here, 1, x.to).unwrap();
+    let r = x.db.new_related_record(x.here, 1, x.to, true).unwrap();
     x.db.set_values(ext, r, &[(amount, "7".into())]);
     assert_eq!(x.db.delete_record(ext, 0).len(), 1);
     let o2 = save(&mut x, &o);

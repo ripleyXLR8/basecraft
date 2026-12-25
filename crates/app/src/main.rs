@@ -1338,6 +1338,7 @@ impl App {
         let mut all = self.open_lines();
         all.push((t, r, self.created.take() == Some((t, r))));
         self.m8.lines.clear();
+        self.m8.removed.clear();
         for &(at, i, new) in &all {
             let Some(d) = self.doc.as_mut() else {
                 return true;
@@ -1540,7 +1541,7 @@ impl App {
     /// The active portal row: its record and row number.
     fn active_row(&mut self) -> Option<(script::PortalRecord, usize)> {
         let (pto, _, id, portal) = self.m8.portal_row?;
-        let (_, ri) = self.portal_row()?;
+        let ri = self.portal_row().map(|r| r.1);
         let rec = self.current_record()?;
         let d = self.doc.as_ref()?;
         let l = d.layouts.get(self.layout)?;
@@ -1551,9 +1552,6 @@ impl App {
             .get(&d.db.table_of(lto)?.id)
             .cloned()
             .unwrap_or_default();
-        let n = portal_rows(d, p, lto, rec, pto, &found)
-            .iter()
-            .position(|&x| x == ri)?;
         let row = script::PortalRecord {
             to: pto,
             record: id,
@@ -1561,7 +1559,15 @@ impl App {
             layout: l.id,
             parent: rec,
         };
-        Some((row, n + 1))
+        // The creation row, or a record its portal does not show (its
+        // filter): still the row the script left.
+        let left = (self.win.portal_record == Some(row)).then_some(self.win.portal_row);
+        let n = portal_rows(d, p, lto, rec, pto, &found)
+            .iter()
+            .position(|&x| Some(x) == ri)
+            .map(|n| n + 1)
+            .or(left.filter(|n| *n > 0))?;
+        Some((row, n))
     }
 
     /// Runs `f` with the app as script host: the window state (layout,
@@ -4381,7 +4387,7 @@ fn new_portal_row(
     if !doc.db.related_keys_settable(from, to) {
         return Some(false);
     }
-    let nr = doc.db.new_related_record(from, record, to)?;
+    let nr = doc.db.new_related_record(from, record, to, true)?;
     let t = doc.db.table_of(to)?.id;
     doc.db.set_values(t, nr, &[(field, s.clone())]);
     records::note_line(ui.ctx(), &doc.db, (t, nr), None);

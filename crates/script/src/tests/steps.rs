@@ -491,6 +491,53 @@ fn go_to_related_record() {
     assert_eq!(o.last_error, 0);
     assert_eq!(e.windows.len(), 1);
     assert_eq!(e.windows[0].layout, invoices);
+    // As FileMaker 26 does (observed): without « show only », a client
+    // outside the found set there shows all the clients.
+    let clients_window = |h: &mut TestHost| {
+        let mut w = Window::new(&h.db, clients);
+        w.found = vec![1].into();
+        w.current = 0;
+        h.win = w;
+    };
+    clients_window(&mut h);
+    go(
+        &mut h,
+        vec![
+            step(
+                id::GO_TO_LAYOUT,
+                StepParams::GoToLayout {
+                    dest: LayoutDest::Layout(invoices),
+                    animation: 0,
+                },
+            ),
+            gtrr(0),
+        ],
+    );
+    assert_eq!(h.win.layout, clients);
+    assert_eq!(*h.win.found, vec![0, 1]);
+    assert_eq!(h.win.current, 0);
+    // The layout's own occurrence: found set and record stay.
+    let own = {
+        let mut s = gtrr(0x200_0000);
+        s.arg = 1;
+        s
+    };
+    clients_window(&mut h);
+    h.win.found = vec![0, 1].into();
+    h.win.current = 1;
+    let (_, o) = go(&mut h, vec![own]);
+    assert_eq!(o.last_error, 0);
+    assert_eq!(*h.win.found, vec![0, 1]);
+    assert_eq!(h.win.current, 1);
+    // Bob has no invoice: 101, before the layout's 414.
+    let mut wrong = gtrr(0x200_0000);
+    let lo = (ito - 128) as u16;
+    wrong
+        .raw_params
+        .kv
+        .insert((vec![128], 17), vec![3, 0xD0, (lo >> 8) as u8, lo as u8]);
+    let (_, o) = go(&mut h, vec![wrong]);
+    assert_eq!(o.last_error, 101);
     let _ = inv;
 }
 
@@ -1110,11 +1157,12 @@ fn transactions() {
         ),
     ];
     let (_, o) = go(&mut h, steps);
+    // The new record reverted, the last one is current (FileMaker 26).
     // Revert outside a block: 3 (REC-07 v1.3 §2.8); the detail is
     // script ¶ step ¶ line ¶ message (§2.9).
     assert_eq!(
         o.result.to_text(),
-        "Ann410Yves35001S1\rRevert Transaction\r18\rNope"
+        "Dee410Yves35001S1\rRevert Transaction\r18\rNope"
     );
     assert_eq!(h.db.tables[0].records.len(), 4);
     // Halt Script reverts.
@@ -1124,7 +1172,8 @@ fn transactions() {
         plain(id::HALT_SCRIPT),
     ];
     go(&mut h, steps);
-    assert_eq!(h.db.tables[0].records[0].values[&NAME], "Yves");
+    assert_eq!(h.db.tables[0].records[0].values[&NAME], "Ann");
+    assert_eq!(h.db.tables[0].records[3].values[&NAME], "Yves");
 }
 
 /// Get ( RecordModificationCount ) counts commits that changed the
@@ -1198,7 +1247,8 @@ fn transaction_revert_on_error() {
     };
     assert_eq!(o.result.to_text(), "005|");
     assert_eq!(h.db.tables[0].records.len(), 5);
-    assert_eq!(h.db.tables[0].records[0].values[&NAME], "Xavier");
+    // The last record was current after the revert of a new one.
+    assert_eq!(h.db.tables[0].records[3].values[&NAME], "Xavier");
 }
 
 /// Open Transaction [Skip auto-enter options (`0x1000`); Skip data entry

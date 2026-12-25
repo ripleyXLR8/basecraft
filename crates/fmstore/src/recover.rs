@@ -19,13 +19,17 @@
 //!   précédente v incorrect » (v = the 0x04 value, `q` when 0), and the
 //!   next step is not compared (resync). A page whose 0x08 names itself is
 //!   8438. A link outside the file ends the walk silently (8441 covers it).
-//! - **8444**: each index entry's start against its child's first item
-//!   (the empty sentinel only needs a first item). **8433**: for the index
+//! - **8444**: each index entry's start against its child's first item: not
+//!   above it, the next entry's above it (FileMaker leaves the entry as it
+//!   is when it deletes the page's first items, and its own check accepts
+//!   it; the empty sentinel only needs a first item). **8433**: for the index
 //!   entries in key order, a page's 0x08 must name the next entry's page
 //!   (0 for the last); after an entry naming a missing page, every later
 //!   entry is 8433 « … mais à la page 0 ». **8430**: page 1's 0x08 ≠ N − 1.
 //!   **8440**: free count above 4 076, non-zero bytes after the data, a
-//!   kind not below page 1's, or a stream that does not decode.
+//!   kind not below page 1's, or a stream that does not decode. A page
+//!   marked free ([`KIND_FREE`]) is sound: FileMaker notes it (8432) and
+//!   ends without a problem.
 //! - **Bad blocks** (🔸 §5): the distinct pages charged: 8444, 8440 the
 //!   data page, 8437 / 8438 the page named, 8430 / 8441 / 8433 page 1.
 //!   This gives the spec's counts for K01–K13.
@@ -211,6 +215,9 @@ impl CheckReport {
     }
 }
 
+/// The kind of a page FileMaker freed: no data, no links.
+const KIND_FREE: u16 = 0xFFFF;
+
 /// Page `p` passes the structure test of 8440: [`structure_ok`], or a
 /// zeroed header (not page 1), or no such page.
 pub(crate) fn page_sound(file: &[u8], p: u32) -> bool {
@@ -225,6 +232,9 @@ fn zero_header(p: &Page<'_>) -> bool {
 /// A page's structure (§2.2): free count, zero tail, a kind below page 1's
 /// (page 1: not a leaf), and a stream that decodes.
 fn structure_ok(file: &[u8], p: &Page<'_>) -> bool {
+    if p.number() != ROOT_PAGE && p.kind() == KIND_FREE {
+        return p.data().is_empty() && p.bytes()[PAGE_HEADER_LEN..].iter().all(|&b| b == 0);
+    }
     let root_kind = Page::at(file, ROOT_PAGE).map_or(1, |r| r.kind());
     let kind_ok = if p.number() == ROOT_PAGE {
         p.kind() != KIND_LEAF
@@ -343,7 +353,7 @@ pub fn check(file: &[u8]) -> CheckReport {
         ),
     }
     // Index entries against the pages they name.
-    for r in &refs {
+    for (i, r) in refs.iter().enumerate() {
         if !r.present {
             charge(
                 &mut errors,
@@ -360,7 +370,9 @@ pub fn check(file: &[u8]) -> CheckReport {
         let matches = match (&first, &r.start) {
             (None, _) => false,
             (Some(_), s) if *s == Start::LOWEST => true,
-            (Some(i), s) => i.start() == *s,
+            (Some(first), s) => {
+                s.le_item(first) && refs.get(i + 1).is_none_or(|x| !x.start.le_item(first))
+            }
         };
         if !matches {
             charge(
@@ -769,6 +781,8 @@ fn analyse_blocks(file: &[u8], lines: &mut Vec<LogLine>, skipped: &mut Skipped) 
                 ZERO_HEADER_SKIPPED,
                 "en-tête rempli de zéros incorrect",
             );
+        } else if page.kind() == KIND_FREE && structure_ok(file, &page) {
+            // Marked free: nothing to keep, nothing lost.
         } else if page.kind() >= root_kind {
             skipped.unloadable += 1;
             skip(

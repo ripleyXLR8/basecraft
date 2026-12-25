@@ -453,9 +453,9 @@ fn sch06_vectors() {
             && check_layout(&full).is_ok_and(|v| v.is_empty()),
         String::new,
     );
-    s.check(sec, "07 one key per id", h.present.len() == 15, || {
-        format!("{:?}", h.present)
-    });
+    // The short form of an id, as in FileMaker's own files.
+    let ids = h.present.len() == 15 && h.present.iter().all(|k| k.len() == 1);
+    s.check(sec, "07 one key per id", ids, || format!("{:?}", h.present));
     s.check(
         sec,
         "custom values 03",

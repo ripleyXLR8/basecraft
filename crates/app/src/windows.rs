@@ -334,6 +334,20 @@ impl App {
         }
     }
 
+    /// [`Self::back_windows_forget`] when records of `t` moved.
+    pub(crate) fn back_windows_moved(&mut self, t: u32, m: &script::Moved) {
+        if let (Some(e), Some(d)) = (self.engine.as_mut(), self.doc.as_ref()) {
+            e.records_moved(&d.db, t, m);
+            self.win.records_moved(&d.db, t, m);
+        }
+        for x in self.wins.extras.values_mut() {
+            if let Some(f) = x.found.get_mut(&t) {
+                let sorted = x.sorted.get(&t) == Some(&true);
+                m.found_set(f, x.current.entry(t).or_default(), sorted);
+            }
+        }
+    }
+
     /// The front window's sorts stay with it when a script's New Window
     /// (a copy of it) takes its place.
     pub(crate) fn leave_sorts(&mut self) {

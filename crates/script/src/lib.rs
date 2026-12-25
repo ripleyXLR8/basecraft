@@ -97,7 +97,8 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortalRecord {
     pub to: u32,
-    /// The record's id: its index moves when others are deleted.
+    /// The record's id: its index moves when others are deleted. 0 on the
+    /// portal's empty last row, where Set Field creates a record.
     pub record: u32,
     pub portal: u64,
     pub layout: u32,
@@ -214,6 +215,66 @@ pub fn renumber_set(
     *current = at.min(found.len().saturating_sub(1));
 }
 
+/// Records `back` came back to a table, `n` with them: a found set of all
+/// the others was every record and still is (FileMaker 26); one found or
+/// omitted stays without them. The current record stays.
+/// 🔸 A sorted set takes them last.
+pub fn take_back<T: Ord + Copy>(
+    found: &mut Vec<T>,
+    current: &mut usize,
+    sorted: bool,
+    back: &[T],
+    n: usize,
+) {
+    if back.is_empty() || found.len() + back.len() != n {
+        return;
+    }
+    let at = found.get(*current).copied();
+    let in_order = !sorted && found.is_sorted();
+    found.extend(back);
+    if in_order {
+        found.sort_unstable();
+    }
+    let at = at.and_then(|r| found.iter().position(|x| *x == r));
+    *current = at.unwrap_or(0);
+}
+
+/// Where the records of a table went, from their ids before and after.
+pub struct Moved {
+    at: Vec<Option<usize>>,
+    /// Those that were not there before.
+    back: Vec<usize>,
+    n: usize,
+}
+
+impl Moved {
+    pub fn new(was: &[u32], now: &[u32]) -> Moved {
+        let mut left: HashMap<u32, usize> = now.iter().copied().zip(0..).collect();
+        let at = was.iter().map(|id| left.remove(id)).collect();
+        let mut back: Vec<usize> = left.into_values().collect();
+        back.sort_unstable();
+        let n = now.len();
+        Moved { at, back, n }
+    }
+
+    /// The new index of record `r`; `None`: it is gone.
+    pub fn at(&self, r: usize) -> Option<usize> {
+        *self.at.get(r)?
+    }
+
+    /// [`renumber_set`], then [`take_back`].
+    pub fn found_set(&self, found: &mut Vec<usize>, current: &mut usize, sorted: bool) {
+        renumber_set(found, current, &|r| self.at(r));
+        take_back(found, current, sorted, &self.back, self.n);
+    }
+}
+
+/// The ids of `table`'s records, in order.
+fn record_ids(db: &Database, table: u32) -> Vec<u32> {
+    let t = db.table(table);
+    t.map_or_else(Vec::new, |t| t.records.iter().map(|r| r.id).collect())
+}
+
 impl Window {
     /// `Get ( WindowStyle )`: 0 Document, 1 Floating, 2 Dialog, 3 Card.
     pub fn style(&self) -> u8 {
@@ -290,6 +351,25 @@ impl Window {
     pub fn records_removed(&mut self, db: &Database, table: u32, del: &[usize]) {
         let shown = layout_table(db, self.layout).map(|(_, t)| t.id);
         self.renumber(shown, table, &|r| after_removal(del, r));
+    }
+
+    /// After [`Self::renumber`]: records of `table` came back.
+    fn came_back(&mut self, shown: Option<u32>, table: u32, m: &Moved) {
+        let (back, n) = (&m.back, m.n);
+        if shown == Some(table) {
+            take_back(&mut self.found, &mut self.current, self.sorted, back, n);
+        }
+        for s in self.saved.values_mut().filter(|s| s.table == table) {
+            let s = Arc::make_mut(s);
+            take_back(&mut s.found, &mut s.current, s.sorted, back, n);
+        }
+    }
+
+    /// The application moved the records of `table`.
+    pub fn records_moved(&mut self, db: &Database, table: u32, m: &Moved) {
+        let shown = layout_table(db, self.layout).map(|(_, t)| t.id);
+        self.renumber(shown, table, &|r| m.at(r));
+        self.came_back(shown, table, m);
     }
 
     /// The found set in another order: the current record stays current
@@ -953,6 +1033,8 @@ enum Pending {
         /// The related records too ([`Engine::delete_records`]).
         cascade: bool,
     },
+    /// Delete Portal Row's: record `.1` of table `.0`.
+    DeleteRow(u32, usize),
     Pause,
     /// [`Suspend::Busy`]: nothing to finish, the run goes on.
     Busy,
@@ -1288,6 +1370,10 @@ pub struct Engine {
     /// and the related ones Set Field reaches from it are open together,
     /// committed and reverted together (🔸 no spec for several).
     open: Vec<Opened>,
+    /// The records Delete Portal Row took out, with the related ones
+    /// deleted with them, by the window whose edit it is part of: Revert
+    /// Record brings them back, as they were before the edit.
+    removed: Vec<(u32, u32, engine::Record)>,
     /// Fields written in the open record (table, record, field), even
     /// with the value they had (`Get ( ModifiedFields )`, CAL-33 v1.2).
     written: Vec<(u32, usize, u32)>,
@@ -1366,9 +1452,8 @@ pub struct Timer {
     pub interval: f64,
 }
 
-/// An open transaction (REC-07): each table's records, the found set and
-/// record before it, and the call level of the script that opened it (0
-/// until the step ends). Serial numbers, record ids and globals are not
+/// An open transaction (REC-07): each table's records before it, and the
+/// call level of the script that opened it (0 until the step ends). Serial numbers, record ids and globals are not
 /// in it: a revert keeps them (X02, X13).
 // ponytail: the change set is the records as they were, not fmstore's undo
 // log (`fmstore::transactions::Transaction` writes file bytes; the engine
@@ -1376,9 +1461,6 @@ pub struct Timer {
 // which copies that table once per transaction.
 struct Transaction {
     records: Vec<(u32, engine::Tracked<Vec<engine::Record>>)>,
-    /// The windows, with the occurrence and table of their layout, for
-    /// their found sets.
-    found: Vec<(u32, u32, Window)>,
     level: usize,
     /// Open Transaction's "Skip auto-enter options" (`0x1000`) and "Skip
     /// data entry validation" (`0x100`).
@@ -1387,6 +1469,10 @@ struct Transaction {
     /// (table, record, field) put in by Insert Text, which counts as data
     /// entry: checked with the data-entry rules at commit (v1.3 §2.10).
     entered: Vec<(u32, usize, u32)>,
+    /// The records (table, id) created, changed or deleted in the block
+    /// and no longer in [`Engine::open`]: open until it ends, for
+    /// `Get ( RecordOpenCount )`.
+    touched: std::collections::BTreeSet<(u32, u32)>,
 }
 
 enum Flow {
@@ -1557,6 +1643,7 @@ impl Engine {
             session: Session::default(),
             last_choice: 0,
             open: Vec::new(),
+            removed: Vec::new(),
             written: Vec::new(),
             locks: Locks::default(),
             trigger: TriggerInfo::default(),
@@ -1937,7 +2024,11 @@ impl Engine {
     }
 
     /// Puts the data back as it was at Open Transaction; the opening
-    /// script's call level, `None` when no transaction is open.
+    /// script's call level, `None` when no transaction is open. The found
+    /// sets stay the script's (FileMaker 26): what it found, omitted or
+    /// deleted from a found set stays out, while a set of every record is
+    /// every record again; the current record stays, or is the last one
+    /// when it was a new record.
     fn revert_transaction(&mut self, host: &mut dyn Host) -> Option<usize> {
         let t = self.transaction.take()?;
         // The front window's open records go; another window's stay open
@@ -1952,33 +2043,32 @@ impl Engine {
             };
             let was = std::mem::replace(&mut x.records, records);
             if !was.iter().map(|r| r.id).eq(x.records.iter().map(|r| r.id)) {
-                let at: HashMap<u32, usize> = x.records.iter().map(|r| r.id).zip(0..).collect();
-                let f = |r: usize| at.get(&was.get(r)?.id).copied();
-                self.renumber(host, id, &f);
-            }
-        }
-        // Each window gets its layouts' found sets back, whichever layout
-        // it is on now: a layout first shown in the block starts anew, on
-        // the record it shows.
-        for (to, table, was) in t.found {
-            let back = self.windows.iter_mut().find(|w| w.id == was.id);
-            if back.is_none() && host.window().id != was.id {
-                continue;
-            }
-            let layout = back.as_ref().map_or(host.window().layout, |w| w.layout);
-            let now = layout_table(host.db(), layout).map(|(o, t)| (o, t.id, t.records.len()));
-            let w = back.unwrap_or_else(|| host.window());
-            let at = w.record();
-            w.show_found(was.found_state(table));
-            w.saved = was.saved;
-            if let Some(now) = now.filter(|n| n.0 != to) {
-                w.change_occurrence(Some((to, table)), now);
-                if let Some(i) = w.found.iter().position(|r| Some(*r) == at) {
-                    w.current = i;
-                }
+                let was: Vec<u32> = was.iter().map(|r| r.id).collect();
+                self.moved(host, id, &was);
             }
         }
         Some(t.level)
+    }
+
+    /// `Get ( RecordOpenCount )`: every record being edited, the related
+    /// ones too, those deleted in the edit, and in a transaction those the
+    /// block worked on (FileMaker 26).
+    fn open_count(&self, db: &Database) -> usize {
+        let touched = self.transaction.as_ref().map(|t| &t.touched);
+        let id = |t: u32, r: usize| Some(db.table(t)?.records.get(r)?.id);
+        let open = self.open.iter().map(|o| (o.0, id(o.0, o.1)));
+        let removed = self.removed.iter().map(|x| (x.1, Some(x.2.id)));
+        let new = |&(t, id): &(u32, Option<u32>)| {
+            !id.is_some_and(|id| touched.is_some_and(|s| s.contains(&(t, id))))
+        };
+        touched.map_or(0, |t| t.len()) + open.chain(removed).filter(new).count()
+    }
+
+    /// The open transaction deleted, or committed the edit of, `records`.
+    fn touched(&mut self, records: impl IntoIterator<Item = (u32, u32)>) {
+        if let Some(t) = &mut self.transaction {
+            t.touched.extend(records);
+        }
     }
 
     /// Whether record `r` of `table` is being edited.
@@ -2008,6 +2098,7 @@ impl Engine {
         for (table, r, _) in self.opened(me) {
             self.close_record(me, table, r);
         }
+        self.removed.retain(|x| x.0 != me);
     }
 
     fn close_record(&mut self, me: u32, table: u32, r: usize) {
@@ -2018,12 +2109,38 @@ impl Engine {
 
     /// The other files' records moved since `before` ([`foreign_ids`]).
     fn moved_foreign(&mut self, host: &mut dyn Host, before: &[(u32, Vec<u32>)]) {
-        for ((id, was), (_, now)) in before.iter().zip(foreign_ids(host.db())) {
-            if *was != now {
-                let at: HashMap<u32, usize> = now.into_iter().zip(0..).collect();
-                self.renumber(host, *id, &|r| at.get(was.get(r)?).copied());
-            }
+        for (id, was) in before {
+            self.moved(host, *id, was);
         }
+    }
+
+    /// The records of `table`, whose ids were `was`, moved, went or came
+    /// back: every window's found sets follow.
+    fn moved(&mut self, host: &mut dyn Host, table: u32, was: &[u32]) {
+        let now = record_ids(host.db(), table);
+        if was == now {
+            return;
+        }
+        let m = Moved::new(was, &now);
+        self.renumber(host, table, &|r| m.at(r));
+        let layout = host.window().layout;
+        let shown = layout_table(host.db(), layout).map(|(_, t)| t.id);
+        host.window().came_back(shown, table, &m);
+        self.came_back(host.db(), table, &m);
+    }
+
+    fn came_back(&mut self, db: &Database, table: u32, m: &Moved) {
+        for w in &mut self.windows {
+            let shown = layout_table(db, w.layout).map(|(_, t)| t.id);
+            w.came_back(shown, table, m);
+        }
+    }
+
+    /// The application moved the records of `table` outside a script: the
+    /// windows behind its front one follow.
+    pub fn records_moved(&mut self, db: &Database, table: u32, m: &Moved) {
+        self.renumber_back(db, table, &|r| m.at(r));
+        self.came_back(db, table, m);
     }
 
     /// Records of `table` moved ([`renumber_set`]): every window's found
@@ -2074,17 +2191,56 @@ impl Engine {
 
     /// Removes records (table indexes), with `cascade` those their
     /// relationships delete too; every window's found sets follow. The
-    /// privileges are the caller's to check.
+    /// privileges are the caller's to check. The records, by table.
     fn remove_records(
         &mut self,
         host: &mut dyn Host,
         table: u32,
         records: &[usize],
         cascade: bool,
-    ) {
-        let gone = host.db().remove_records(table, records, cascade);
-        for (t, del) in by_table(&gone) {
+    ) -> Vec<(u32, engine::Record)> {
+        let gone = host.db().take_records(table, records, cascade);
+        let at: Vec<_> = gone.iter().map(|(t, r, x)| (*t, *r, x.id)).collect();
+        for (t, del) in by_table(&at) {
             self.renumber(host, t, &|r| after_removal(&del, r));
+        }
+        gone.into_iter().map(|(t, _, x)| (t, x)).collect()
+    }
+
+    /// Delete Portal Row's record, with those its relationships delete:
+    /// the layout's record stays open and Revert Record brings them back.
+    /// 🔸 Another file's record is written at once.
+    fn delete_row(&mut self, host: &mut dyn Host, table: u32, r: usize) -> Result<(), u32> {
+        let db = host.db();
+        if db.foreign(table).is_some() || db.deletable(table, &[r]).is_empty() {
+            return self.delete_records(host, table, &[r], true);
+        }
+        let me = host.window().id;
+        let db = host.db();
+        let before: Vec<_> = (self.opened(me).into_iter())
+            .filter_map(|(t, r, was)| Some(((t, db.table(t)?.records.get(r)?.id), was)))
+            .collect();
+        for (t, rec) in self.remove_records(host, table, &[r], true) {
+            match before.iter().find(|o| o.0 == (t, rec.id)) {
+                // Created in this edit: gone for good.
+                Some((_, None)) => {}
+                Some((_, Some(was))) => self.removed.push((me, t, was.clone())),
+                None => self.removed.push((me, t, rec)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Revert Record: the records of [`Self::removed`] come back.
+    fn put_back(&mut self, host: &mut dyn Host, back: Vec<(u32, u32, engine::Record)>) {
+        let mut tables: BTreeMap<u32, Vec<engine::Record>> = BTreeMap::new();
+        for (_, t, rec) in back {
+            tables.entry(t).or_default().push(rec);
+        }
+        for (t, records) in tables {
+            let was = record_ids(host.db(), t);
+            host.db().restore_records(t, records);
+            self.moved(host, t, &was);
         }
     }
 
@@ -2106,7 +2262,8 @@ impl Engine {
             };
         }
         db.access.denied = None;
-        self.remove_records(host, table, records, cascade);
+        let gone = self.remove_records(host, table, records, cascade);
+        self.touched(gone.iter().map(|(t, x)| (*t, x.id)));
         host.db().last_denied().map_or(Ok(()), Err)
     }
 
@@ -2268,6 +2425,12 @@ impl Engine {
                         match t {
                             // Shown empty and left so: not a change.
                             Target::Field(f) if v.is_empty() && !Self::sees(host, *f) => {}
+                            // Nor does it create a related record.
+                            Target::Field(f)
+                                if v.is_empty() && Self::field_record(host, *f).is_err() =>
+                            {
+                                err = error::RECORD_MISSING;
+                            }
                             Target::Field(f) => {
                                 if let Err(e) = self.set_field(host, *f, Value::text(v)) {
                                     err = e;
@@ -2300,7 +2463,7 @@ impl Engine {
                 let err = Self::answer_relogin(host, &a);
                 self.complete(run, host, Flow::Next, err);
             }
-            (p @ (Pending::Delete { .. } | Pending::DeleteRecord), a) => {
+            (p @ (Pending::Delete { .. } | Pending::DeleteRow(..) | Pending::DeleteRecord), a) => {
                 let yes = match a {
                     Answer::Dialog(d) => d.button == 1,
                     Answer::Cancel => false,
@@ -2316,6 +2479,13 @@ impl Engine {
                         .delete_records(host, table, &records, cascade)
                         .err()
                         .unwrap_or(0),
+                    Pending::DeleteRow(table, r) => match self.delete_row(host, table, r) {
+                        Ok(()) => {
+                            host.window().portal_row = 0;
+                            0
+                        }
+                        Err(e) => e,
+                    },
                     _ => recordsteps::code(rs::delete_record(&mut Recs::new(self, host)))
                         .err()
                         .unwrap_or(0),
@@ -2340,6 +2510,9 @@ impl Engine {
                 && w.record() == Some(p.parent)
         });
         let row = row.and_then(|p| {
+            if p.record == 0 {
+                return Some((p.to, engine::CREATION_ROW));
+            }
             let records = &db.table_of(p.to)?.records;
             // Where it was last, else searched.
             let last = db.windows.portal_row.map(|r| r.1);
@@ -2519,7 +2692,7 @@ impl Engine {
             None => 0,
         };
         flags.insert("recordopenstate", num(state));
-        flags.insert("recordopencount", num(!self.open.is_empty() as usize));
+        flags.insert("recordopencount", num(self.open_count(db)));
         let db: &Database = db;
         let mut env = ScriptEnv {
             locals: &mut frame.locals,
@@ -2663,7 +2836,7 @@ impl Engine {
         }
         // That file's cascades delete too.
         let before = foreign_ids(host.db());
-        host.db().delete_record(table, r);
+        let gone = host.db().delete_record(table, r);
         if let Some(code) = host.db().last_denied() {
             return Err(code);
         }
@@ -2673,6 +2846,7 @@ impl Engine {
             host.db().revert_foreign();
             return Err(code);
         }
+        self.touched(gone);
         self.moved_foreign(host, &before);
         Ok(())
     }
@@ -2684,6 +2858,8 @@ impl Engine {
         let open = self.opened(me);
         if open.is_empty() {
             self.commit_foreign(host, skip)?;
+            self.settle_removed(me);
+            self.close_open(me);
             if let (t, _, Some(r)) = Self::context(host) {
                 self.last_visited = Some((t, r));
             }
@@ -2696,9 +2872,17 @@ impl Engine {
         for o in &open {
             self.settle(host.db(), o);
         }
+        self.settle_removed(me);
         self.close_open(me);
         self.edits.clear();
         Ok(())
+    }
+
+    /// The commit of an edit of window `me` that deleted portal rows.
+    fn settle_removed(&mut self, me: u32) {
+        let mine = self.removed.iter().filter(|x| x.0 == me);
+        let mine: Vec<_> = mine.map(|x| (x.1, x.2.id)).collect();
+        self.touched(mine);
     }
 
     /// What the commit of an open record leaves on it.
@@ -2722,6 +2906,8 @@ impl Engine {
         }
         db.release(table, r);
         self.last_visited = Some((table, r));
+        let id = db.table(table).and_then(|t| t.records.get(r));
+        self.touched(id.map(|x| (table, x.id)));
     }
 
     /// The validation a commit makes of open record `r` of `table`: the
@@ -3190,10 +3376,17 @@ impl Engine {
                     return Ok(after(l.end_loop(steps, pc)));
                 };
                 let w = host.window();
+                let row = w.portal_record.filter(|_| w.portal_row > 0);
                 match w.mode {
                     Mode::Find => w.current_request = to,
                     Mode::Preview => w.page = to,
                     Mode::Browse => w.current = to,
+                }
+                // The insertion point stays in the portal, on the record
+                // now shown (FileMaker 26; 🔸 its first row).
+                if let Some(p) = row.filter(|_| to != cur) {
+                    let rows = self.portal_where(host, |_, o| o.id == p.portal);
+                    self.enter_related(host, rows);
                 }
             }
             (StepParams::GoToField { field, select }, _) => {
@@ -3225,6 +3418,7 @@ impl Engine {
                 host.window().field = field;
                 host.window().object.clear();
                 steps::leave_portal(host);
+                self.enter_portal(host);
                 let len = match field {
                     Some(f) => self.field_value(host, f).map_or(0, |v| v.chars().count()),
                     None => 0,
@@ -3288,13 +3482,12 @@ impl Engine {
                         repetition: rep,
                     });
                     steps::leave_portal(host);
-                } else if let Some((to, rows, (shown, first), portal)) = self.portal_named(host, &n)
-                {
-                    // SCR-11 §2.4: a portal: its first reachable row, no field.
-                    let (first, last) = navsteps::reachable(first, shown, rows.len());
+                } else if let Some(p) = self.portal_where(host, |_, o| o.name == n) {
+                    // SCR-11 §2.4: a portal: its first reachable row, no
+                    // field; none when nothing is related.
                     host.window().field = None;
-                    let row = if first <= last { first } else { 0 };
-                    Self::enter_row(host, to, &rows, row, portal);
+                    let creates = false;
+                    Self::enter_first_row(host, &steps::PortalRows { creates, ..p });
                 }
             }
             (
@@ -3388,6 +3581,8 @@ impl Engine {
                         .ok_or(error::RECORD_MISSING)?;
                     w.requests.push(q);
                     w.current_request = w.requests.len() - 1;
+                } else if let Some((to, r)) = Self::related_row(host) {
+                    self.duplicate_row(host, to, r)?;
                 } else {
                     recordsteps::code(rs::duplicate_record(&mut Recs::new(self, host)))?;
                 }
@@ -3421,15 +3616,22 @@ impl Engine {
                 if *dialog {
                     return Ok(confirm_delete(
                         "Permanently delete ALL records in the found set?",
-                        table,
-                        found.into_inner(),
-                        true,
+                        Pending::Delete {
+                            table,
+                            records: found.into_inner(),
+                            cascade: true,
+                        },
                     ));
                 }
                 self.delete_records(host, table, &found, true)?;
             }
             (_, id::REVERT_RECORD) => {
-                recordsteps::code(rs::revert_record(&mut Recs::new(self, host)))?
+                let me = host.window().id;
+                let back = self.removed.iter().filter(|x| x.0 == me);
+                let back = back.cloned().collect();
+                recordsteps::code(rs::revert_record(&mut Recs::new(self, host)))?;
+                self.put_back(host, back);
+                host.window().portal_row = 0;
             }
             (
                 StepParams::Commit {
@@ -3900,9 +4102,12 @@ impl Engine {
             q.criteria.push((key, v.to_text()));
             return Ok(());
         }
-        let (_, r) = Self::field_record(host, f)?;
-        let db = host.db();
         let key = engine::rep_key(f.field, f.repetition.max(1) as u32);
+        let r = match Self::field_record(host, f) {
+            Err(error::RECORD_MISSING) => self.create_related(host, f, key)?,
+            r => r?.1,
+        };
+        let db = host.db();
         // Before the record opens: a refused change leaves nothing behind.
         if let Some(code) = db.edit_denied(tid, r, &[key]) {
             return Err(code);
@@ -3942,6 +4147,42 @@ impl Engine {
             host.db().store_styles(tid, r, key, &v);
         }
         Ok(())
+    }
+
+    /// Set Field `f` with no related record, or on a portal's creation
+    /// row: the related record it makes, when the relationship allows it
+    /// (else 101); the creation row is then its record's. It is open with
+    /// the layout's record, and reverted with it.
+    fn create_related(&mut self, host: &mut dyn Host, f: FieldRef, key: u32) -> Result<usize, u32> {
+        let (_, to, rec) = Self::context(host);
+        let rec = rec.ok_or(error::RECORD_MISSING)?;
+        let db = host.db();
+        let t = db.table_of(f.to).ok_or(error::FIELD_MISSING)?;
+        // A global needs no record.
+        if t.is_global(key) || !db.related_keys_settable(to, f.to) {
+            return Err(error::RECORD_MISSING);
+        }
+        let table = t.id;
+        if db.field_access(table, f.field) != fmp12::security::MODIFIABLE {
+            return Err(engine::FIELD_DENIED);
+        }
+        if !db.can(engine::Action::Create, table, None) {
+            return Err(engine::RECORD_DENIED);
+        }
+        let auto = self.auto_enter();
+        let r = db.new_related_record(to, rec, f.to, auto);
+        let r = r.ok_or(error::RECORD_MISSING)?;
+        if let Some(code) = db.edit_denied(table, r, &[key]) {
+            db.drop_new(table, r);
+            return Err(code);
+        }
+        let id = db.table(table).and_then(|t| t.records.get(r)).map(|x| x.id);
+        self.open.push((table, r, None));
+        let row = host.window().portal_record.as_mut();
+        if let (Some(p), Some(id)) = (row.filter(|p| p.to == f.to && p.record == 0), id) {
+            p.record = id;
+        }
+        Ok(r)
     }
 
     /// A step put a value into field `f` as data entry (Insert Text,
@@ -4128,17 +4369,13 @@ impl rs::Names for ByName<'_> {
     }
 }
 
-/// FileMaker's delete confirmation: Delete (button 1) or Cancel.
-fn confirm_delete(message: &str, table: u32, records: Vec<usize>, cascade: bool) -> Flow {
+/// FileMaker's delete confirmation: Delete (button 1), which does `p`, or
+/// Cancel.
+fn confirm_delete(message: &str, p: Pending) -> Flow {
     let d = Dialog {
         message: message.into(),
         buttons: vec!["Delete".into(), "Cancel".into()],
         ..Default::default()
-    };
-    let p = Pending::Delete {
-        table,
-        records,
-        cascade,
     };
     Flow::Suspend(Suspend::Dialog(d), p)
 }

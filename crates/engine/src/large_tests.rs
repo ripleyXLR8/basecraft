@@ -76,12 +76,12 @@ fn relationships_through_the_index_match_the_scan() {
                     db.tables[t].records[r].values.insert(f, k.into());
                 }
             }
-            for r in 0..keys.len() {
+            for (r, key) in keys.iter().enumerate() {
                 // A copy has no index: its first lookup reads every record.
                 let scan = db.clone().related(T, r, PETS);
                 db.related(T, r, PETS);
                 let (_, indexed) = work::reads(|| db.related(T, r, PETS));
-                assert_eq!(indexed, scan, "{left}/{right}: {:?}", keys[r]);
+                assert_eq!(indexed, scan, "{left}/{right}: {key:?}");
             }
         }
     }

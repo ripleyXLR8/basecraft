@@ -224,6 +224,9 @@ pub fn summary_at(
     }
 }
 
+/// The value of each sort group, by its range in the found set.
+type GroupValues = HashMap<Range<usize>, Value>;
+
 /// Summary values of one found set in one sort, each summary field worked
 /// out once: what shows them record after record (an export, a print, a
 /// list on screen) asks here instead of [`summary_at`] and
@@ -237,7 +240,7 @@ pub struct Summaries {
     /// Per field: the value on each record, or one for all of them.
     each: RefCell<HashMap<u32, Rc<Vec<Value>>>>,
     /// Per fraction field: the value of each sort group, by its range.
-    parts: RefCell<HashMap<u32, Rc<HashMap<Range<usize>, Value>>>>,
+    parts: RefCell<HashMap<u32, Rc<GroupValues>>>,
 }
 
 impl Summaries {

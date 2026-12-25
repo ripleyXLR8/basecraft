@@ -3037,7 +3037,7 @@ impl Engine {
                     sort(host.db(), to, &mut found, keys);
                     let fields = sort_fields(host.db(), table, keys.iter().map(|k| k.0));
                     let w = host.window();
-                    w.found = found.into();
+                    w.found = found;
                     w.current = 0;
                     w.sorted = true;
                     w.sort = fields;

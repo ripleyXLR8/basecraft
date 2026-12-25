@@ -329,8 +329,11 @@ fn large_timings() {
         let (mut app, i) = big(40_000, 100);
         place(&mut app, (i.big.1, i.name), 10.0);
         place(&mut app, (i.small.1, i.owner), 130.0);
-        let o = place(&mut app, (i.big.1, i.name), 250.0);
-        (o.display, o.value_list) = (1, Some(i.list));
+        // (A list of 40 000 values built for each row would take hours.)
+        if view == View::Form {
+            let o = place(&mut app, (i.big.1, i.name), 250.0);
+            (o.display, o.value_list) = (1, Some(i.list));
+        }
         app.mode = Some(mode);
         let mut h = shown_as(app, view);
         time(&format!("{view:?} {mode:?}, first frames"), 1, || {

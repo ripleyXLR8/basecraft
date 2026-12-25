@@ -245,3 +245,71 @@ fn revert_after_deleting_by_dialog_and_a_new_row() {
     e.run_step(&mut h, &plain(id::REVERT_RECORD));
     assert_eq!(column(&h, tasks), ["a", "b", "c"]);
 }
+
+/// Runs `steps` in a transaction started on record `from` of the four
+/// people and reverted: `state found total number name` before the revert,
+/// then after it; and the found set and names left.
+fn reverted(from: &str, steps: Vec<Step>) -> (String, Vec<usize>, Vec<String>) {
+    use crate::steps::sid;
+    let mut h = TestHost::new(PEOPLE);
+    let state = "Get ( FoundCount ) & \" \" & Get ( TotalRecordCount ) & \" \" & \
+                 Get ( RecordNumber ) & \" \" & People::Name";
+    let raw = |id| super::steps::rawp(id, &[], 0, 0);
+    let mut all = vec![
+        super::foundsets::to_record(&h, from),
+        raw(sid::OPEN_TRANSACTION),
+    ];
+    all.extend(steps);
+    all.extend([
+        super::steps::var_c(&h, "$a", state),
+        raw(sid::REVERT_TRANSACTION),
+        raw(sid::COMMIT_TRANSACTION),
+        super::steps::exit_c(&h, &format!("$a & \" / \" & {state}")),
+    ]);
+    let (_, o) = super::steps::go(&mut h, all);
+    let names = column(&h, [h.db.tables[0].id, NAME]);
+    (o.result.to_text(), h.win.found.to_vec(), names)
+}
+
+/// Revert Transaction gives the values and the records back, and keeps the
+/// found set the script made: only one that was every record is so again.
+#[test]
+fn revert_transaction_keeps_the_scripts_found_set() {
+    let all = ["Ann", "Bob", "Cid", "Dee"];
+    let set = |v: &str| set_field(NAME, v);
+    let new = || plain(id::NEW_RECORD);
+    let (log, found, names) = reverted("1", vec![new(), set("\"X\""), new(), set("\"Y\"")]);
+    assert_eq!(log, "6 6 6 Y / 4 4 4 Dee");
+    assert_eq!(
+        (found, names),
+        (vec![0, 1, 2, 3], all.map(String::from).to_vec())
+    );
+    let delete = super::foundsets::delete(id::DELETE_RECORD);
+    let (log, found, names) = reverted("1", vec![delete.clone()]);
+    assert_eq!(log, "3 3 1 Bob / 4 4 2 Bob");
+    assert_eq!(
+        (found, names),
+        (vec![0, 1, 2, 3], all.map(String::from).to_vec())
+    );
+    let steps = vec![delete, to_record(1), set("\"X\""), plain(id::OMIT_RECORD)];
+    let (log, found, names) = reverted("4", steps);
+    assert_eq!(log, "2 3 1 Bob / 2 4 1 Bob");
+    assert_eq!((found, names), (vec![1, 2], all.map(String::from).to_vec()));
+    let find = find_step(id::PERFORM_FIND, vec![request(false, &[(NAME, "Cid")])]);
+    let (log, found, names) = reverted("1", vec![find, set("\"X\"")]);
+    assert_eq!(log, "1 4 1 X / 1 4 1 Cid");
+    assert_eq!((found, names), (vec![2], all.map(String::from).to_vec()));
+}
+
+/// Revert Record on a new record: the last one of the found set is current.
+#[test]
+fn revert_a_new_record_shows_the_last_one() {
+    let mut h = TestHost::new(PEOPLE);
+    let steps = vec![
+        super::foundsets::to_record(&h, "2"),
+        plain(id::NEW_RECORD),
+        plain(id::REVERT_RECORD),
+    ];
+    super::steps::go(&mut h, steps);
+    assert_eq!((h.win.found.len(), h.win.current), (4, 3));
+}

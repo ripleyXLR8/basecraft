@@ -1110,11 +1110,12 @@ fn transactions() {
         ),
     ];
     let (_, o) = go(&mut h, steps);
+    // The new record reverted, the last one is current (FileMaker 26).
     // Revert outside a block: 3 (REC-07 v1.3 §2.8); the detail is
     // script ¶ step ¶ line ¶ message (§2.9).
     assert_eq!(
         o.result.to_text(),
-        "Ann410Yves35001S1\rRevert Transaction\r18\rNope"
+        "Dee410Yves35001S1\rRevert Transaction\r18\rNope"
     );
     assert_eq!(h.db.tables[0].records.len(), 4);
     // Halt Script reverts.
@@ -1124,7 +1125,8 @@ fn transactions() {
         plain(id::HALT_SCRIPT),
     ];
     go(&mut h, steps);
-    assert_eq!(h.db.tables[0].records[0].values[&NAME], "Yves");
+    assert_eq!(h.db.tables[0].records[0].values[&NAME], "Ann");
+    assert_eq!(h.db.tables[0].records[3].values[&NAME], "Yves");
 }
 
 /// Get ( RecordModificationCount ) counts commits that changed the
@@ -1198,7 +1200,8 @@ fn transaction_revert_on_error() {
     };
     assert_eq!(o.result.to_text(), "005|");
     assert_eq!(h.db.tables[0].records.len(), 5);
-    assert_eq!(h.db.tables[0].records[0].values[&NAME], "Xavier");
+    // The last record was current after the revert of a new one.
+    assert_eq!(h.db.tables[0].records[3].values[&NAME], "Xavier");
 }
 
 /// Open Transaction [Skip auto-enter options (`0x1000`); Skip data entry

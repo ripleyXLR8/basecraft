@@ -1449,9 +1449,8 @@ pub struct Timer {
     pub interval: f64,
 }
 
-/// An open transaction (REC-07): each table's records, the found set and
-/// record before it, and the call level of the script that opened it (0
-/// until the step ends). Serial numbers, record ids and globals are not
+/// An open transaction (REC-07): each table's records before it, and the
+/// call level of the script that opened it (0 until the step ends). Serial numbers, record ids and globals are not
 /// in it: a revert keeps them (X02, X13).
 // ponytail: the change set is the records as they were, not fmstore's undo
 // log (`fmstore::transactions::Transaction` writes file bytes; the engine
@@ -1459,9 +1458,6 @@ pub struct Timer {
 // which copies that table once per transaction.
 struct Transaction {
     records: Vec<(u32, engine::Tracked<Vec<engine::Record>>)>,
-    /// The windows, with the occurrence and table of their layout, for
-    /// their found sets.
-    found: Vec<(u32, u32, Window)>,
     level: usize,
     /// Open Transaction's "Skip auto-enter options" (`0x1000`) and "Skip
     /// data entry validation" (`0x100`).
@@ -2021,7 +2017,11 @@ impl Engine {
     }
 
     /// Puts the data back as it was at Open Transaction; the opening
-    /// script's call level, `None` when no transaction is open.
+    /// script's call level, `None` when no transaction is open. The found
+    /// sets stay the script's (FileMaker 26): what it found, omitted or
+    /// deleted from a found set stays out, while a set of every record is
+    /// every record again; the current record stays, or is the last one
+    /// when it was a new record.
     fn revert_transaction(&mut self, host: &mut dyn Host) -> Option<usize> {
         let t = self.transaction.take()?;
         // The front window's open records go; another window's stay open
@@ -2036,30 +2036,8 @@ impl Engine {
             };
             let was = std::mem::replace(&mut x.records, records);
             if !was.iter().map(|r| r.id).eq(x.records.iter().map(|r| r.id)) {
-                let at: HashMap<u32, usize> = x.records.iter().map(|r| r.id).zip(0..).collect();
-                let f = |r: usize| at.get(&was.get(r)?.id).copied();
-                self.renumber(host, id, &f);
-            }
-        }
-        // Each window gets its layouts' found sets back, whichever layout
-        // it is on now: a layout first shown in the block starts anew, on
-        // the record it shows.
-        for (to, table, was) in t.found {
-            let back = self.windows.iter_mut().find(|w| w.id == was.id);
-            if back.is_none() && host.window().id != was.id {
-                continue;
-            }
-            let layout = back.as_ref().map_or(host.window().layout, |w| w.layout);
-            let now = layout_table(host.db(), layout).map(|(o, t)| (o, t.id, t.records.len()));
-            let w = back.unwrap_or_else(|| host.window());
-            let at = w.record();
-            w.show_found(was.found_state(table));
-            w.saved = was.saved;
-            if let Some(now) = now.filter(|n| n.0 != to) {
-                w.change_occurrence(Some((to, table)), now);
-                if let Some(i) = w.found.iter().position(|r| Some(*r) == at) {
-                    w.current = i;
-                }
+                let was: Vec<u32> = was.iter().map(|r| r.id).collect();
+                self.moved(host, id, &was);
             }
         }
         Some(t.level)

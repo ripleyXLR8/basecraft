@@ -1052,13 +1052,6 @@ impl Engine {
                     return Ok(Flow::Next);
                 }
                 self.commit(host)?;
-                let mut found = Vec::new();
-                let front = host.window().clone();
-                for w in std::iter::once(&front).chain(&self.windows) {
-                    if let Some((to, t)) = layout_table(host.db(), w.layout) {
-                        found.push((to, t.id, w.clone()));
-                    }
-                }
                 let records = host
                     .db()
                     .tables
@@ -1067,7 +1060,6 @@ impl Engine {
                     .collect();
                 self.transaction = Some(crate::Transaction {
                     records,
-                    found,
                     level: 0,
                     skip_auto: o & 0x1000 != 0,
                     skip_validation: o & 0x100 != 0,

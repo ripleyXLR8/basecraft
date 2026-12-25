@@ -6,7 +6,10 @@ All notable changes to BaseCraft are listed here. The format follows
 
 ## [Unreleased]
 
-First public version, covering the work from 2026-11-27 to 2026-12-15.
+## [0.1.0] - 2026-12-25
+
+First public version, covering the work from 2026-11-27 to 2026-12-25.
+An early test version: work on copies of your files.
 BaseCraft is an independent desktop database that opens and saves `.fmp12`
 files; it is not affiliated with Claris.
 

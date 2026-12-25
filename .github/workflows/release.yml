@@ -37,6 +37,7 @@ jobs:
       # A third-party apt source may be down; the Ubuntu archives are enough.
       - run: (sudo apt-get update || true) && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxkbcommon-dev libfuse2
       - run: cargo build --release --locked -p basecraft -p basecraft-cli
+      - run: python3 tools/licenses.py
       - name: Package tar.gz, .deb and AppImage
         run: |
           set -euo pipefail
@@ -52,6 +53,7 @@ jobs:
           D=AppDir
           mkdir -p $D/usr/bin $D/usr/share/applications $D/usr/share/icons/hicolor/256x256/apps
           cp target/release/basecraft target/release/basecraft-cli $D/usr/bin/
+          mkdir -p $D/usr/share/doc/basecraft && cp LICENSE $D/usr/share/doc/basecraft/
           cp packaging/linux/basecraft.desktop $D/usr/share/applications/ && cp packaging/linux/basecraft.desktop $D/
           cp assets/icon/basecraft-256.png $D/usr/share/icons/hicolor/256x256/apps/basecraft.png
           cp assets/icon/basecraft-256.png $D/basecraft.png
@@ -82,6 +84,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }} -p basecraft -p basecraft-cli
+      - run: python tools/licenses.py
       - name: Package portable zip and MSI
         shell: pwsh
         run: |
@@ -117,6 +120,7 @@ jobs:
           for t in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked --target $t -p basecraft -p basecraft-cli
           done
+      - run: python3 tools/licenses.py
       - name: Universal .app and .dmg (unsigned)
         run: |
           set -euo pipefail
@@ -127,6 +131,7 @@ jobs:
             lipo -create target/aarch64-apple-darwin/release/$b target/x86_64-apple-darwin/release/$b -output $APP/Contents/MacOS/$b
           done
           sed "s/VERSION/$V/g" packaging/macos/Info.plist > $APP/Contents/Info.plist
+          cp LICENSE $APP/Contents/Resources/LICENSE.txt
           I=basecraft.iconset; mkdir $I
           for s in 16 32 128 256 512; do
             cp assets/icon/basecraft-$s.png $I/icon_${s}x${s}.png
@@ -157,5 +162,6 @@ jobs:
         run: |
           set -euo pipefail
           cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
-          gh release create "$TAG" * --repo "$GITHUB_REPOSITORY" --title "BaseCraft ${TAG#v}" --generate-notes || \
+          # A draft: published by hand once the files have been tried.
+          gh release create "$TAG" * --draft --repo "$GITHUB_REPOSITORY" --title "BaseCraft ${TAG#v}" --generate-notes || \
             gh release upload "$TAG" * --repo "$GITHUB_REPOSITORY" --clobber

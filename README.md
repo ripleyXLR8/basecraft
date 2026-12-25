@@ -575,6 +575,8 @@ these files (`<v>` is the version), with a `SHA256SUMS.txt` to check them:
 | macOS (Apple silicon and Intel) | `basecraft-<v>-macos-universal.dmg` |
 | Linux x86_64, aarch64 | `basecraft-<v>-linux-<arch>.deb`, `.AppImage`, `.tar.gz` |
 
+This is an early test version: open copies of your files, never the originals.
+
 Every package holds the app (`basecraft`) and the command line (`basecraft-cli`).
 The builds are not signed: Windows SmartScreen and macOS Gatekeeper warn on first
 launch (on macOS, Control-click the app › Open). On Linux the AppImage and the

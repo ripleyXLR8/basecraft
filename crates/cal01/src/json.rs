@@ -59,7 +59,18 @@ struct Reader<'a> {
     pos: usize,
     /// (location, message, detail location)
     errors: Vec<(usize, String, Option<usize>)>,
+    /// Arrays and objects open.
+    depth: usize,
 }
+
+/// The deepest nesting read or made, so that no text exhausts the stack.
+/// 🔸 BaseCraft's own: FileMaker's limit and message are not in CAL-18.
+const MAX_DEPTH: usize = 1000;
+const TOO_DEEP: &str = "? JSON nested too deeply";
+
+/// The most `null`s one path index adds to an array. 🔸 BaseCraft's own too.
+const MAX_PADDING: usize = 1_000_000;
+const INDEX_TOO_LARGE: &str = "? JSON array index too large";
 
 impl Reader<'_> {
     fn next(&mut self) -> u8 {
@@ -159,8 +170,20 @@ impl Reader<'_> {
     fn value(&mut self) -> Option<Json> {
         let t = self.token();
         match t.kind {
-            Kind::ObjBegin => self.object(),
-            Kind::ArrBegin => self.array(),
+            Kind::ObjBegin | Kind::ArrBegin if self.depth == MAX_DEPTH => {
+                self.error("JSON nested too deeply", t, None);
+                None
+            }
+            Kind::ObjBegin | Kind::ArrBegin => {
+                self.depth += 1;
+                let v = if t.kind == Kind::ObjBegin {
+                    self.object()
+                } else {
+                    self.array()
+                };
+                self.depth -= 1;
+                v
+            }
             Kind::Num => self.number(t),
             Kind::Str => self.string(t).map(Json::Str),
             Kind::True => Some(Json::Bool(true)),
@@ -391,6 +414,7 @@ fn read(src: &str, root: bool) -> Result<Json, String> {
         s: src.as_bytes(),
         pos: 0,
         errors: Vec::new(),
+        depth: 0,
     };
     let v = r.value();
     let t = r.token();
@@ -807,8 +831,10 @@ pub(crate) fn get<'a>(mut j: &'a Json, path: &[Seg]) -> Option<&'a Json> {
 
 /// Sets the element at `path`, creating missing objects and arrays (a
 /// `null` becomes one); an array is padded with `null`.
-// ponytail: an index is not bounded; a huge one allocates that many nulls.
 pub(crate) fn set(doc: &mut Json, path: &[Seg], v: Json) -> Result<(), &'static str> {
+    if path.len() > MAX_DEPTH {
+        return Err(TOO_DEEP);
+    }
     let mut j = doc;
     for seg in path {
         j = if let Seg::Key(k) = seg {
@@ -832,6 +858,9 @@ pub(crate) fn set(doc: &mut Json, path: &[Seg], v: Json) -> Result<(), &'static 
                         _ if a.is_empty() => return Ok(()),
                         _ => a.len() - 1,
                     };
+                    if i > a.len() + MAX_PADDING {
+                        return Err(INDEX_TOO_LARGE);
+                    }
                     if a.len() <= i {
                         a.resize(i + 1, Json::Null);
                     }

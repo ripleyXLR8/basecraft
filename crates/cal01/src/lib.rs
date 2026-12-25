@@ -233,6 +233,11 @@ pub trait Context {
             Ok(Value::empty())
         }
     }
+    /// The field `GetField` names: fields only, not the constants a host
+    /// also reads as bare names.
+    fn named_field(&self, table: Option<&str>, name: &str, rep: i64) -> Result<Value, u32> {
+        self.field_rep(table, name, rep)
+    }
     /// `LookupNext` with no related record (CAL-17 §2.9): `name` in the
     /// first record, in creation order, of the related table's records
     /// whose match key is the nearest below (`higher` false) or above the

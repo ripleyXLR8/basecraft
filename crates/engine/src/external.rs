@@ -262,8 +262,15 @@ impl Database {
         });
     }
 
-    /// [`Database::store_styles`] on another file's table.
+    /// [`Database::store_styles`] on another file's table, after the value
+    /// was set: nothing when that was refused, or the field is not to be
+    /// changed. (Not the record's own privilege: the value just set may
+    /// have closed it.)
     pub(crate) fn foreign_styles(&mut self, table: u32, record: usize, key: u32, v: &calc::Value) {
+        let field = split_rep_key(key).0;
+        if self.access.denied.is_some() || self.field_access(table, field) != security::MODIFIABLE {
+            return;
+        }
         self.change(table, |o, t| o.now.store_styles(t, record, key, v));
     }
 
@@ -422,7 +429,7 @@ impl Database {
     }
 
     /// The data sources whose file has changes not saved.
-    fn pending(&self) -> Vec<u32> {
+    pub fn pending_sources(&self) -> Vec<u32> {
         let changed = |s: &u32| {
             self.view(*s)
                 .is_some_and(|(_, o)| o.before.is_some() || !self.typed_foreign(*s).is_empty())
@@ -432,7 +439,7 @@ impl Database {
 
     /// Whether records of other files have changes not saved.
     pub fn foreign_pending(&self) -> bool {
-        !self.pending().is_empty()
+        !self.pending_sources().is_empty()
     }
 
     /// Goes up when another file's records change.
@@ -446,7 +453,7 @@ impl Database {
     /// (`entry`), else [`Database::validate_script`].
     pub fn validate_foreign(&mut self, entry: bool) -> Vec<(u32, usize, Invalid)> {
         let mut out = Vec::new();
-        for s in self.pending() {
+        for s in self.pending_sources() {
             self.absorb(s, None);
             let Some((_, o)) = self.view(s) else {
                 continue;
@@ -473,7 +480,7 @@ impl Database {
         &mut self,
         mut save: impl FnMut(u32, &Database) -> Result<(), E>,
     ) -> Result<(), E> {
-        for s in self.pending() {
+        for s in self.pending_sources() {
             self.absorb(s, None);
             let Some(view) = self.foreign_mut(s) else {
                 continue;
@@ -507,7 +514,7 @@ impl Database {
     /// [`Database::undo_foreign`] goes back to here, while
     /// [`Database::revert_foreign`] drops them all.
     pub fn settle_foreign(&mut self) {
-        for s in self.pending() {
+        for s in self.pending_sources() {
             self.absorb(s, None);
             if let Some(o) = self.foreign_mut(s).and_then(|v| v.origin.as_mut()) {
                 o.settled = o.before.is_some().then(|| (o.now.clone(), o.open.clone()));
@@ -529,7 +536,7 @@ impl Database {
     }
 
     fn rewind(&mut self, all: bool) {
-        for s in self.pending() {
+        for s in self.pending_sources() {
             let Some(view) = self.foreign_mut(s) else {
                 continue;
             };

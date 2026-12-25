@@ -1251,6 +1251,7 @@ impl App {
             } else {
                 // REC-06 §2.1: a new record's serials on commit.
                 d.db.assign_serials(t, r, engine::When::Commit);
+                self.changed(t);
             }
             self.editing = None;
             // APP-04 §2.2: a commit empties the field's history.
@@ -3506,9 +3507,9 @@ impl script::Host for AppHost<'_> {
     fn db(&mut self) -> &mut Database {
         self.db
     }
-    fn save_external(&mut self) -> Result<(), u32> {
+    fn save_external(&mut self) -> Result<(), (u32, String)> {
         let r = self.external.save(self.db, &self.open_files);
-        r.map_err(|e| e.code)
+        r.map_err(|e| (e.code, e.text))
     }
     fn error_alerts(&mut self, _: &fmp12::scripts::Step, code: u32) -> Vec<script::Dialog> {
         script_ui::error_alerts(code)

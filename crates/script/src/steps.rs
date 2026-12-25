@@ -1023,13 +1023,17 @@ impl Engine {
             // X46).
             COMMIT_TRANSACTION => (|| {
                 // Other files are written now, before this one: the block
-                // is reverted when one cannot be.
-                let r = self.commit(host).and_then(|()| host.save_external());
-                if let Err(c) = r {
+                // is reverted when one cannot be. 🔸 The detail then says why
+                // too: of several files, some may be written already.
+                let r = self.commit(host).map_err(|c| (c, String::new()));
+                if let Err((c, why)) = r.and_then(|()| host.save_external()) {
                     let Some(level) = self.revert_transaction(host) else {
                         return Err(c);
                     };
                     self.error_detail = crate::location(frame, s);
+                    if !why.is_empty() {
+                        self.error_detail += &format!("\r{why}");
+                    }
                     return Ok(Flow::Reverted(level, c));
                 }
                 self.transaction = None;

@@ -10,6 +10,7 @@ use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
 use fmp12::schema::DataType;
 use fmp12::schema_edit::{Editor, FieldSpec, RelationshipSpec};
+use fmp12::scripts::{Script, Step, StepParams, id};
 use fmp12::security::{Account, Security};
 
 use super::*;
@@ -52,40 +53,56 @@ fn protect(f: &fmp12::File, name: &str, must_change: bool) -> Vec<u8> {
     fmp12::security::save(f, &admin, &new).unwrap()
 }
 
-/// main.fmp12's bytes: Id (one record, 1) and Total (Sum of the other
-/// file's amounts), occurrence « Orders » of table 1 of source « orders »
-/// at `path`, related by Id, creation allowed; its layout shows Orders.
+/// main.fmp12's bytes: Id (one record, 1; a new one too) and Total (Sum of
+/// the other file's amounts), occurrence « Orders » of table 1 of source
+/// « orders » at `path`, related by Id, creation allowed; its layout shows
+/// Orders.
 fn main_file(path: &str) -> Vec<u8> {
+    main_with(&[("Orders", path)])
+}
+
+/// [`main_file`] with an occurrence and its source for each of `others`.
+fn main_with(others: &[(&str, &str)]) -> Vec<u8> {
     let f = fmp12::File::from_bytes(crate::launch::blank_file("main").unwrap()).unwrap();
     let mut b = f.bytes().to_vec();
     let who = fmstore::tables::Author {
         user: "u",
         account: "Admin",
     };
-    let lines = [fmstore::occurrences::SourcePath::parse(path)];
-    let src = fmstore::occurrences::add_source(&mut b, "orders", &lines, who, Default::default())
-        .unwrap();
+    let sources: Vec<u32> = others
+        .iter()
+        .map(|(name, path)| {
+            let (name, lines) = (
+                name.to_lowercase(),
+                [fmstore::occurrences::SourcePath::parse(path)],
+            );
+            fmstore::occurrences::add_source(&mut b, &name, &lines, who, Default::default())
+                .unwrap()
+        })
+        .collect();
     let mut f = f.replaced(b).unwrap();
     let mut db = Database::load(&f).unwrap();
     let (t, here) = (db.tables[0].id, db.occurrences[0].id);
-    let id = db
-        .add_field(&mut f, t, &FieldSpec::new("Id", DataType::Number))
-        .unwrap();
+    let mut id = FieldSpec::new("Id", DataType::Number);
+    id.auto_enter.calculation = Some("1".into());
+    let id = db.add_field(&mut f, t, &id).unwrap();
     let r = db.new_record(t).unwrap();
     db.set_values(t, r, &[(id, "1".into())]);
-    // The other file's table as this one will see it.
+    // The other files' tables as this one will see them.
     let o = fmp12::File::from_bytes(orders(None)).unwrap();
-    let other = Database::load(&o).unwrap();
-    let ext = fmp12::graph::external_id(src, other.tables[0].id);
-    let to = db.add_occurrence(&mut f, ext, "Orders").unwrap();
     let locale = db.locale.clone();
-    let open = std::sync::Arc::new(other.into_external(src, &locale));
-    db.attach_external(&mut f, [(src, Ok(open.clone()))].into())
-        .unwrap();
-    let cust = open.tables[0].field_by_name("Cust").unwrap().id;
-    let mut rel = RelationshipSpec::equal(here, id, to, cust);
-    rel.right_options.create = true;
-    db.add_relationship(&mut f, &rel).unwrap();
+    let mut open = engine::ExternalFiles::new();
+    for (src, (name, _)) in sources.into_iter().zip(others) {
+        let other = Database::load(&o).unwrap();
+        let ext = fmp12::graph::external_id(src, other.tables[0].id);
+        let cust = other.tables[0].field_by_name("Cust").unwrap().id;
+        let to = db.add_occurrence(&mut f, ext, name).unwrap();
+        open.insert(src, Ok(other.into_external(src, &locale).into()));
+        db.attach_external(&mut f, open.clone()).unwrap();
+        let mut rel = RelationshipSpec::equal(here, id, to, cust);
+        rel.right_options.create = true;
+        db.add_relationship(&mut f, &rel).unwrap();
+    }
     let total = FieldSpec::calculated("Total", DataType::Number, "Sum ( Orders::Amount )");
     db.add_field(&mut f, t, &total).unwrap();
     db.save(&f).unwrap()
@@ -456,28 +473,29 @@ fn another_file_that_cannot_be_written_is_left_alone() {
     j.finish();
 }
 
+/// Another program sets the amount of record `r` of the file at `path`.
+fn elsewhere(path: &Path, r: usize, value: &str) {
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let f = fmp12::File::open(path).unwrap();
+    let mut db = Database::load(&f).unwrap();
+    let t = db.tables[0].id;
+    let amount = db.tables[0].field_by_name("Amount").unwrap().id;
+    db.set_values(t, r, &[(amount, value.into())]);
+    std::fs::write(path, db.save(&f).unwrap()).unwrap();
+}
+
 /// The other file changed on disk: read again when nothing is edited, not
 /// written over when a record is.
 #[test]
 fn another_file_changed_on_disk_is_not_written_over() {
     let (mut j, main, other) = start("ext_disk", Some(orders(None)));
     on_orders(&mut j, &main);
-    let elsewhere = |value: &str| {
-        let f = fmp12::File::open(&other).unwrap();
-        let mut db = Database::load(&f).unwrap();
-        let t = db.tables[0].id;
-        let amount = db.tables[0].field_by_name("Amount").unwrap().id;
-        db.set_values(t, 2, &[(amount, value.into())]);
-        std::fs::write(&other, db.save(&f).unwrap()).unwrap();
-    };
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    elsewhere("104");
+    elsewhere(&other, 2, "104");
     j.run(3);
     assert_eq!(total(&j), "405", "not read again");
 
     edit(&mut j, "301", "999");
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    elsewhere("105");
+    elsewhere(&other, 2, "105");
     j.run(3);
     assert!(!j.h.state_mut().commit());
     j.run(2);
@@ -490,52 +508,54 @@ fn another_file_changed_on_disk_is_not_written_over() {
     j.finish();
 }
 
+/// Set Field [ `to`::Amount ; `to`::Amount + 1 ].
+fn add_one(j: &J, to: &str) -> Step {
+    let db = j.db();
+    let o = db.occurrences.iter().find(|o| o.name == to).unwrap().id;
+    let amount = db.table_of(o).unwrap().field_by_name("Amount").unwrap().id;
+    let names = script::text::Names { db, scripts: &[] };
+    let mut set = Step::new(id::SET_FIELD);
+    set.params = StepParams::SetField {
+        field: Some(fmp12::scripts::FieldRef {
+            to: o,
+            field: amount,
+            repetition: 1,
+        }),
+        value: Some(names.compile(&format!("{to}::Amount + 1")).unwrap()),
+        repetition: None,
+    };
+    set
+}
+
+/// Script 1, of these steps.
+fn script_of(j: &mut J, steps: Vec<Step>) {
+    let e = j.h.state_mut().engine.as_mut().unwrap();
+    e.scripts = vec![Script {
+        id: 1,
+        name: "S".into(),
+        steps,
+        ..Default::default()
+    }];
+}
+
+fn perform(j: &mut J, steps: Vec<Step>) {
+    script_of(j, steps);
+    j.h.state_mut().start_run(false, |e, h| e.start(h, 1, None));
+    j.run(3);
+}
+
 /// A script's Set Field on the other file's record, left uncommitted, is
 /// saved when it ends; one that cannot be written gives its error.
 #[test]
 fn a_scripts_edit_reaches_the_other_file() {
-    use fmp12::scripts::{Script, Step, StepParams, id};
     let (mut j, main, other) = start("ext_script", Some(orders(None)));
-    let table = on_orders(&mut j, &main);
-    let (to, amount) = (
-        orders_to(&j),
-        j.db()
-            .table(table)
-            .unwrap()
-            .field_by_name("Amount")
-            .unwrap()
-            .id,
-    );
-    let mut set = Step::new(id::SET_FIELD);
-    let names = script::text::Names {
-        db: j.db(),
-        scripts: &[],
-    };
-    set.params = StepParams::SetField {
-        field: Some(fmp12::scripts::FieldRef {
-            to,
-            field: amount,
-            repetition: 1,
-        }),
-        value: Some(names.compile("Orders::Amount + 1").unwrap()),
-        repetition: None,
-    };
+    on_orders(&mut j, &main);
+    let set = add_one(&j, "Orders");
     let mut commit = Step::new(id::COMMIT);
     commit.params = StepParams::Commit {
         skip_validation: false,
         dialog: false,
         force: false,
-    };
-    let perform = |j: &mut J, steps: Vec<Step>| {
-        let e = j.h.state_mut().engine.as_mut().unwrap();
-        e.scripts = vec![Script {
-            id: 1,
-            name: "S".into(),
-            steps,
-            ..Default::default()
-        }];
-        j.h.state_mut().start_run(false, |e, h| e.start(h, 1, None));
-        j.run(3);
     };
     perform(&mut j, vec![set.clone()]);
     assert_eq!(amounts(&other), ["302", "502", "103"]);
@@ -808,5 +828,236 @@ fn xml_copy_and_design_report_name_another_files_fields() {
     let all: String = files.iter().map(|(_, b)| text(b)).collect();
     assert!(all.contains("Orders::Amount"));
     assert!(!all.contains("Field Missing"), "a field shown as missing");
+    j.finish();
+}
+
+/// Main with two other files, orders and more: `(j, main, orders, more)`.
+fn start_two(
+    name: &str,
+) -> (
+    J,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let (j, main, first) = start(name, Some(orders(None)));
+    let b = main_with(&[("Orders", "file:orders"), ("More", "file:more")]);
+    std::fs::write(&main, b).unwrap();
+    let more = main.with_file_name("more.fmp12");
+    std::fs::write(&more, orders(None)).unwrap();
+    (j, main, first, more)
+}
+
+/// One other file read again leaves the commits made in the other one.
+#[test]
+fn a_file_read_again_keeps_the_commits_in_another() {
+    let (mut j, main, first, more) = start_two("ext_two");
+    on_orders(&mut j, &main);
+    edit(&mut j, "301", "999");
+    assert!(j.h.state_mut().commit(), "{:?}", j.app().alert);
+    assert_eq!(amounts(&first), ["999", "502", "103"]);
+    // Read again once the cursor is in no field.
+    if let Some(f) = j.h.ctx.memory(|m| m.focused()) {
+        j.h.ctx.memory_mut(|m| m.surrender_focus(f));
+    }
+    elsewhere(&more, 2, "104");
+    j.run(3);
+    let db = j.db();
+    let sum = db.eval_source(
+        "Sum ( More::Amount )",
+        db.tables[0].id,
+        db.occurrences[0].id,
+        Some(0),
+    );
+    assert_eq!(sum.to_text(), "405", "not read again");
+    assert!(shows(&j, "999"), "{:?}", painted(&j));
+    assert!(j.menu(&["Records", "New Record"]));
+    j.run(3);
+    let at = *j.content_inputs().last().unwrap();
+    j.type_at(at, "9");
+    j.h.key_press(egui::Key::Tab);
+    j.run(2);
+    assert!(j.h.state_mut().commit(), "{:?}", j.app().alert);
+    assert_eq!(amounts(&first), ["999", "502", "103", "9"]);
+    assert_eq!(amounts(&more), ["301", "502", "104"]);
+    j.finish();
+}
+
+/// Commit Transaction with two other files: neither is written when the
+/// second is seen not to be writable; when its write itself fails, the
+/// error detail names the first, already saved.
+#[test]
+fn a_transaction_checks_every_other_file_first() {
+    let (mut j, main, first, more) = start_two("ext_both");
+    open(&mut j, &main);
+    let steps = vec![
+        Step::new(id::OPEN_TRANSACTION),
+        add_one(&j, "Orders"),
+        add_one(&j, "More"),
+        Step::new(id::COMMIT_TRANSACTION),
+    ];
+    let read_only = |on: bool| {
+        let mut p = std::fs::metadata(&more).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(&more, p).unwrap();
+    };
+    let detail = |j: &mut J| {
+        let names = script::text::Names {
+            db: j.db(),
+            scripts: &[],
+        };
+        let c = names.compile("Get ( LastErrorDetail )").unwrap();
+        let mut set = Step::new(id::SET_VARIABLE);
+        set.params = StepParams::SetVariable {
+            name: "$$detail".into(),
+            value: Some(c),
+            repetition: None,
+        };
+        set
+    };
+    let mut told = steps.clone();
+    told.push(detail(&mut j));
+    let was = ["301", "502", "103"];
+    read_only(true);
+    perform(&mut j, told.clone());
+    read_only(false);
+    let said = |j: &J| j.global("$$detail").unwrap_or_default();
+    assert!(said(&j).contains("“more” is read-only."), "{}", said(&j));
+    assert_eq!(
+        (amounts(&first), amounts(&more)),
+        (
+            was.map(String::from).to_vec(),
+            was.map(String::from).to_vec()
+        )
+    );
+    assert!(!j.app().foreign_pending());
+    assert_eq!(total(&j), "404", "not reverted");
+
+    let tmp = more.with_file_name("more.fmp12.basecraft-tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    perform(&mut j, told);
+    std::fs::remove_dir(&tmp).unwrap();
+    assert!(said(&j).contains("Already saved: orders."), "{}", said(&j));
+    assert_eq!(amounts(&first), ["302", "502", "103"]);
+    assert_eq!(amounts(&more), was);
+    assert_eq!(total(&j), "405", "as on disk");
+
+    perform(&mut j, steps);
+    assert_eq!(amounts(&first), ["303", "502", "103"]);
+    assert_eq!(amounts(&more), ["302", "502", "103"]);
+    j.finish();
+}
+
+/// A new record's serial on commit is written, though only the other
+/// file's portal was typed into.
+#[test]
+fn a_new_records_serial_is_kept_when_only_the_portal_is_typed_into() {
+    use fmstore::{fields, options::Options};
+    let (mut j, main, other) = start("ext_serial", Some(orders(None)));
+    let f = fmp12::File::open(&main).unwrap();
+    let t = Database::load(&f).unwrap().tables[0].id;
+    let mut b = f.bytes().to_vec();
+    let mut spec = fields::NewField::standard(fields::DataType::Number);
+    spec.options = Options::PLAIN
+        .with_serial_on_commit(true)
+        .with_serial_increment(1);
+    spec.side.next_serial = Some("7".into());
+    let who = fmstore::tables::Author {
+        user: "u",
+        account: "Admin",
+    };
+    fields::create_field(&mut b, t, "No", &spec, who, Default::default()).unwrap();
+    std::fs::write(&main, b).unwrap();
+    open(&mut j, &main);
+    assert!(j.menu(&["View", "Layout Mode"]));
+    assert!(j.click(tr("Portal tool")), "the Portal tool");
+    j.draw_at(300.0, 140.0);
+    assert!(j.pick("<Select>", "Orders"), "Orders in Portal Setup");
+    assert!(j.click("OK"), "Portal Setup's OK");
+    assert!(j.press_label("::Amount"), "the other file's Amount listed");
+    assert!(j.click(tr("Move")), "Add Fields to Portal's Move");
+    assert!(j.click("OK"), "Add Fields to Portal's OK");
+    assert!(j.menu(&["View", "Browse Mode"]));
+    j.click("Save");
+    assert!(j.menu(&["Records", "New Record"]));
+    j.run(3);
+    assert!(!j.app().dirty && j.app().created.is_some());
+    edit(&mut j, "301", "350");
+    assert!(j.h.state_mut().commit(), "{:?}", j.app().alert);
+    j.run(3);
+    assert_eq!(amounts(&other), ["350", "502", "103"]);
+    let db = Database::load(&fmp12::File::open(&main).unwrap()).unwrap();
+    let no = db.tables[0].field_by_name("No").unwrap();
+    assert_eq!(db.value(t, 1, no.id).to_text(), "7");
+    assert_eq!(no.def.serial_next, "8");
+    j.finish();
+}
+
+/// External Data Sources commits what is being edited first: a source
+/// edited is read again. It does not open over a refused commit, and a
+/// source is not changed over a pending one.
+#[test]
+fn editing_a_source_commits_another_files_record_first() {
+    let (mut j, main, other) = start("ext_source", Some(orders(None)));
+    on_orders(&mut j, &main);
+    edit(&mut j, "301", "999");
+    let source = *j.db().external.keys().next().unwrap();
+    let app = j.h.state_mut();
+    assert!(app.set_data_source(source, "orders", "file:gone").is_err());
+    assert!(app.delete_data_source(source).is_err());
+    let held = other.with_file_name("orders.fmp12.basecraft-tmp");
+    std::fs::create_dir(&held).unwrap();
+    assert!(j.menu(&["File", "Manage", "External Data Sources…"]));
+    j.run(2);
+    assert!(!crate::sources_ui::is_open(&j.h.ctx) && j.app().alert.is_some());
+    std::fs::remove_dir(&held).unwrap();
+    j.h.state_mut().alert = None;
+    j.run(2);
+    assert!(j.app().foreign_pending());
+
+    assert!(j.menu(&["File", "Manage", "External Data Sources…"]));
+    assert_eq!(amounts(&other), ["999", "502", "103"]);
+    assert!(j.click("orders"), "the source");
+    assert!(j.click("Edit..."), "Edit...");
+    assert!(j.type_into("File Path", "file:gone; file:orders"));
+    assert!(j.click("OK"), "the source editor's OK");
+    assert!(j.click("OK"), "External Data Sources' OK");
+    j.run(4);
+    assert_eq!(total(&j), "1102");
+    j.finish();
+}
+
+/// Delete Record deletes the record it was asked for, though the commit's
+/// OnRecordCommit script deletes one before it.
+#[test]
+fn delete_record_follows_the_record_past_the_commits_script() {
+    let (mut j, main, other) = start("ext_trigger", Some(orders(None)));
+    let table = on_orders(&mut j, &main);
+    let mut delete = Step::new(id::DELETE_RECORD);
+    delete.params = StepParams::Records {
+        dialog: false,
+        count: None,
+    };
+    script_of(&mut j, vec![delete]);
+    let app = j.h.state_mut();
+    let layout = app.doc.as_ref().unwrap().layouts[app.layout].id;
+    let on_commit = fmp12::triggers::Trigger {
+        event: event::RECORD_COMMIT,
+        script: 1,
+        modes: fmp12::triggers::mode::BROWSE,
+        parameter: None,
+    };
+    let d = app.doc.as_mut().unwrap();
+    d.triggers.layouts.insert(layout, vec![on_commit]);
+    edit(&mut j, "301", "999");
+    // The script deletes the first record, shown; the second is asked for.
+    j.h.state_mut().delete_foreign(table, 1);
+    j.run(3);
+    assert_eq!(amounts(&other), ["103"]);
+    // The record asked for is the one the script deletes: no other goes.
+    edit(&mut j, "103", "104");
+    j.h.state_mut().delete_foreign(table, 0);
+    j.run(3);
+    assert!(amounts(&other).is_empty());
     j.finish();
 }

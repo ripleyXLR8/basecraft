@@ -336,10 +336,10 @@ pub trait Host {
     /// A commit changed records of other files
     /// ([`engine::Database::foreign_pending`]): writes those files, all
     /// changes left pending in one that cannot be. A host that writes none
-    /// (the default) refuses.
-    fn save_external(&mut self) -> Result<(), u32> {
+    /// (the default) refuses. The error, and why in words.
+    fn save_external(&mut self) -> Result<(), (u32, String)> {
         match self.db().foreign_pending() {
-            true => Err(engine::FIELD_DENIED),
+            true => Err((engine::FIELD_DENIED, String::new())),
             false => Ok(()),
         }
     }
@@ -2246,7 +2246,7 @@ impl Engine {
             host.db().settle_foreign();
             return Ok(());
         }
-        host.save_external()
+        host.save_external().map_err(|e| e.0)
     }
 
     /// Deletes record `r` of another file's table and writes that file
@@ -2272,7 +2272,7 @@ impl Engine {
         }
         if self.transaction.is_some() {
             host.db().settle_foreign();
-        } else if let Err(code) = host.save_external() {
+        } else if let Err((code, _)) = host.save_external() {
             host.db().revert_foreign();
             return Err(code);
         }

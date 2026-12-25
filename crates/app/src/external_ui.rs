@@ -31,8 +31,8 @@ use crate::{App, i18n};
 pub(crate) struct State {
     /// The files opened, by data source, or why one is not.
     files: ExternalFiles,
-    /// Files read again: their found sets follow the record ids.
-    reread: bool,
+    /// Those read again: their found sets follow the record ids.
+    reread: BTreeSet<u32>,
     /// Changed since the open file and Manage Database were given them.
     changed: bool,
     /// Those opened since, whose found sets start again.
@@ -80,12 +80,21 @@ fn refusal(code: u32, name: &str, fr: &str, en: &str) -> Refusal {
 
 impl State {
     /// Writes the files of the changed records ([`Database::save_foreign`])
-    /// unless they are among `open`, the files open in BaseCraft.
+    /// unless they are among `open`, the files open in BaseCraft. None is
+    /// written while one of them is seen not to be writable.
+    // ponytail: a write that fails after those checks (disk full, a file
+    // opened meanwhile) leaves the files before it written, and the
+    // message names them; undoing them would need a journal.
     pub(crate) fn save(&mut self, db: &mut Database, open: &[PathBuf]) -> Result<(), Refusal> {
+        for source in db.pending_sources() {
+            if let Some(s) = self.sources.get_mut(&source) {
+                s.check(open)?;
+            }
+        }
         let mut saved: Vec<String> = Vec::new();
         db.save_foreign(|source, other| {
             let r = match self.sources.get_mut(&source) {
-                Some(s) => s.save(other, open),
+                Some(s) => s.save(other),
                 None => Err(refusal(
                     engine::FIELD_DENIED,
                     "",
@@ -109,6 +118,11 @@ impl State {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn full(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 impl Source {
     fn name(&self) -> String {
         let name = self.path.file_stem();
@@ -116,7 +130,12 @@ impl Source {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn save(&mut self, _: &Database, _: &[PathBuf]) -> Result<(), Refusal> {
+    fn save(&mut self, _: &Database) -> Result<(), Refusal> {
+        self.check(&[])
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn check(&mut self, _: &[PathBuf]) -> Result<(), Refusal> {
         Err(refusal(
             800,
             &self.name(),
@@ -125,14 +144,17 @@ impl Source {
         ))
     }
 
-    /// Writes `db` as this file, whole and in one swap whatever the
-    /// in-place saves preference says: a failure leaves the file as it was.
     #[cfg(not(target_arch = "wasm32"))]
-    fn save(&mut self, db: &Database, open: &[PathBuf]) -> Result<(), Refusal> {
+    fn failed(&self, e: impl ToString) -> Refusal {
+        let e = e.to_string();
+        refusal(800, &self.name(), &e, &e)
+    }
+
+    /// Whether this file can be written now, over the bytes last read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check(&mut self, open: &[PathBuf]) -> Result<(), Refusal> {
         let name = self.name();
         let no = |code, fr, en| refusal(code, &name, fr, en);
-        let failed = |e: String| refusal(800, &name, &e, &e);
-        let full = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let path = full(&self.path);
         if open.iter().any(|p| full(p) == path) {
             return Err(no(
@@ -141,7 +163,7 @@ impl Source {
                 "is open in another window.",
             ));
         }
-        let meta = std::fs::metadata(&path).map_err(|e| failed(e.to_string()))?;
+        let meta = std::fs::metadata(&path).map_err(|e| self.failed(e))?;
         if meta.permissions().readonly() {
             return Err(no(300, "est en lecture seule.", "is read-only."));
         }
@@ -153,55 +175,65 @@ impl Source {
                 "is in use by another program or was not closed properly.",
             ));
         }
-        let bytes = db.save(&self.file).map_err(|e| failed(e.to_string()))?;
-        let file = self
-            .file
-            .replaced(bytes)
-            .map_err(|e| failed(e.to_string()))?;
+        self.unchanged()
+    }
+
+    /// Nobody holds this file, and it has the bytes last read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn unchanged(&mut self) -> Result<(), Refusal> {
+        let name = self.name();
+        let no = |code, fr, en| refusal(code, &name, fr, en);
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            o.share_mode(0);
+        }
+        let mut now = Vec::new();
+        let r = o
+            .open(full(&self.path))
+            .and_then(|mut f| std::io::Read::read_to_end(&mut f, &mut now));
+        match r {
+            // Windows' sharing violation.
+            Err(e) if e.raw_os_error() == Some(32) => Err(no(
+                300,
+                "est utilisé par un autre programme.",
+                "is in use by another program.",
+            )),
+            Err(e) => Err(self.failed(e)),
+            Ok(_) if now != self.file.bytes() => {
+                self.stamp = None;
+                Err(no(
+                    306,
+                    "a été modifié par ailleurs. Rétablissez l'enregistrement pour voir son nouveau contenu.",
+                    "was changed elsewhere. Revert the record to see its new contents.",
+                ))
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Writes `db` as this file, [checked](Self::check), whole and in one
+    /// swap whatever the in-place saves preference says: a failure leaves
+    /// the file as it was.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save(&mut self, db: &Database) -> Result<(), Refusal> {
+        let bytes = db.save(&self.file).map_err(|e| self.failed(e))?;
+        let file = self.file.replaced(bytes).map_err(|e| self.failed(e))?;
         // ponytail: a program that opens or writes the file between this
         // check and the rename just after it is not seen (std has no
         // conditional rename), nor is one that read it and keeps no handle
         // on it.
-        let mut why = None;
+        let (path, mut why) = (full(&self.path), None);
         let written = crate::write_atomic_if(&path, file.bytes(), || {
-            let mut o = std::fs::OpenOptions::new();
-            o.read(true).write(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                o.share_mode(0);
-            }
-            let mut now = Vec::new();
-            let r = o
-                .open(&path)
-                .and_then(|mut f| std::io::Read::read_to_end(&mut f, &mut now));
-            if let Err(e) = r {
-                // Windows' sharing violation.
-                if e.raw_os_error() == Some(32) {
-                    why = Some(no(
-                        300,
-                        "est utilisé par un autre programme.",
-                        "is in use by another program.",
-                    ));
-                }
-                return Err(e);
-            }
-            if now != self.file.bytes() {
-                why = Some(no(
-                    306,
-                    "a été modifié par ailleurs. Rétablissez l'enregistrement pour voir son nouveau contenu.",
-                    "was changed elsewhere. Revert the record to see its new contents.",
-                ));
-                return Err(std::io::ErrorKind::Other.into());
-            }
-            Ok(())
+            self.unchanged().map_err(|e| {
+                why = Some(e);
+                std::io::ErrorKind::Other.into()
+            })
         });
         if let Err(e) = written {
-            let why = why.unwrap_or_else(|| failed(e.to_string()));
-            if why.code == 306 {
-                self.stamp = None;
-            }
-            return Err(why);
+            return Err(why.unwrap_or_else(|| self.failed(e)));
         }
         self.file = file;
         self.stamp = stamp(&self.path);
@@ -306,7 +338,7 @@ impl App {
                     s.file = file;
                     self.external.files.insert(source, Ok(Arc::new(db)));
                     self.external.changed = true;
-                    self.external.reread = true;
+                    self.external.reread.insert(source);
                 }
                 // The account is gone, or its password changed.
                 Err(fmp12::Error::LoginRequired) => self.forget_external(source),
@@ -363,9 +395,18 @@ impl App {
     /// the record stays when it cannot be. What is being edited is
     /// committed first: the two go to the same file.
     pub(crate) fn delete_foreign(&mut self, t: u32, r: usize) {
+        let records = |a: &Self| -> Vec<u32> {
+            let t = a.doc.as_ref().and_then(|d| d.db.table(t));
+            t.map_or(Vec::new(), |t| t.records.iter().map(|r| r.id).collect())
+        };
+        let id = records(self).get(r).copied();
         if !self.commit_record() {
             return;
         }
+        // OnRecordCommit's script may have deleted records, this one too.
+        let Some(r) = records(self).iter().position(|x| Some(*x) == id) else {
+            return;
+        };
         let ids = self.found_ids();
         self.window_transaction("Deleted", t, &[r]);
         let Some(d) = self.doc.as_mut() else { return };
@@ -486,9 +527,11 @@ impl App {
         let fresh = std::mem::take(&mut self.external.fresh);
         let reread = std::mem::take(&mut self.external.reread);
         let files = &mut self.external.files;
-        // The open file's have the changes made since they were attached.
-        if let Some(d) = self.doc.as_ref().filter(|_| !reread) {
-            for (s, f) in files.iter_mut().filter(|(s, _)| !fresh.contains(s)) {
+        // The open file's have the changes made since they were attached:
+        // all but those just read.
+        if let Some(d) = self.doc.as_ref() {
+            let kept = |s: &u32| !fresh.contains(s) && !reread.contains(s);
+            for (s, f) in files.iter_mut().filter(|(s, _)| kept(s)) {
                 if let Some(now) = d.db.external.get(s) {
                     f.clone_from(now);
                 }

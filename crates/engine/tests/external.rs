@@ -429,6 +429,18 @@ fn the_other_files_privileges_refuse_changes() {
     assert!(!db.can_edit_field(x.ext, 0, secret));
     db.set_values(x.ext, 0, &[(secret, "no".into())]);
     assert_eq!(db.last_denied(), Some(engine::FIELD_DENIED));
+    // Set Field with styled text: refused, its styles are too, whether the
+    // text is the value's own or not.
+    for text in ["s1", "no"] {
+        db.set_values(x.ext, 0, &[(secret, text.into())]);
+        let formula = format!("TextStyleAdd ( \"{text}\" ; Bold )");
+        let v = calc::evaluate(&formula, &mut calc::MemoryContext::default()).unwrap();
+        db.store_styles(x.ext, 0, secret, &v);
+        assert!(!db.foreign_pending(), "{text}");
+        assert_eq!(db.last_denied(), Some(engine::FIELD_DENIED));
+        db.store_styles(x.ext, 0, secret, &v);
+        assert!(!db.foreign_pending(), "{text}");
+    }
     assert_eq!(db.new_record(x.ext), None);
     assert_eq!(db.last_denied(), Some(engine::RECORD_DENIED));
     assert!(db.delete_record(x.ext, 0).is_empty());

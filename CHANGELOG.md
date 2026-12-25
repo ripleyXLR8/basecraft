@@ -52,7 +52,8 @@ Measured state (counts asserted by tests, see the linked pages):
   row too), duplicated, reverted and deleted one at a time, by hand or by
   script. The commit writes the other file, under its own privileges, field
   validation and auto-enter options; a file that is read-only, in use, open in
-  another window or changed since it was read is left as it is, with an alert.
+  another window or changed since it was read is left as it is, with an alert,
+  and so are the other files of the same commit.
 - Save a Copy As (copy, compacted, clone, self-contained, encrypted), Save a
   Copy as XML, Recover and consistency check.
 - Encryption at rest: encrypted files open with their password and are saved

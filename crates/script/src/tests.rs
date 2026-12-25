@@ -293,10 +293,10 @@ impl Host for TestHost {
         self.errors.push(code);
         true
     }
-    fn save_external(&mut self) -> Result<(), u32> {
+    fn save_external(&mut self) -> Result<(), (u32, String)> {
         let (r, saved) = (self.saves, &mut self.saved);
         self.db.save_foreign(|_, db| {
-            r?;
+            r.map_err(|c| (c, String::new()))?;
             let name = |r: &engine::Record| r.values.get(&NAME).cloned().unwrap_or_default();
             saved.push(db.tables[0].records.iter().map(name).collect());
             Ok(())

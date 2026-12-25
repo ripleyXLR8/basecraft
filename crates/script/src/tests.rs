@@ -1531,6 +1531,7 @@ mod front;
 mod large;
 #[cfg(not(target_arch = "wasm32"))]
 mod net;
+mod portals;
 mod privileges;
 mod rec07;
 mod steps;

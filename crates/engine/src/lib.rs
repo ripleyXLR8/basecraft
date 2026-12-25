@@ -408,14 +408,22 @@ pub struct Windows {
     /// calculations (hide conditions, labels, portal filters).
     pub globals: fmstore::runtime::callstack::Vars<Value>,
     /// The active portal row as (occurrence, record): a related field of
-    /// that occurrence reads that record, not the first related one.
+    /// that occurrence reads that record, not the first related one. On
+    /// [`CREATION_ROW`] it reads none.
     pub portal_row: Option<(u32, usize)>,
 }
+
+/// [`Windows::portal_row`]'s record on the portal's empty last row, where
+/// setting a field creates a related record.
+pub const CREATION_ROW: usize = usize::MAX;
 
 impl Windows {
     /// The active portal row's record when it is one of `records`, the
     /// related records of occurrence `to`; else the first of them.
     fn portal_row_in(&self, to: u32, records: &[usize]) -> Option<usize> {
+        if self.portal_row == Some((to, CREATION_ROW)) {
+            return None;
+        }
         self.portal_row
             .filter(|(o, r)| *o == to && records.contains(r))
             .map(|(_, r)| r)
@@ -2972,8 +2980,15 @@ impl Database {
     /// record's value, as FileMaker does when data is entered in a
     /// portal's last row. `None` when the relationship does not allow it
     /// or a match value is empty. ponytail: one relationship between the
-    /// two occurrences, not a longer path.
-    pub fn new_related_record(&mut self, from: u32, record: usize, to: u32) -> Option<usize> {
+    /// two occurrences, not a longer path. `auto` as in
+    /// [`Self::new_record_with`].
+    pub fn new_related_record(
+        &mut self,
+        from: u32,
+        record: usize,
+        to: u32,
+        auto: bool,
+    ) -> Option<usize> {
         if !self.related_keys_settable(from, to) {
             return None;
         }
@@ -2996,18 +3011,24 @@ impl Database {
         if keys.is_empty() || keys.iter().any(|k| k.1.is_empty()) {
             return None;
         }
-        let foreign = self.foreign(tb).is_some();
-        if foreign {
-            self.access.denied = None;
-        }
-        let r = self.new_record(tb)?;
-        self.set_values(tb, r, &keys);
-        // No record in the other file without its match values.
-        if foreign && self.access.denied.is_some() {
-            self.drop_new_foreign(tb, r);
+        self.access.denied = None;
+        let r = self.new_record_with(tb, auto)?;
+        self.set_values_with(tb, r, &keys, auto);
+        // No record without its match values.
+        if self.access.denied.is_some() {
+            self.drop_new(tb, r);
             return None;
         }
         Some(r)
+    }
+
+    /// Drops record `record` of `table`, just made: the table's last one.
+    pub fn drop_new(&mut self, table: u32, record: usize) {
+        if self.foreign(table).is_some() {
+            self.drop_new_foreign(table, record);
+        } else if let Some(t) = self.tables.iter_mut().find(|t| t.id == table) {
+            t.records.truncate(record);
+        }
     }
 
     /// The relationships from occurrence `from` to `to`: (a, b, index in

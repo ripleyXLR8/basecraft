@@ -6515,10 +6515,10 @@ mod tests {
         // The creation flag lets a portal add a related record.
         let rec = d.db.new_record(first).unwrap();
         d.db.set_values(first, rec, &[(k, "7".into())]);
-        let made = d.db.new_related_record(occ2, rec, t3_to);
+        let made = d.db.new_related_record(occ2, rec, t3_to, true);
         assert!(made.is_some());
         assert_eq!(d.db.related(occ2, rec, t3_to).len(), 1);
-        assert!(d.db.new_related_record(t3_to, 0, occ2).is_none());
+        assert!(d.db.new_related_record(t3_to, 0, occ2, true).is_none());
     }
 
     /// G14: Annuler → Supprimer discards every change; reopened, the file

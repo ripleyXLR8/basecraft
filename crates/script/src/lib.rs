@@ -97,7 +97,8 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortalRecord {
     pub to: u32,
-    /// The record's id: its index moves when others are deleted.
+    /// The record's id: its index moves when others are deleted. 0 on the
+    /// portal's empty last row, where Set Field creates a record.
     pub record: u32,
     pub portal: u64,
     pub layout: u32,
@@ -2344,6 +2345,9 @@ impl Engine {
                 && w.record() == Some(p.parent)
         });
         let row = row.and_then(|p| {
+            if p.record == 0 {
+                return Some((p.to, engine::CREATION_ROW));
+            }
             let records = &db.table_of(p.to)?.records;
             // Where it was last, else searched.
             let last = db.windows.portal_row.map(|r| r.1);
@@ -3220,6 +3224,7 @@ impl Engine {
                 host.window().field = field;
                 host.window().object.clear();
                 steps::leave_portal(host);
+                self.enter_portal(host);
                 let len = match field {
                     Some(f) => self.field_value(host, f).map_or(0, |v| v.chars().count()),
                     None => 0,
@@ -3283,13 +3288,12 @@ impl Engine {
                         repetition: rep,
                     });
                     steps::leave_portal(host);
-                } else if let Some((to, rows, (shown, first), portal)) = self.portal_named(host, &n)
-                {
-                    // SCR-11 §2.4: a portal: its first reachable row, no field.
-                    let (first, last) = navsteps::reachable(first, shown, rows.len());
+                } else if let Some(p) = self.portal_where(host, |_, o| o.name == n) {
+                    // SCR-11 §2.4: a portal: its first reachable row, no
+                    // field; none when nothing is related.
                     host.window().field = None;
-                    let row = if first <= last { first } else { 0 };
-                    Self::enter_row(host, to, &rows, row, portal);
+                    let creates = false;
+                    Self::enter_first_row(host, &steps::PortalRows { creates, ..p });
                 }
             }
             (
@@ -3424,7 +3428,8 @@ impl Engine {
                 self.delete_records(host, table, &found, true)?;
             }
             (_, id::REVERT_RECORD) => {
-                recordsteps::code(rs::revert_record(&mut Recs::new(self, host)))?
+                recordsteps::code(rs::revert_record(&mut Recs::new(self, host)))?;
+                host.window().portal_row = 0;
             }
             (
                 StepParams::Commit {
@@ -3891,9 +3896,12 @@ impl Engine {
             q.criteria.push((key, v.to_text()));
             return Ok(());
         }
-        let (_, r) = Self::field_record(host, f)?;
-        let db = host.db();
         let key = engine::rep_key(f.field, f.repetition.max(1) as u32);
+        let r = match Self::field_record(host, f) {
+            Err(error::RECORD_MISSING) => self.create_related(host, f, key)?,
+            r => r?.1,
+        };
+        let db = host.db();
         // Before the record opens: a refused change leaves nothing behind.
         if let Some(code) = db.edit_denied(tid, r, &[key]) {
             return Err(code);
@@ -3932,6 +3940,45 @@ impl Engine {
             host.db().store_styles(tid, r, key, &v);
         }
         Ok(())
+    }
+
+    /// Set Field `f` on a portal's creation row: the related record it
+    /// makes, when the relationship allows it (else 101); the row is then
+    /// its record's. It is open with the layout's record, and reverted with
+    /// it.
+    fn create_related(&mut self, host: &mut dyn Host, f: FieldRef, key: u32) -> Result<usize, u32> {
+        let (_, to, rec) = Self::context(host);
+        let rec = rec.ok_or(error::RECORD_MISSING)?;
+        let db = host.db();
+        if db.windows.portal_row != Some((f.to, engine::CREATION_ROW)) {
+            return Err(error::RECORD_MISSING);
+        }
+        let t = db.table_of(f.to).ok_or(error::FIELD_MISSING)?;
+        // A global needs no record.
+        if t.is_global(key) || !db.related_keys_settable(to, f.to) {
+            return Err(error::RECORD_MISSING);
+        }
+        let table = t.id;
+        if db.field_access(table, f.field) != fmp12::security::MODIFIABLE {
+            return Err(engine::FIELD_DENIED);
+        }
+        if !db.can(engine::Action::Create, table, None) {
+            return Err(engine::RECORD_DENIED);
+        }
+        let auto = self.auto_enter();
+        let r = db.new_related_record(to, rec, f.to, auto);
+        let r = r.ok_or(error::RECORD_MISSING)?;
+        if let Some(code) = db.edit_denied(table, r, &[key]) {
+            db.drop_new(table, r);
+            return Err(code);
+        }
+        let id = db.table(table).and_then(|t| t.records.get(r)).map(|x| x.id);
+        self.open.push((table, r, None));
+        let row = host.window().portal_record.as_mut();
+        if let (Some(p), Some(id)) = (row.filter(|p| p.to == f.to && p.record == 0), id) {
+            p.record = id;
+        }
+        Ok(r)
     }
 
     /// A step put a value into field `f` as data entry (Insert Text,

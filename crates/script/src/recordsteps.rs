@@ -152,13 +152,26 @@ impl Records for Recs<'_> {
         if !open.iter().any(new) {
             self.drop_missing();
         }
-        for (table, r, rec) in open {
-            if let Some(rec) = rec
-                && let Some(t) = self.host.db().tables.iter_mut().find(|t| t.id == table)
-                && let Some(x) = t.records.get_mut(r)
-            {
-                *x = rec;
+        let mut made: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
+        for o in open {
+            let own = new(&o);
+            let (table, r, was) = o;
+            let Some(t) = self.host.db().tables.iter_mut().find(|t| t.id == table) else {
+                continue;
+            };
+            match was {
+                Some(was) => {
+                    if let Some(x) = t.records.get_mut(r) {
+                        *x = was;
+                    }
+                }
+                // The related records created go with it.
+                None if !own => made.entry(table).or_default().push(r),
+                None => {}
             }
+        }
+        for (table, del) in made {
+            self.e.remove_records(self.host, table, &del, false);
         }
     }
 

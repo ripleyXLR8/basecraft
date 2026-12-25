@@ -1,0 +1,134 @@
+//! Portal rows, the creation row, reverts and open records as FileMaker
+//! Pro 26 was observed to do them (2026-12-25).
+
+use super::steps::calc;
+use super::*;
+
+/// [`staff_host`] whose Tasks are created and deleted through the
+/// relationship, in a portal of 5 rows. With Tasks' occurrence and Title,
+/// and Staff's occurrence and Name.
+fn host() -> (TestHost, Engine, [u32; 2], [u32; 2], [u32; 2]) {
+    use fmp12::graph::{LEFT_CREATE, LEFT_DELETE, RIGHT_CREATE, RIGHT_DELETE};
+    let (mut h, _, tto, [_, sto, name], tasks) = staff_host();
+    for r in &mut h.db.relationships {
+        if let Some(flags) = r.raw.last_mut() {
+            match (r.left == tto, r.right == tto) {
+                (_, true) => *flags |= RIGHT_CREATE | RIGHT_DELETE,
+                (true, _) => *flags |= LEFT_CREATE | LEFT_DELETE,
+                _ => {}
+            }
+        }
+    }
+    let layout = h.win.layout;
+    let l = h.db.layouts.iter_mut().find(|l| l.id == layout).unwrap();
+    l.objects[0].portal = Some((tto as u64, 5, 1));
+    (h, Engine::new(vec![]), [tto, tasks[1]], [sto, name], tasks)
+}
+
+fn at_row(h: &TestHost, n: &str) -> Step {
+    let mut s = super::steps::rawp(id::GO_TO_PORTAL_ROW, &[calc(h, n)], 0, 5);
+    s.params = StepParams::default();
+    s
+}
+
+fn to_field([to, field]: [u32; 2]) -> Step {
+    let field = Some(FieldRef {
+        to,
+        field,
+        repetition: 1,
+    });
+    let select = false;
+    step(id::GO_TO_FIELD, StepParams::GoToField { field, select })
+}
+
+fn to_record(n: usize) -> Step {
+    let dest = match n {
+        1 => RecordDest::First,
+        _ => RecordDest::Last,
+    };
+    let params = StepParams::GoToRecord {
+        dest,
+        exit_after_last: false,
+        dialog: false,
+    };
+    step(id::GO_TO_RECORD, params)
+}
+
+/// Runs `s`, then gives `error row open state/open count name title titles`.
+fn log(e: &mut Engine, h: &mut TestHost, s: Step) -> String {
+    let err = e.run_step(h, &s).last_error;
+    let what = "Get ( ActivePortalRowNumber ) & \" \" & Get ( RecordOpenState ) & \"/\" \
+                & Get ( RecordOpenCount ) & \" \" & Staff::Name & \" \" & Tasks::Title & \" \" \
+                & Substitute ( List ( Tasks::Title ) ; \"¶\" ; \",\" )";
+    let what = calc(h, what);
+    format!("{err} {}", e.evaluate(h, &what).unwrap().to_text())
+}
+
+/// The creation row follows the related records: Last, Next and a number
+/// reach it, one further is 101 and stays; Set Field there creates a
+/// record and leaves the others alone.
+#[test]
+fn creation_row() {
+    let (mut h, mut e, title, _, tasks) = host();
+    let set = |v: &str| set_to(title[0], title[1], v);
+    let mut go = |h: &mut TestHost, s: Step| log(&mut e, h, s);
+    assert_eq!(go(&mut h, to_field(title)), "0 1 0/0 Ann a a,b,c");
+    assert_eq!(go(&mut h, go_row(2)), "0 4 0/0 Ann  a,b,c");
+    assert_eq!(go(&mut h, go_row(4)), "101 4 0/0 Ann  a,b,c");
+    assert_eq!(go(&mut h, set("\"new\"")), "0 4 0/1 Ann new a,b,c,new");
+    // The row is the new record's: the next Set Field edits it.
+    assert_eq!(go(&mut h, set("\"n2\"")), "0 4 0/1 Ann n2 a,b,c,n2");
+    assert_eq!(go(&mut h, plain(id::REVERT_RECORD)), "0 0 0/0 Ann a a,b,c");
+    assert_eq!(column(&h, tasks), ["a", "b", "c"]);
+    // By number and with no field active.
+    let mut go = |h: &mut TestHost, s: Step| log(&mut e, h, s);
+    assert_eq!(go(&mut h, plain(id::COMMIT)), "0 0 0/0 Ann a a,b,c");
+    for (n, want) in [
+        ("3", "0 3 0/0 Ann c a,b,c"),
+        ("4", "0 4 0/0 Ann  a,b,c"),
+        ("5", "101 4 0/0 Ann  a,b,c"),
+        ("0", "101 4 0/0 Ann  a,b,c"),
+    ] {
+        let s = at_row(&h, n);
+        assert_eq!(go(&mut h, s), want, "{n}");
+    }
+    assert_eq!(go(&mut h, delete_row()), "101 4 0/0 Ann  a,b,c");
+    assert_eq!(go(&mut h, set("\"new\"")), "0 4 0/1 Ann new a,b,c,new");
+    assert_eq!(go(&mut h, plain(id::COMMIT)), "0 0 0/0 Ann a a,b,c,new");
+    // A record without tasks: its first row.
+    assert_eq!(go(&mut h, to_record(2)), "0 0 0/0 Bob  ");
+    assert_eq!(go(&mut h, go_row(2)), "0 1 0/0 Bob  ");
+    assert_eq!(go(&mut h, set("\"b\"")), "0 1 0/1 Bob b b");
+}
+
+/// Go to Portal Row commits nothing: Revert Record still undoes the
+/// parent's edit.
+#[test]
+fn portal_row_keeps_the_parent_open() {
+    let (mut h, mut e, title, name, _) = host();
+    let mut go = |s: Step| log(&mut e, &mut h, s);
+    go(set_to(name[0], name[1], "\"Zoe\""));
+    assert_eq!(go(go_row(1)), "0 1 2/1 Zoe a a,b,c");
+    go(set_to(title[0], title[1], "\"x\""));
+    assert_eq!(go(go_row(4)), "0 2 2/1 Zoe b x,b,c");
+    assert_eq!(go(plain(id::REVERT_RECORD)), "0 0 0/0 Ann a a,b,c");
+}
+
+/// No creation row where the relationship creates nothing, nor for an
+/// account that may not create: nothing is written.
+#[test]
+fn creation_row_refused() {
+    let (mut h, _, tto, _, tasks) = staff_host();
+    let mut e = Engine::new(vec![]);
+    assert_eq!(e.run_step(&mut h, &go_row(2)).last_error, 0);
+    assert_eq!(e.run_step(&mut h, &go_row(4)).last_error, 101);
+    let (mut h, mut e, title, ..) = host();
+    assert_eq!(e.run_step(&mut h, &go_row(2)).last_error, 0);
+    // Set 3: [Read-Only Access].
+    let k = fmp12::security::Account::new("k", "test123", 3);
+    h.db.access.security.as_mut().unwrap().add_account(k);
+    h.db.relogin("k", "test123").unwrap();
+    let set = set_to(tto, title[1], "\"x\"");
+    assert_ne!(e.run_step(&mut h, &set).last_error, 0);
+    assert_eq!(column(&h, tasks), ["a", "b", "c"]);
+}

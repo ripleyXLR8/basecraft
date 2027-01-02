@@ -4900,14 +4900,16 @@ fn styled_at(m: &Items, at: &[Key]) -> Option<StyledText> {
     }
     (data.len() == len).then_some(())?;
     let text = crate::text::decode_text(&data).ok()?;
-    StyledText::decode(&text, get(m, join(at, &[&[RUNS], &[0x01]]))?)
+    let runs = scripts::read_cut(m, &join(at, &[&[RUNS], &[0x01]])).ok()??;
+    StyledText::decode(&text, &runs)
 }
 
 /// v1.9 §2.4: an object's text at `at`. Plain, it is the value itself
 /// when its bytes are its characters (up to 1 000, STO-04); otherwise, or
 /// with `styled` runs, a node: the 12-byte header (bytes, characters,
 /// last word 4, or 5 with runs), the text in 1 000-byte pieces from `01`,
-/// and `FF/01` the runs. The empty plain text removes it.
+/// and `FF/01` the runs, cut too when they are long. The empty plain text
+/// removes it.
 fn put_text(
     m: &mut Items,
     at: &[Key],
@@ -4931,7 +4933,9 @@ fn put_text(
         m.insert(ItemKey::value(join(at, &[&k])), c.to_vec());
     }
     if let Some(s) = styled {
-        insert_empty(m, join(at, &[&[RUNS], &[0x01]]), s.encode_runs());
+        let runs = join(at, &[&[RUNS]]);
+        marker(m, &runs);
+        scripts::write_cut(m, &join(&runs, &[&[0x01]]), &s.encode_runs())?;
     }
     Ok(())
 }

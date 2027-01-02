@@ -1206,7 +1206,11 @@ such a file (`<<TO::Field>>` there) and FileMaker's display.
   01, u32 length, style bytes)` (big-endian). `start` counts stored
   characters (a merge reference's are included: in `C <<ref>> end` the
   run of `end` starts at 24; the XML's `Start` counts shown ones, 11). A
-  style can serve several runs.
+  style can serve several runs. Runs over 1000 bytes (more than 118 runs
+  of two character styles) are cut as any long value (§6), in a field's
+  value too (§13), where FileMaker Pro 26 does so itself. It reads only
+  the first 1000 bytes of runs stored whole: the text then shows without
+  its styles, and FileMaker saves the shortened runs.
   * Character style, 13 bytes: mask (u16), font (u16, font catalog id
     − 128, `[25].[5]`), face (u16), size (u16, points), colour (RGBA),
     one byte 0. Mask bits: 1 font, 2 size, 4 colour, 0x10 face; a run
@@ -1896,6 +1900,11 @@ Otherwise (an em dash, `✓`, CJK…, or more than 1000 bytes) it moves to
   always 4, when the value is over 1000 bytes;
 * keys 1…n = the bytes in 1000-byte chunks (a chunk may end inside an SCSU
   sequence, so concatenate before decoding).
+
+A value with styles of its own is stored there whatever its length, with its
+runs under `.[255]` as in a layout's text (§10, style runs). The third u32 of
+key 0 is then 1 with character runs, + 2 with paragraph runs, + 4 when no
+character is a line feed or above U+01A9.
 
 FileMaker's SCSU quotes a character of a static window with SQn (`05 14` =
 U+2014). BaseCraft encodes ASCII/Latin-1 as single bytes, static-window

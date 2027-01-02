@@ -110,6 +110,7 @@ All notable changes to BaseCraft are listed here. The format follows
 - A layout text of more than 1,000 characters whose paragraphs are aligned in different ways is no longer cut.
 - Long script trigger parameters, long conditional formatting values and large numbers of layout guides (77 or more) are stored the way FileMaker stores them. Thank you to [@rhaksw](https://github.com/rhaksw) for finding these (#199).
 - A long formula that limits a privilege set to some records is read whole. Before, access to those records was refused, and the formula was lost when you changed the security settings.
+- A text with many style changes (from about 118) keeps its styles between FileMaker and BaseCraft. Before, the field could look empty in BaseCraft, FileMaker could lose the styles, and a file with a very large number of changes could not be saved. Thank you to [@rhaksw](https://github.com/rhaksw) (#200).
 - FileMaker shows and runs the finds you save in BaseCraft; before, they were empty there. In a file from an older version, the next find you perform or save corrects the others.
 - Finds understand the "…" sign that the operators menu inserts, and English day names.
 - Snapshot links work for files on a network share and keep the sort options. A file that is not on the disk no longer gives a broken link.

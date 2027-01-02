@@ -108,6 +108,8 @@ All notable changes to BaseCraft are listed here. The format follows
 - Each account has its own saved finds, as in FileMaker. Those saved with BaseCraft 0.1.6 or older are given to every account.
 - FileMaker shows every object of a layout part with more than about 250 of them after BaseCraft has saved it. A layout saved by an older version is right again once you add or delete an object in that part. Thank you to [@rhaksw](https://github.com/rhaksw) (#199).
 - A layout text of more than 1,000 characters whose paragraphs are aligned in different ways is no longer cut.
+- Long script trigger parameters, long conditional formatting values and large numbers of layout guides (77 or more) are stored the way FileMaker stores them. Thank you to [@rhaksw](https://github.com/rhaksw) for finding these (#199).
+- A long formula that limits a privilege set to some records is read whole. Before, access to those records was refused, and the formula was lost when you changed the security settings.
 - FileMaker shows and runs the finds you save in BaseCraft; before, they were empty there. In a file from an older version, the next find you perform or save corrects the others.
 - Finds understand the "…" sign that the operators menu inserts, and English day names.
 - Snapshot links work for files on a network share and keep the sort options. A file that is not on the disk no longer gives a broken link.

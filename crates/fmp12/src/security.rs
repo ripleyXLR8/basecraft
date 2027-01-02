@@ -12,7 +12,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::save::{
-    fresh_uuid, ipath, kv_entry, len_int, marker, path_elem, read_len_int, spelled, value_entries,
+    cut_entries, fresh_uuid, ipath, kv_entry, len_int, marker, path_elem, read_len_int, spelled,
+    value_entries,
 };
 use crate::write::{self, Entry, Item};
 use crate::{Chunk, Error, File};
@@ -1135,6 +1136,17 @@ fn parse(entries: &[Entry]) -> Security {
                         _ => {}
                     }
                 }
+                // Over 1 000 bytes: its slices, key 0 their length.
+                [5, t, a @ 6..=9, form @ (5 | 6)] if int_key(k).is_some_and(|k| k >= 1) => {
+                    let ta = s.tables.entry(*t).or_default();
+                    let l = ta.limits[*a as usize - 6].get_or_insert_with(Limit::default);
+                    let to = if *form == 5 {
+                        &mut l.tokens
+                    } else {
+                        &mut l.compiled
+                    };
+                    to.extend_from_slice(v);
+                }
                 _ => {}
             }
         }
@@ -1710,8 +1722,8 @@ fn set_entries(s: &PrivilegeSet, base: &[u32]) -> Result<Vec<Entry>, SaveError> 
                 if !l.context.is_empty() {
                     out.push(kv_entry(&lp, 4, l.context.clone()));
                 }
-                out.push(kv_entry(&lp, 5, l.tokens.clone()));
-                out.push(kv_entry(&lp, 6, l.compiled.clone()));
+                out.extend(cut_entries(&lp, 5, l.tokens.clone()));
+                out.extend(cut_entries(&lp, 6, l.compiled.clone()));
             }
         }
     }

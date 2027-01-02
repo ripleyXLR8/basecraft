@@ -516,6 +516,12 @@ fn sec02_no_field_access_refused() {
 /// the right, the calculation, and the digests (`check` reports nothing).
 #[test]
 fn limited_view_round_trips() {
+    limited_view("1 = 1");
+    // Its two forms over 1 000 bytes: in pieces.
+    limited_view(&["1 = 1"; 400].join(" and "));
+}
+
+fn limited_view(formula: &str) {
     let file = blank();
     let names = fmp12::calc::FileNames::load(&file).unwrap();
     let to = names
@@ -524,7 +530,7 @@ fn limited_view_round_trips() {
         .find(|o| o.base_table == FND)
         .unwrap()
         .id;
-    let limit = security::limit("1 = 1", to, &names).unwrap();
+    let limit = security::limit(formula, to, &names).unwrap();
     let f = with_new_set("PL", |s| {
         let mut ta = security::TableAccess {
             access: security::RecordAccess {
@@ -541,6 +547,11 @@ fn limited_view_round_trips() {
     let pl = s.set(4).unwrap();
     assert_eq!(pl.table(FND).view, security::Level::Limited);
     assert_eq!(pl.limit(FND, 1), Some(&limit));
+    let at = [&[0x17][..], &[2], &[5], &[4], &[5], &[0x80, 1], &[7]];
+    for (key, form) in [(5, &limit.tokens), (6, &limit.compiled)] {
+        let pieces = items_at(&f, &[&at[..], &[&[key]]].concat()).len();
+        assert_eq!(pieces > 1, form.len() > 1000, "{}", form.len());
+    }
     // Saved again unchanged (a rename elsewhere): still clean.
     let mut again = s.clone();
     again.accounts[1].description = "x".into();

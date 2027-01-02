@@ -1044,7 +1044,7 @@ fn exec_form(file: &File, tokens: &[u8]) -> Result<Vec<u8>, Error> {
 
 /// Value `data` of key `key` at `path`, over [`INLINE_MAX`] cut under
 /// `[key]`: key 0 its length, keys 1… its slices (STO-03b §2.7).
-fn cut_entries(path: &[u32], key: u32, data: Vec<u8>) -> Vec<Entry> {
+pub(crate) fn cut_entries(path: &[u32], key: u32, data: Vec<u8>) -> Vec<Entry> {
     if data.len() <= INLINE_MAX {
         return vec![kv_entry(path, key, data)];
     }

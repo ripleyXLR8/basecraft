@@ -442,6 +442,54 @@ fn styled_lines_stay() {
     assert!(styled.chars.iter().any(|c| c.0 == 25 && c.1.size() == 18));
 }
 
+/// The lines under and through a styled value's words, and the color behind
+/// them, stay where they are when its field is entered: in a field of one
+/// line and in one of several.
+#[test]
+fn a_values_lines_stay_when_it_is_entered() {
+    use fmstore::styled::{CharStyle, attr, mask};
+    for (text, high) in [("Two words", 22.0), ("Two words\rTwo lines", 60.0)] {
+        let mut app = notes(text, high, |_| {});
+        let d = app.doc.as_mut().unwrap();
+        let (t, f) = nom(d);
+        let mut own = CharStyle::plain(12, [0, 0, 0, 255]);
+        own.set_mask(mask::UNDERLINE | mask::STRIKE | mask::HIGHLIGHT);
+        for a in [attr::DOUBLE_UNDERLINE, attr::STRIKE, attr::HIGHLIGHT] {
+            own.set_attr(a, true);
+        }
+        let mut st = engine::Styled::plain(text);
+        st.chars = vec![(0, own)];
+        d.db.set_styled(t, 0, engine::rep_key(f, 1), Some(st));
+        let mut h = run(app);
+        let before = marks(&h);
+        // Two lines under the words, one through them and the color.
+        assert_eq!(before.len(), 4 * text.split('\r').count(), "{before:?}");
+        click(&mut h, "Two");
+        assert_eq!(marks(&h), before, "{text:?}");
+        leave(&mut h);
+        assert_eq!(marks(&h), before, "{text:?}");
+    }
+}
+
+/// Where the lines and the colors in the notes field are.
+fn marks(h: &Harness<'_, App>) -> Vec<Rect> {
+    let field = places(h).1;
+    let mut marks = Vec::new();
+    for s in &h.output().shapes {
+        let egui::Shape::Text(t) = &s.shape else {
+            continue;
+        };
+        let start = t.pos.round_to_pixels(h.ctx.pixels_per_point());
+        for row in &t.galley.rows {
+            let at = start + row.pos.to_vec2();
+            let own = crate::display::marks_of(row);
+            marks.extend(own.iter().map(|(r, _)| r.translate(at.to_vec2())));
+        }
+    }
+    marks.retain(|r| field.contains(r.center()));
+    marks
+}
+
 /// More lines than fit, in a field with a scroll bar, whose box does not
 /// grow: the line of the insertion point is always to be seen, the page
 /// stays where it is, and the field shows its first line again once it is

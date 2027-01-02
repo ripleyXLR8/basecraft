@@ -134,17 +134,21 @@ fn drawn(app: &App, id: u64) -> Vec<(String, f32, bool, bool)> {
     });
     out.textures_delta.clear();
     let mut texts = out.shapes.iter().filter_map(|s| match &s.shape {
-        egui::Shape::Text(t) => Some(&t.galley.job),
+        egui::Shape::Text(t) => Some(&t.galley),
         _ => None,
     });
-    // The last one: the first is the synthesized bold's.
-    let job = texts.next_back().unwrap();
+    // The first one: the last is the synthesized bold's.
+    let galley = texts.next().unwrap();
+    let job = &galley.job;
+    let marks = crate::display::marks_of(&galley.rows[0]);
     let piece = |s: &egui::text::LayoutSection| {
+        let before = job.text[..s.byte_range.start.0].chars().count();
+        let first = galley.rows[0].glyphs[before].logical_rect().center();
         (
             job.text[s.byte_range.start.0..s.byte_range.end.0].to_string(),
             s.format.font_id.size,
             s.format.valign == egui::Align::Min,
-            s.format.background == Color32::YELLOW,
+            (marks.iter()).any(|(r, c)| *c == Color32::YELLOW && r.contains(first)),
         )
     };
     job.sections.iter().map(piece).collect()

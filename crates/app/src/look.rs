@@ -9,7 +9,7 @@ use fmp12::layouts::CharStyle;
 use fmp12::theme::{INNER_BORDER, NORMAL, ObjectStyle, PropsExt, SELF, TEXT, Theme, Value, prop};
 use fmstore::pdf::Line;
 
-use crate::display::Words;
+use crate::display::{Piece, Words};
 use crate::lines::Part;
 
 /// The styles that change the case of a text.
@@ -534,10 +534,12 @@ impl Look {
                 .into_iter()
                 .map(|(p, c)| (p.to_string(), c))
                 .collect();
-            let (mut job, _, made) = lk.styled_job(&pieces);
+            let (mut job, _, made, marks) = lk.styled_job(&pieces);
             job.halign = h;
             job.keep_trailing_whitespace = true;
-            lk.placed(ui.fonts_mut(|f| f.layout_job(job)), &made).0
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            lk.placed(crate::display::marked(galley, &marks, 1.0), &made)
+                .0
         }
     }
 
@@ -583,9 +585,9 @@ impl Look {
         }
         let p = painter.with_clip_rect(clip);
         for (part, bold) in self.laid(painter.ctx(), r, text, (runs, aligns), wrap, f) {
+            p.galley(part.pos, part.galley, self.color);
             // Fonts without a bold face: bold pieces are drawn twice.
             p.galley(part.pos + Vec2::new(0.6, 0.0), bold, self.color);
-            p.galley(part.pos, part.galley, self.color);
         }
     }
 
@@ -622,10 +624,10 @@ impl Look {
             for line in &lines {
                 let stops = crate::display::stops(&self.words(line));
                 let lay = |job| crate::display::tabbed(ctx, job, &stops);
-                let (job, bold, made) = self.styled_job(line);
+                let (job, bold, made, marks) = self.styled_job(line);
                 let (bold, _) = self.placed(lay(bold), &made);
                 let galley;
-                (galley, more) = self.placed(lay(job), &made);
+                (galley, more) = self.placed(crate::display::marked(lay(job), &marks, 1.0), &made);
                 // Where a text is broken, a line's last spaces do not count.
                 let w = match wrap {
                     true => words_width(&galley),
@@ -766,15 +768,17 @@ impl Look {
     }
 
     /// The layout job of one paragraph, a copy where only its pieces in a
-    /// font without a bold face are visible, and what [`Self::placed`] wants.
+    /// font without a bold face are visible, and what [`Self::placed`] and
+    /// [`crate::display::marked`] want.
     fn styled_job(
         &self,
         pieces: &[(String, CharStyle)],
-    ) -> (LayoutJob, LayoutJob, Vec<(usize, Line)>) {
+    ) -> (LayoutJob, LayoutJob, Vec<(usize, Line)>, Vec<Piece>) {
         use fmp12::layouts::face;
         let mut job = LayoutJob::default();
         let mut bold = LayoutJob::default();
         let mut made = Vec::new();
+        let mut marks = Vec::new();
         for (s, st) in pieces {
             let (family, size, f) = self.type_of(st);
             let on = |bit: u16| f & bit != 0;
@@ -796,31 +800,23 @@ impl Look {
             let color = st.color.map_or(self.color, |[r, g, b, a]| {
                 Color32::from_rgba_unmultiplied(r, g, b, a)
             });
-            let line = Stroke::new((size / 14.0).max(1.0), color);
+            let [r, g, b, a] = match st.over & face::HIGHLIGHT {
+                0 => self.fx.highlight,
+                _ => print::look::YELLOW,
+            };
+            marks.push(Piece {
+                letters: s.chars().count(),
+                faces: f,
+                size: (size, words.size),
+                hhea: crate::display::font_hhea(words.family.as_deref(), faces.0, faces.1),
+                ink: color,
+                behind: self::color(fmp12::theme::Rgba { r, g, b, a }),
+            });
             let mut fmt = egui::TextFormat {
                 font_id: egui::FontId::new(words.size, family),
                 extra_letter_spacing: apart,
                 color,
                 italics: fake_italic,
-                underline: if on(face::UNDERLINE | face::WORD_UNDERLINE | face::DOUBLE_UNDERLINE) {
-                    line
-                } else {
-                    Stroke::NONE
-                },
-                strikethrough: if on(face::STRIKETHROUGH) {
-                    line
-                } else {
-                    Stroke::NONE
-                },
-                background: if on(face::HIGHLIGHT) {
-                    let [r, g, b, a] = match st.over & face::HIGHLIGHT {
-                        0 => self.fx.highlight,
-                        _ => print::look::YELLOW,
-                    };
-                    self::color(fmp12::theme::Rgba { r, g, b, a })
-                } else {
-                    Color32::TRANSPARENT
-                },
                 line_height: Some(pitch),
                 ..Default::default()
             };
@@ -833,15 +829,12 @@ impl Look {
             job.append(s, 0.0, fmt.clone());
             if !fake_bold {
                 fmt.color = Color32::TRANSPARENT;
-                fmt.underline = Stroke::NONE;
-                fmt.strikethrough = Stroke::NONE;
-                fmt.background = Color32::TRANSPARENT;
             }
             bold.append(s, 0.0, fmt);
         }
         job.wrap.max_width = f32::INFINITY;
         bold.wrap.max_width = f32::INFINITY;
-        (job, bold, made)
+        (job, bold, made, marks)
     }
 }
 
@@ -1099,8 +1092,8 @@ mod tests {
                 if let egui::Shape::Text(t) = &s.shape
                     && t.galley.job.sections.iter().any(|x| x.format.color.a() > 0)
                 {
-                    let ul = t.galley.job.sections[0].format.underline != Stroke::NONE;
                     for row in &t.galley.rows {
+                        let ul = crate::display::marks_of(row).len() == 1;
                         rows.push((t.pos.y + row.pos.y, row.text(), ul));
                     }
                 }
@@ -1601,14 +1594,116 @@ mod tests {
                     assert!((-0.1..1.1).contains(&(x - stop)), "{name}: {after:?}");
                 }
                 // No line stands under a gap.
-                for g in &lines {
-                    for s in &g.job.sections {
-                        if g.job.text[s.byte_range.start.0..s.byte_range.end.0] == *"\t" {
-                            assert_eq!(s.format.underline, Stroke::NONE, "{name}");
+                for row in lines.iter().flat_map(|g| &g.rows) {
+                    for tab in row.glyphs.iter().filter(|g| g.chr == '\t') {
+                        let gap = tab.pos.x + tab.advance_width / 2.0;
+                        let under = crate::display::marks_of(row);
+                        let under = under.iter().filter(|(r, _)| r.height() < 3.0);
+                        for (r, _) in under {
+                            assert!(!r.x_range().contains(gap), "{name}: {r}");
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// The lines under and through a value and the color behind it stand on
+    /// whole pixels where the printed page has them, on macOS as FileMaker Pro
+    /// 26.0.1 draws them on its screen.
+    #[test]
+    fn lines_and_color_stand_as_on_the_page() {
+        use fmstore::styled::{attr, mask};
+        let drawn = |size: u16, (own, what): (u16, fmstore::styled::Attr)| {
+            let mut value = engine::Styled::plain("ab cd ");
+            let mut style = fmstore::styled::CharStyle::plain(size, [0, 0, 0, 255]);
+            style.set_mask(own | mask::SIZE);
+            style.set_attr(what, true);
+            value.chars = vec![(0, style)];
+            let r = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(300.0, 60.0));
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                Look::default().paint_value(ui.painter(), r, &value);
+            });
+            out.textures_delta.clear();
+            let galley = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.sections[0].format.color.a() > 0 => {
+                    Some(t.galley.clone())
+                }
+                _ => None,
+            });
+            let galley = galley.unwrap();
+            let row = &galley.rows[0];
+            // From the baseline, and from the first letter to the last.
+            let (base, letters) = (row.glyphs[0].pos.y, &row.glyphs[..5]);
+            let place = |(r, _): &(Rect, Color32)| {
+                let whole = r.left() - letters[0].pos.x < 1.0 && r.right() > letters[4].pos.x;
+                (r.top() - base, r.bottom() - base, whole)
+            };
+            let marks = crate::display::marks_of(row);
+            marks.iter().map(place).collect::<Vec<_>>()
+        };
+        let mac = cfg!(target_os = "macos");
+        for size in [12, 24] {
+            let under = drawn(size, (mask::UNDERLINE, attr::UNDERLINE));
+            assert_eq!(under, [(1.0, 2.0, true)], "{size}");
+            let double = drawn(size, (mask::UNDERLINE, attr::DOUBLE_UNDERLINE));
+            assert_eq!(double, [(1.0, 2.0, true), (3.0, 4.0, true)], "{size}");
+            // A line for each word, or one that ends with the last word.
+            let words = drawn(size, (mask::UNDERLINE, attr::WORD_UNDERLINE));
+            assert_eq!(words.len(), if mac { 2 } else { 1 }, "{size}: {words:?}");
+        }
+        // The line through a text grows with it on macOS. Elsewhere its middle
+        // is 5 points above the baseline, or 10, and half a pixel goes down.
+        let strike = [12, 24].map(|size| drawn(size, (mask::STRIKE, attr::STRIKE)));
+        let places = if mac {
+            [(-6.0, -5.0), (-10.0, -8.0)]
+        } else {
+            [(-5.0, -4.0), (-10.0, -9.0)]
+        };
+        assert_eq!(strike, places.map(|(top, bottom)| [(top, bottom, true)]));
+        // The bundled font's ascent and descent: 11.2 and 2.3 points of 12.
+        let color = drawn(12, (mask::HIGHLIGHT, attr::HIGHLIGHT));
+        assert_eq!(color, [(-11.0, 2.0, true)]);
+    }
+
+    /// A field that is just high enough for its text shows the line under it.
+    #[test]
+    fn a_low_fields_underline_shows() {
+        use fmp12::layouts::face;
+        for (faces, lines) in [(face::UNDERLINE, 1), (face::DOUBLE_UNDERLINE, 2)] {
+            let lk = Look {
+                faces,
+                valign: 0,
+                ..Look::default()
+            };
+            let field = fmp12::layouts::LayoutObject {
+                kind: fmp12::layouts::kind::FIELD,
+                ..Default::default()
+            };
+            // (Of 12 pt: the second line has 2 pt more to go.)
+            let high = 20.0 + 2.0 * (lines - 1) as f32;
+            let r = Rect::from_min_size(egui::pos2(0.0, 10.0), Vec2::new(200.0, high));
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                crate::display::draw(ui.painter(), &field, &lk, r, Some("Word"), false);
+            });
+            out.textures_delta.clear();
+            let mut seen = 0;
+            for s in &out.shapes {
+                let egui::Shape::Text(t) = &s.shape else {
+                    continue;
+                };
+                let row = &t.galley.rows[0];
+                let v = &row.visuals;
+                let down = t.pos.y + row.pos.y;
+                // What is drawn beside the letters.
+                let drawn = v.mesh.vertices[v.glyph_vertex_range.end..].iter();
+                let feet: Vec<_> = drawn.map(|v| v.pos.y + down).collect();
+                assert!(feet.iter().all(|y| *y <= s.clip_rect.bottom()), "{feet:?}");
+                seen += feet.len() / 4;
+            }
+            assert_eq!(seen, lines, "{high}");
         }
     }
 

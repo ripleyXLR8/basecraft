@@ -148,8 +148,7 @@ pub fn layouter<'a>(
 fn unseen(ui: &egui::Ui, galley: &Galley) -> Arc<Galley> {
     let mut job = LayoutJob::clone(&galley.job);
     for s in &mut job.sections {
-        (s.format.color, s.format.background) = (Color32::TRANSPARENT, Color32::TRANSPARENT);
-        (s.format.underline, s.format.strikethrough) = (Stroke::NONE, Stroke::NONE);
+        s.format.color = Color32::TRANSPARENT;
     }
     let clear = ui.fonts_mut(|f| f.layout_job(job));
     let mut clear = Arc::unwrap_or_clone(clear);

@@ -6561,6 +6561,46 @@ fn a_tab_leads_to_its_stop_in_preview() {
     }
 }
 
+/// The lines under and through a text and the color behind it stand at the
+/// same places in Preview as in Browse.
+#[test]
+fn lines_stand_in_preview_as_in_browse() {
+    use fmstore::styled::{CharStyle, attr, mask};
+    let text = "Two words";
+    let marks = |mode: Mode| {
+        let mut app = no_portal(bills(1, 0, 1));
+        let i = app.layout;
+        let o = &mut app.doc.as_mut().unwrap().layouts[i].objects[0];
+        (o.kind, o.field, o.text) = (K::TEXT, None, Some(text.into()));
+        o.bounds.right = o.bounds.left + 300.0;
+        let lines = mask::UNDERLINE | mask::STRIKE | mask::HIGHLIGHT;
+        let mut all = CharStyle::new(lines, 0, 0, 0, [0; 4]);
+        for a in [attr::DOUBLE_UNDERLINE, attr::STRIKE, attr::HIGHLIGHT] {
+            all.set_attr(a, true);
+        }
+        o.text_runs = vec![(1, fmstore::styled::encode_runs(&[(0, all.0)]))];
+        let mut h = run(app);
+        h.state_mut().mode = Some(mode);
+        h.run_steps(3);
+        let line = h.output().shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.clone()),
+            _ => None,
+        });
+        let line = line.unwrap();
+        let row = &line.rows[0];
+        let first = row.glyphs[0].pos;
+        let marks = crate::display::marks_of(row);
+        let place = |(r, _): &(egui::Rect, _)| r.translate(-first.to_vec2());
+        marks.iter().map(place).collect::<Vec<_>>()
+    };
+    let [browse, preview] = [Mode::Browse, Mode::Preview].map(marks);
+    assert_eq!((browse.len(), preview.len()), (4, 4));
+    for (a, b) in browse.iter().zip(&preview) {
+        let apart = (a.min - b.min).abs().max((a.max - b.max).abs());
+        assert!(apart.max_elem() < 1.1, "{browse:?} and {preview:?}");
+    }
+}
+
 /// A French file's formats.
 fn french_file() -> fmp12::schema::Locale {
     fmp12::schema::Locale {

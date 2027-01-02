@@ -1203,7 +1203,8 @@ const RUN_FACES: u16 = fp::FACE_STRIKE
 pub struct FontFile {
     name: String,
     pub family: String,
-    data: Vec<u8>,
+    /// The standalone TrueType file.
+    pub data: Arc<[u8]>,
     /// What [`fonts::find`] finds it by: family list, bold, italic; `None`:
     /// [`fonts::fallback`]'s.
     pub list: Option<(String, bool, bool)>,
@@ -1460,7 +1461,7 @@ impl Out {
                         self.fonts.push(FontFile {
                             name,
                             family,
-                            data,
+                            data: data.into(),
                             list,
                             ascent,
                             descent,

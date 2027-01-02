@@ -6525,6 +6525,42 @@ fn an_empty_merge_field_leaves_no_blank_line() {
     }
 }
 
+/// What follows a tab stands at the same place in Preview as in Browse: at
+/// the next half inch after the words before it.
+#[test]
+fn a_tab_leads_to_its_stop_in_preview() {
+    let text = "Elderberry\t2 trees\tNorth";
+    let after_tabs = |styled: bool, mode: Mode| {
+        let mut app = no_portal(bills(1, 0, 1));
+        let i = app.layout;
+        let o = &mut app.doc.as_mut().unwrap().layouts[i].objects[0];
+        (o.kind, o.field, o.text) = (K::TEXT, None, Some(text.into()));
+        o.bounds.right = o.bounds.left + 300.0;
+        if styled {
+            let red = fmstore::styled::CharStyle::new(4, 0, 0, 0, [200, 0, 0, 255]);
+            o.text_runs = vec![(1, fmstore::styled::encode_runs(&[(0, red.0)]))];
+        }
+        let mut h = run(app);
+        h.state_mut().mode = Some(mode);
+        h.run_steps(3);
+        let line = h.output().shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.clone()),
+            _ => None,
+        });
+        let line = line.unwrap();
+        let two = line.rows[0].glyphs.windows(2);
+        let after = two.filter(|two| two[0].chr == '\t').map(|two| two[1].pos.x);
+        after.collect::<Vec<_>>()
+    };
+    for styled in [false, true] {
+        let [browse, preview] = [Mode::Browse, Mode::Preview].map(|m| after_tabs(styled, m));
+        assert_eq!(browse.len(), 2, "{styled}");
+        for (a, b) in browse.iter().zip(&preview) {
+            assert!((a - b).abs() < 1.1, "{styled}: {browse:?} and {preview:?}");
+        }
+    }
+}
+
 /// A French file's formats.
 fn french_file() -> fmp12::schema::Locale {
     fmp12::schema::Locale {

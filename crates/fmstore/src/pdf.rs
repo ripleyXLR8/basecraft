@@ -172,7 +172,7 @@ fn windows_line(t: &TrueType, size: f64) -> Line {
 }
 
 /// The ascent, descent and line gap of `t`'s `hhea` table, per point of size.
-fn hhea(t: &TrueType) -> [f64; 3] {
+pub fn hhea(t: &TrueType) -> [f64; 3] {
     let em = |v: i16| f64::from(v) / f64::from(t.units);
     [em(t.ascent), -em(t.descent), em(t.line_gap)]
 }
@@ -180,7 +180,7 @@ fn hhea(t: &TrueType) -> [f64; 3] {
 /// FileMaker's rule on macOS, from Preview of FileMaker Pro 26.0.1: the
 /// ascent, descent and line gap of [`hhea`] times the size, each rounded to
 /// the nearest point.
-fn hhea_line(texts: impl Iterator<Item = ([f64; 3], f64)>) -> Line {
+pub fn hhea_line(texts: impl Iterator<Item = ([f64; 3], f64)>) -> Line {
     let lines = texts.map(|([ascent, descent, gap], size)| Line {
         ascent: (ascent * size).round(),
         descent: (descent * size).round(),
@@ -1590,7 +1590,58 @@ pub fn wrap_runs_split(
 /// Whether the lines under and through a text and the color behind it are
 /// drawn as FileMaker Pro 26.0.1 draws them in its PDFs on macOS. Elsewhere
 /// they are where it puts them on Windows (F15, at 12 pt).
-const MAC: bool = cfg!(target_os = "macos");
+pub const MAC: bool = cfg!(target_os = "macos");
+
+/// A line under or through a text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark {
+    /// How far its middle is below the baseline of the text's line, in points.
+    pub down: f64,
+    pub thick: f64,
+    /// Whether it is a word underline, which leaves the spaces out.
+    pub words: bool,
+}
+
+/// The lines of a text with these style bits ([`FACE_UNDERLINE`] and the
+/// others). It is given one size and `drawn` in another when it is raised or
+/// lowered, its baseline then `low` below that of its line. `ascent`: its
+/// font's, per point of size.
+pub fn marks(face: u16, (size, drawn): (f64, f64), low: f64, ascent: f64) -> Vec<Mark> {
+    // On macOS, a raised text has its line where the text beside it has.
+    let under = if MAC { low.max(0.0) + 2.0 } else { low + 1.0 };
+    let (up, thick) = if MAC {
+        let thick = (drawn / 12.0).floor().max(1.0);
+        ((ascent * drawn).round() / 2.0 - thick, thick)
+    } else {
+        // 🔸 5 pt above the baseline at 12 pt, scaled with the size.
+        (5.0 * size / 12.0, 1.0)
+    };
+    let all = [
+        (FACE_UNDERLINE, under, 1.0),
+        (FACE_WORD_UNDERLINE, under, 1.0),
+        (FACE_DOUBLE_UNDERLINE, under, 1.0),
+        (FACE_DOUBLE_UNDERLINE, under + 2.0, 1.0),
+        (FACE_STRIKE, low - up, thick),
+    ];
+    let own = all.into_iter().filter(|(bit, ..)| face & bit != 0);
+    own.map(|(bit, down, thick)| Mark {
+        down,
+        thick,
+        words: bit == FACE_WORD_UNDERLINE,
+    })
+    .collect()
+}
+
+/// How far the color behind a text of `size` goes above and below the baseline
+/// of its `line`. On macOS it is as high as the line.
+/// 🔸 Elsewhere from the font's ascent to its descent (`hhea`, [`hhea`]).
+pub fn behind(size: f64, hhea: [f64; 3], line: &Line) -> (f64, f64) {
+    if MAC {
+        (line.ascent, line.descent + line.gap)
+    } else {
+        (hhea[0] * size, hhea[1] * size)
+    }
+}
 
 /// §2.8.4–2.8.5: one `q q BT … ET Q Q` per run piece of each line.
 fn block(o: &mut Out, b: &TextBlock, fonts: &mut [FontUse], vis: &Range<f64>) {
@@ -1678,21 +1729,16 @@ fn block(o: &mut Out, b: &TextBlock, fonts: &mut [FontUse], vis: &Range<f64>) {
     }
 }
 
-/// The highlight of run `r`, drawn with `f`, `w` wide from `x` on. On macOS
-/// it is as high as its `line`, in whole points.
-/// 🔸 Elsewhere its height is the font's ascent to descent.
+/// The highlight of run `r` of `line`, drawn with `f`, `w` wide from `x` on
+/// ([`behind`]). On macOS it starts and ends at whole points.
 fn highlight(r: &Run, f: &FontUse, line: &Line, x: f64, base: f64, w: f64) -> String {
-    let high = |part: i16| f64::from(part) * r.size / f64::from(f.tt.units);
     let (left, right) = if MAC {
         (x.round(), (x + w).round())
     } else {
         (x, x + w)
     };
-    let (top, bottom) = if MAC {
-        (base - line.ascent, base + line.descent + line.gap)
-    } else {
-        (base - high(f.tt.ascent), base - high(f.tt.descent))
-    };
+    let (up, down) = behind(r.size, hhea(&f.tt), line);
+    let (top, bottom) = (base - up, base + down);
     format!(
         "{}{} m\r\n{} l\r\n{} l\r\n{} l\r\nh\r\nf\r\n",
         rgb(&r.highlight),
@@ -1721,12 +1767,12 @@ fn run(
         return;
     };
     let (size, tz) = run_metrics(r);
-    let y = if r.face & FACE_SUPERSCRIPT != 0 {
-        base - r.size / 2.0
+    let low = if r.face & FACE_SUPERSCRIPT != 0 {
+        -r.size / 2.0
     } else if r.face & FACE_SUBSCRIPT != 0 {
-        base + r.size / 4.0
+        r.size / 4.0
     } else {
-        base
+        0.0
     };
     let mut gids = String::new();
     for ch in s.chars() {
@@ -1742,47 +1788,27 @@ fn run(
     if r.face & FACE_HIGHLIGHT != 0 && pw > 0.0 {
         o.s += &highlight(r, f, line, x, base, pw);
     }
-    let own = hhea_line([(hhea(&f.tt), size)].into_iter());
+    let ascent = hhea(&f.tt)[0];
     let _ = write!(
         o.s,
         "BT\r\n{}{} Tz\r\n1 0 0 -1 {} Tm\r\n/FN{n} {} Tf\r\n<{gids}> Tj\r\nET\r\n",
         rgb(&r.rgb),
         num(tz),
-        pt(x, y),
+        pt(x, base + low),
         num(size)
     );
-    let mut line = |y: f64, thick: f64, len: f64| {
+    for m in marks(r.face, (r.size, size), low, ascent) {
+        let len = if m.words { word } else { pw };
         if len > 0.0 {
+            let y = base + m.down;
             let _ = write!(
                 o.s,
                 "{} w\r\n{} m\r\n{} l\r\nS\r\n",
-                num(thick),
+                num(m.thick),
                 pt(x, y),
                 pt(x + len, y)
             );
         }
-    };
-    // On macOS, a raised text has its line where the text beside it has.
-    let under = if MAC { y.max(base) + 2.0 } else { y + 1.0 };
-    if r.face & FACE_UNDERLINE != 0 {
-        line(under, 1.0, pw);
-    }
-    if r.face & FACE_WORD_UNDERLINE != 0 {
-        line(under, 1.0, word);
-    }
-    if r.face & FACE_DOUBLE_UNDERLINE != 0 {
-        line(under, 1.0, pw);
-        line(under + 2.0, 1.0, pw);
-    }
-    if r.face & FACE_STRIKE != 0 {
-        let (up, thick) = if MAC {
-            let thick = (size / 12.0).floor().max(1.0);
-            (own.ascent / 2.0 - thick, thick)
-        } else {
-            // 🔸 5 pt above the baseline at 12 pt, scaled with the size.
-            (5.0 * r.size / 12.0, 1.0)
-        };
-        line(y - up, thick, pw);
     }
     o.s += "Q\r\nQ\r\n";
 }

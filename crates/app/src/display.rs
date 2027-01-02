@@ -28,8 +28,13 @@ pub struct Font {
     family: FontFamily,
     fake_bold: bool,
     fake_italic: bool,
-    /// Ascent, em.
-    ascent: f64,
+    /// Ascent, descent and line gap, em.
+    hhea: [f64; 3],
+}
+
+/// The `hhea` of a font file, for [`Font`].
+fn hhea(data: &[u8]) -> [f64; 3] {
+    TrueType::parse(data).map_or([0.8, 0.2, 0.0], |t| pdf::hhea(&t))
 }
 
 /// The fonts of print's pages, as egui draws them. Bold and italic the font
@@ -45,7 +50,7 @@ pub fn printed(fonts: &[print::FontFile]) -> Vec<Arc<Font>> {
         family: family(f),
         fake_bold: false,
         fake_italic: false,
-        ascent: f.ascent,
+        hhea: hhea(&f.data),
     };
     fonts.iter().map(|f| Arc::new(font(f))).collect()
 }
@@ -86,13 +91,12 @@ fn face(family: Option<&str>, bold: bool, italic: bool) -> Arc<Font> {
         let data = print::fonts::fallback("sans-serif").2;
         (data, FontFamily::Proportional, bold, italic)
     });
-    let ascent = TrueType::parse(&data).map_or(0.8, |t| f64::from(t.ascent) / f64::from(t.units));
     let f = Arc::new(Font {
+        hhea: hhea(&data),
         data: data.into(),
         family,
         fake_bold,
         fake_italic,
-        ascent,
     });
     if let Ok(mut c) = cache.lock() {
         c.insert(key, f.clone());
@@ -513,8 +517,7 @@ fn run_stops(runs: &[pdf::Run], fonts: &[Arc<Font>]) -> Vec<f32> {
 /// The galley of the line `job` where its tabs lead to `stops`. egui makes a
 /// tab as wide as four spaces.
 pub fn tabbed(ctx: &egui::Context, job: egui::text::LayoutJob, stops: &[f32]) -> Arc<egui::Galley> {
-    use egui::emath::GuiRounding as _;
-    use egui::text::{LayoutJob, TextFormat};
+    use egui::text::LayoutJob;
     let lay = |job: LayoutJob| ctx.fonts_mut(|f| f.layout_job(job));
     if stops.is_empty() {
         return lay(job);
@@ -527,8 +530,6 @@ pub fn tabbed(ctx: &egui::Context, job: egui::text::LayoutJob, stops: &[f32]) ->
     let mut stops = stops.iter();
     // How much further than egui puts it the next piece starts.
     let mut more = 0.0;
-    // The color behind each tab, and how far it goes beyond the letters.
-    let mut behind = Vec::new();
     for s in &job.sections {
         more += s.leading_space;
         let text = job.text.get(s.byte_range.start.0..s.byte_range.end.0);
@@ -538,16 +539,7 @@ pub fn tabbed(ctx: &egui::Context, job: egui::text::LayoutJob, stops: &[f32]) ->
                 line.append(words, std::mem::take(&mut more), s.format.clone());
             }
             if words.len() < piece.len() {
-                // FileMaker draws no line under the gap, but colors all of it:
-                // that is done below, when its width is known.
-                behind.push((s.format.background, s.format.expand_bg));
-                let bare = TextFormat {
-                    background: Color32::TRANSPARENT,
-                    underline: Stroke::NONE,
-                    strikethrough: Stroke::NONE,
-                    ..s.format.clone()
-                };
-                line.append("\t", std::mem::take(&mut more), bare);
+                line.append("\t", std::mem::take(&mut more), s.format.clone());
                 let here = lay(line.clone()).rows.first().map_or(0.0, |r| r.size.x);
                 more = stops.next().map_or(0.0, |stop| stop - here);
             }
@@ -562,26 +554,169 @@ pub fn tabbed(ctx: &egui::Context, job: egui::text::LayoutJob, stops: &[f32]) ->
         for glyph in row.glyphs.iter_mut().rev() {
             if glyph.chr == '\t' {
                 glyph.advance_width = next - glyph.pos.x;
-                let (color, around) = behind.pop().unwrap_or_default();
-                if color != Color32::TRANSPARENT {
-                    // Behind the letters, as egui does it for a selection.
-                    let rect = (glyph.logical_rect().expand(around))
-                        .round_to_pixels(ctx.pixels_per_point());
-                    let v = &mut row.visuals;
-                    v.mesh.add_colored_rect(rect, color);
-                    if let Some(over) = v.mesh.indices.get_mut(v.glyph_index_start..) {
-                        over.rotate_right(6);
-                    }
-                    v.glyph_index_start += 6;
-                    v.mesh_bounds |= rect;
-                    g.mesh_bounds |= rect;
-                }
             }
             next = glyph.pos.x;
         }
     }
     g.rect.max.x += more;
     Arc::new(g)
+}
+
+/// A piece of a text in one style, for [`marked`].
+pub struct Piece {
+    /// How many characters it has.
+    pub letters: usize,
+    /// Its style bits, [`pdf::FACE_UNDERLINE`] and the others.
+    pub faces: u16,
+    /// The size it is given and the one it is drawn in, in points.
+    pub size: (f32, f32),
+    /// Its font's ascent, descent and line gap, em.
+    pub hhea: [f64; 3],
+    pub ink: Color32,
+    /// What is behind it if it has [`pdf::FACE_HIGHLIGHT`].
+    pub behind: Color32,
+}
+
+/// The ascent, descent and line gap of a font, em.
+pub fn font_hhea(family: Option<&str>, bold: bool, italic: bool) -> [f64; 3] {
+    face(family, bold, italic).hhea
+}
+
+/// `galley`, a text of these `pieces`, with the lines under and through them
+/// and the color behind them where the printed page has them ([`pdf::marks`],
+/// [`pdf::behind`]). egui's own underline is at the foot of the line, where
+/// the edge of a low field cuts it off. `zoom`: how much larger the galley is
+/// than the text.
+pub fn marked(galley: Arc<egui::Galley>, pieces: &[Piece], zoom: f32) -> Arc<egui::Galley> {
+    const MARKS: u16 = pdf::FACE_UNDERLINE
+        | pdf::FACE_WORD_UNDERLINE
+        | pdf::FACE_DOUBLE_UNDERLINE
+        | pdf::FACE_STRIKE
+        | pdf::FACE_HIGHLIGHT;
+    if pieces.iter().all(|p| p.faces & MARKS == 0) {
+        return galley;
+    }
+    let mut g = Arc::unwrap_or_clone(galley);
+    let pixels = f64::from(g.pixels_per_point);
+    let mut each = (pieces.iter()).flat_map(|p| std::iter::repeat_n(p, p.letters));
+    for placed in &mut g.rows {
+        let row = Arc::make_mut(&mut placed.row);
+        let own: Vec<_> = each.by_ref().take(row.glyphs.len()).collect();
+        if placed.ends_with_newline {
+            each.next();
+        }
+        let (colors, lines) = marks_in(row, &own, pixels, pixels * f64::from(zoom));
+        let v = &mut row.visuals;
+        for &(rect, color) in &colors {
+            // Behind the letters, as egui does it for a selection.
+            v.mesh.add_colored_rect(rect, color);
+            if let Some(over) = v.mesh.indices.get_mut(v.glyph_index_start..) {
+                over.rotate_right(6);
+            }
+            v.glyph_index_start += 6;
+        }
+        for &(rect, ink) in &lines {
+            v.mesh.add_colored_rect(rect, ink);
+        }
+        for (rect, _) in colors.iter().chain(&lines) {
+            v.mesh_bounds |= *rect;
+            g.mesh_bounds |= rect.translate(placed.pos.to_vec2());
+        }
+    }
+    Arc::new(g)
+}
+
+/// Rectangles to fill.
+type Fills = Vec<(Rect, Color32)>;
+
+/// The colors behind the letters of `row` and the lines under and through
+/// them, on whole pixels. `own`: the piece each letter is of. There are
+/// `pixels` for a point of the row, and `scale` for a point of the text.
+fn marks_in(
+    row: &egui::epaint::text::Row,
+    own: &[&Piece],
+    pixels: f64,
+    scale: f64,
+) -> (Fills, Fills) {
+    let (mut colors, mut lines) = (Vec::new(), Vec::new());
+    let tall = (row.glyphs.iter()).max_by(|a, b| a.font_ascent.total_cmp(&b.font_ascent));
+    let Some(base) = tall.map(|g| f64::from(g.pos.y) * pixels) else {
+        return (colors, lines);
+    };
+    let line = pdf::hhea_line(own.iter().map(|p| (p.hhea, f64::from(p.size.0))));
+    // Each letter with where it begins and ends.
+    let ends =
+        (row.glyphs.iter().skip(1).map(|g| g.pos.x)).chain(row.glyphs.last().map(|g| g.max_x()));
+    let mut left: Vec<_> = row.glyphs.iter().zip(ends).collect();
+    // On macOS, the spaces at a line's end have no line and no color.
+    while pdf::MAC && left.pop_if(|(g, _)| g.chr == ' ').is_some() {}
+    let mut left = &left[..];
+    let fill = |from: f32, to: f32, top: f64, bottom: f64| {
+        let x = |x: f32| (f64::from(x) * pixels).round();
+        let at = |x: f64, y: f64| egui::pos2((x / pixels) as f32, (y / pixels) as f32);
+        Rect::from_min_max(at(x(from), top), at(x(to), bottom))
+    };
+    for same in own.chunk_by(|a, b| std::ptr::eq(*a, *b)) {
+        let letters;
+        (letters, left) = left.split_at(same.len().min(left.len()));
+        let (Some(p), Some((first, _)), Some((_, end))) =
+            (same.first(), letters.first(), letters.last())
+        else {
+            break;
+        };
+        let size = (f64::from(p.size.0), f64::from(p.size.1));
+        if p.faces & pdf::FACE_HIGHLIGHT != 0 {
+            let (up, down) = pdf::behind(size.0, p.hhea, &line);
+            let (top, bottom) = (base - up * scale, base + down * scale);
+            let rect = fill(first.pos.x, *end, top.round(), bottom.round());
+            colors.push((rect, p.behind));
+        }
+        let low = (f64::from(first.pos.y) * pixels - base) / scale;
+        for m in pdf::marks(p.faces, size, low, p.hhea[0]) {
+            let thick = (m.thick * scale).round().max(1.0);
+            let top = on_pixels(base + m.down * scale, thick);
+            // A tab has none. On macOS, each word of a word underline has its
+            // own; elsewhere one line ends with the last word.
+            let gap = |c: char| c == '\t' || (m.words && pdf::MAC && c == ' ');
+            for words in letters.split(|(g, _)| gap(g.chr)) {
+                let end = words.iter().rfind(|(g, _)| !m.words || g.chr != ' ');
+                if let (Some((first, _)), Some((_, end))) = (words.first(), end) {
+                    lines.push((fill(first.pos.x, *end, top, top + thick), p.ink));
+                }
+            }
+        }
+    }
+    (colors, lines)
+}
+
+/// The pixel at which a line `thick` pixels thick begins that is to have its
+/// middle at `middle`: on macOS, where FileMaker Pro 26.0.1 begins it on a
+/// screen with one pixel per point.
+/// 🔸 Elsewhere at the nearest one.
+fn on_pixels(middle: f64, thick: f64) -> f64 {
+    // (Places come as f32: 14.9999999 is 15.)
+    let middle = (middle * 64.0).round() / 64.0;
+    if !pdf::MAC {
+        (middle - thick / 2.0).round()
+    } else if thick % 2.0 == 0.0 {
+        middle.ceil() - thick / 2.0
+    } else {
+        middle.floor() - (thick + 1.0) / 2.0
+    }
+}
+
+/// What [`marked`] added to a row: the colors behind its letters, then the
+/// lines.
+#[cfg(test)]
+pub fn marks_of(row: &egui::epaint::text::Row) -> Vec<(Rect, Color32)> {
+    let v = &row.visuals;
+    let own = v.mesh.vertices.get(v.glyph_vertex_range.end..);
+    (own.unwrap_or_default().chunks(4))
+        .map(|c| {
+            let corners: Vec<_> = c.iter().map(|v| v.pos).collect();
+            (Rect::from_points(&corners), c[0].color)
+        })
+        .collect()
 }
 
 /// The width of `text` on one line in `lk`'s font.
@@ -681,7 +816,7 @@ fn lines_in(o: &LayoutObject, lk: &Look, r: Rect, text: &str) -> Vec<Line> {
 
 /// How far below the top of `b` its first baseline is.
 fn ascent(b: &pdf::TextBlock, fonts: &[Arc<Font>]) -> f64 {
-    let of = |run: &pdf::Run| fonts.get(run.font).map_or(0.8, |f| f.ascent) * run.size;
+    let of = |run: &pdf::Run| fonts.get(run.font).map_or(0.8, |f| f.hhea[0]) * run.size;
     b.runs.iter().map(of).fold(0.0, f64::max)
 }
 
@@ -1089,6 +1224,7 @@ fn block(p: &egui::Painter, b: &pdf::TextBlock, fonts: &[Arc<Font>]) {
     use egui::text::{LayoutJob, TextFormat};
     let z = crate::phone::zoom(p);
     let mut job = LayoutJob::default();
+    let mut pieces = Vec::new();
     let mut fake_bold = false;
     for (i, run) in b.runs.iter().enumerate() {
         let f = fonts.get(run.font);
@@ -1096,33 +1232,15 @@ fn block(p: &egui::Painter, b: &pdf::TextBlock, fonts: &[Arc<Font>]) {
         let on = |bit: u16| run.face & bit != 0;
         let c = color(run.rgb);
         let size = run.size as f32 * z;
-        let line = Stroke::new((size / 14.0).max(z), c);
         let script = on(pdf::FACE_SUPERSCRIPT | pdf::FACE_SUBSCRIPT);
+        let drawn = if script { size * 0.6 } else { size };
         let mut fmt = TextFormat {
             font_id: egui::FontId::new(
-                if script { size * 0.6 } else { size },
+                drawn,
                 f.map_or(FontFamily::Proportional, |f| f.family.clone()),
             ),
             color: c,
             italics: f.is_some_and(|f| f.fake_italic),
-            underline: if on(pdf::FACE_UNDERLINE
-                | pdf::FACE_WORD_UNDERLINE
-                | pdf::FACE_DOUBLE_UNDERLINE)
-            {
-                line
-            } else {
-                Stroke::NONE
-            },
-            strikethrough: if on(pdf::FACE_STRIKE) {
-                line
-            } else {
-                Stroke::NONE
-            },
-            background: if on(pdf::FACE_HIGHLIGHT) {
-                color(run.highlight)
-            } else {
-                Color32::TRANSPARENT
-            },
             valign: if on(pdf::FACE_SUPERSCRIPT) {
                 egui::Align::Min
             } else {
@@ -1148,6 +1266,14 @@ fn block(p: &egui::Painter, b: &pdf::TextBlock, fonts: &[Arc<Font>]) {
             let all: f32 = letters().map(w).sum();
             fmt.extra_letter_spacing = wider * all / letters().count().max(1) as f32;
         }
+        pieces.push(Piece {
+            letters: text.chars().count(),
+            faces: run.face,
+            size: (size / z, drawn / z),
+            hhea: f.map_or([0.8, 0.2, 0.0], |f| f.hhea),
+            ink: c,
+            behind: color(run.highlight),
+        });
         job.append(&text, 0.0, fmt);
     }
     let r = rect(&b.bounds);
@@ -1164,10 +1290,14 @@ fn block(p: &egui::Painter, b: &pdf::TextBlock, fonts: &[Arc<Font>]) {
         .map(|stop| stop * z)
         .collect();
     let galley = tabbed(p.ctx(), job, &stops);
-    let mut text = egui::epaint::TextShape::new(Pos2::ZERO, galley.clone(), Color32::BLACK);
-    if z != 1.0 {
-        text.transform(egui::emath::TSTransform::from_scaling(1.0 / z));
-    }
+    let shape = |galley| {
+        let mut text = egui::epaint::TextShape::new(Pos2::ZERO, galley, Color32::BLACK);
+        if z != 1.0 {
+            text.transform(egui::emath::TSTransform::from_scaling(1.0 / z));
+        }
+        text
+    };
+    let mut text = shape(marked(galley.clone(), &pieces, z));
     let across = text.galley.rect;
     let first_base = galley
         .rows
@@ -1181,12 +1311,13 @@ fn block(p: &egui::Painter, b: &pdf::TextBlock, fonts: &[Arc<Font>]) {
         egui::Align::Max => r.right() - across.max.x,
     };
     text.pos = egui::pos2(x, r.top() + asc as f32 - first_base / z);
-    if fake_bold {
-        let mut again = text.clone();
-        again.pos.x += 0.6;
-        p.add(again);
-    }
+    let again = fake_bold.then(|| {
+        let mut again = shape(galley);
+        again.pos = text.pos + Vec2::new(0.6, 0.0);
+        again
+    });
     p.add(text);
+    p.extend(again.map(egui::Shape::from));
 }
 
 #[cfg(test)]

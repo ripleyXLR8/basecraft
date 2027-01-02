@@ -3221,8 +3221,7 @@ fn text_case_and_lines_drawn() {
     };
     let galley = shapes.iter().any(|s| {
         matches!(s, egui::Shape::Text(t) if t.galley.text() == "STRASSE"
-            && t.galley.job.sections.iter().all(|s| s.format.underline.width > 0.0
-                && s.format.strikethrough.width > 0.0))
+            && crate::display::marks_of(&t.galley.rows[0]).len() == 2)
     });
     assert!(galley || shapes.iter().filter(across).count() == 2);
 }

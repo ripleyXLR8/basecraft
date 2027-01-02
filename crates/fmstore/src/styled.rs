@@ -423,13 +423,43 @@ fn join(at: &[Key], rest: &[&[u8]]) -> FullKey {
         .collect()
 }
 
-/// The styled value at `at` in `view` (full keys → values; markers not
-/// needed), and the keys it was read from. `None` when `at/00` is not a
-/// styled header or the node does not read.
-pub fn read(view: &View, at: &[Key]) -> Option<(Styled, Vec<FullKey>)> {
-    let hk = join(at, &[&[0]]);
-    let (len, flags) = styled_header(view.get(&hk)?)?;
-    let mut used = vec![hk];
+/// The items of run table `b` at `at`: whole up to [`SLICE_LEN`] bytes, else
+/// cut: its length (4 bytes) under key 0, then its pieces. FileMaker Pro
+/// 26.0.1 stores it so, and reads 1 000 bytes of a longer one stored whole:
+/// the text then has no style.
+fn table_items(at: FullKey, b: Vec<u8>) -> Result<Vec<Item>, EncodeError> {
+    if b.len() <= SLICE_LEN {
+        return Ok(vec![(ItemKey::value(at), b)]);
+    }
+    let len = u32::try_from(b.len()).map_err(|_| EncodeError::ValueTooLong(b.len()))?;
+    let head = ItemKey::value(join(&at, &[&[0]]));
+    let mut out = vec![
+        (ItemKey::marker(at.clone()), Vec::new()),
+        (head, len.to_be_bytes().to_vec()),
+    ];
+    for (i, c) in b.chunks(SLICE_LEN).enumerate() {
+        out.push((ItemKey::value(join(&at, &[&slice_key(i + 1)?])), c.to_vec()));
+    }
+    Ok(out)
+}
+
+/// Run table `kind` of the value at `at`, in either form of [`table_items`].
+/// Its keys go to `used`.
+fn table(view: &View, at: &[Key], kind: u8, used: &mut Vec<FullKey>) -> Option<Vec<u8>> {
+    let at = join(at, &[&[RUNS], &[kind]]);
+    if let Some(v) = view.get(&at) {
+        used.push(at);
+        return Some(v.clone());
+    }
+    let head = join(&at, &[&[0]]);
+    let len = <[u8; 4]>::try_from(view.get(&head)?.as_slice()).ok()?;
+    used.push(head);
+    pieces(view, &at, u32::from_be_bytes(len) as usize, used)
+}
+
+/// The `len` bytes cut into pieces under `at` (keys 1, 2, …), `None` when
+/// they are not as many. The keys go to `used`.
+fn pieces(view: &View, at: &[Key], len: usize, used: &mut Vec<FullKey>) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     for n in 1.. {
         let Some(k) = slice_at(view, at, n).filter(|_| data.len() < len) else {
@@ -438,27 +468,21 @@ pub fn read(view: &View, at: &[Key]) -> Option<(Styled, Vec<FullKey>)> {
         data.extend_from_slice(&view[&k]);
         used.push(k);
     }
-    if data.len() != len {
-        return None;
-    }
-    let text = crate::text::decode_text(&data).ok()?;
-    let mut runs = |n: u8, bit: u32| -> Option<Option<&Vec<u8>>> {
-        let k = join(at, &[&[RUNS], &[n]]);
-        let v = view.get(&k);
-        if v.is_some() {
-            used.push(k);
-        }
-        // A kind of runs the header announces must be there.
-        (v.is_some() || flags & bit == 0).then_some(v)
-    };
-    let chars = match runs(1, 1)? {
-        Some(b) => decode_runs::<CHAR_LEN>(b)?,
-        None => Vec::new(),
-    };
-    let paras = match runs(2, 2)? {
-        Some(b) => decode_runs::<PARA_LEN>(b)?,
-        None => Vec::new(),
-    };
+    (data.len() == len).then_some(data)
+}
+
+/// The styled value at `at` in `view` (full keys → values; markers not
+/// needed), and the keys it was read from. `None` when `at/00` is not a
+/// styled header or the text does not read. Without a run table that reads,
+/// the text has no style, as in FileMaker Pro 26.0.1.
+pub fn read(view: &View, at: &[Key]) -> Option<(Styled, Vec<FullKey>)> {
+    let hk = join(at, &[&[0]]);
+    let (len, _) = styled_header(view.get(&hk)?)?;
+    let mut used = vec![hk];
+    let text = crate::text::decode_text(&pieces(view, at, len, &mut used)?).ok()?;
+    let chars = table(view, at, 1, &mut used).and_then(|b| decode_runs::<CHAR_LEN>(&b));
+    let paras = table(view, at, 2, &mut used).and_then(|b| decode_runs::<PARA_LEN>(&b));
+    let (chars, paras) = (chars.unwrap_or_default(), paras.unwrap_or_default());
     let s = Styled {
         text,
         chars: chars.into_iter().map(|(c, r)| (c, CharStyle(r))).collect(),
@@ -527,11 +551,11 @@ impl Styled {
         out.push((ItemKey::marker(join(at, &[&[RUNS]])), Vec::new()));
         if !self.chars.is_empty() {
             let r: Vec<(u32, [u8; CHAR_LEN])> = self.chars.iter().map(|(c, s)| (*c, s.0)).collect();
-            out.push((ItemKey::value(join(at, &[&[RUNS], &[1]])), encode_runs(&r)));
+            out.extend(table_items(join(at, &[&[RUNS], &[1]]), encode_runs(&r))?);
         }
         if !self.paras.is_empty() {
             let r: Vec<(u32, [u8; PARA_LEN])> = self.paras.iter().map(|(c, s)| (*c, s.0)).collect();
-            out.push((ItemKey::value(join(at, &[&[RUNS], &[2]])), encode_runs(&r)));
+            out.extend(table_items(join(at, &[&[RUNS], &[2]]), encode_runs(&r))?);
         }
         Ok(out)
     }
@@ -735,6 +759,7 @@ impl Styled {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::tree::ItemKind;
 
     const GREY: [u8; 4] = [0x28, 0x28, 0x28, 0xFF];
 
@@ -766,6 +791,40 @@ mod tests {
         assert_eq!(r.chars, vec![(0, base), (1, bold()), (4, base)]);
         // Nothing in common: no style kept.
         assert!(s.fit("zz").is_none());
+    }
+
+    /// Run tables over 1 000 bytes go out in pieces and come back whole. One
+    /// that FileMaker shortened leaves the text, without its styles.
+    #[test]
+    fn long_run_tables_are_cut() {
+        let base = CharStyle::plain(16, GREY);
+        let sides = [align::CENTER, align::RIGHT].map(|a| ParaStyle::new(para::ALIGN, 1.0, a));
+        let mut s = Styled::plain(&"ab\r".repeat(200));
+        for i in 0..200 {
+            s.chars.extend([(3 * i, base), (3 * i + 1, bold())]);
+            s.paras.push((3 * i, sides[i as usize % 2]));
+        }
+        let at: Vec<Key> = vec![vec![5], vec![1]];
+        let items = s.items(&at).unwrap();
+        let values = items.iter().filter(|(k, _)| k.kind == ItemKind::Value);
+        let mut view: View = values.map(|(k, v)| (k.full.clone(), v.clone())).collect();
+        let (back, used) = read(&view, &at).unwrap();
+        assert_eq!((&back, used.len()), (&s, view.len()));
+        let runs = join(&at, &[&[RUNS]]);
+        for (kind, len) in [(1, 3250_u32), (2, 1696)] {
+            let node = join(&runs, &[&[kind]]);
+            assert!(items.contains(&(ItemKey::marker(node.clone()), vec![])));
+            assert_eq!(view[&join(&node, &[&[0]])], len.to_be_bytes());
+            let pieces = (1..).map_while(|n| view.get(&join(&node, &[&[n]])));
+            let long: Vec<usize> = pieces.map(Vec::len).collect();
+            assert!(long.iter().all(|n| *n <= SLICE_LEN), "{long:?}");
+            assert_eq!(long.iter().sum::<usize>(), len as usize);
+        }
+        // FileMaker Pro 26.0.1 keeps 1 000 bytes of a table stored whole.
+        let first = view[&join(&runs, &[&[1], &[1]])].clone();
+        view.retain(|k, _| !k.starts_with(&runs));
+        view.insert(join(&runs, &[&[1]]), first);
+        assert_eq!(read(&view, &at).unwrap().0, Styled::plain(&s.text));
     }
 
     /// APP-11 v1.2 §2.3: every attribute is written, mixed with bold.

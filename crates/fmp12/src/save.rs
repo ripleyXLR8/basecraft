@@ -977,7 +977,11 @@ fn text_entries(node: &[u32], key: u32, t: &str, runs: &[(u32, Vec<u8>)]) -> Vec
     if !runs.is_empty() {
         let q: Vec<u32> = p.iter().copied().chain([255]).collect();
         out.push(marker(&q));
-        out.extend(runs.iter().map(|(k, v)| kv_entry(&q, *k, v.clone())));
+        // (Cut when long.)
+        out.extend(
+            runs.iter()
+                .flat_map(|(k, v)| cut_entries(&q, *k, v.clone())),
+        );
     }
     out
 }

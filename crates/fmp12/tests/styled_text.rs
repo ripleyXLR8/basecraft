@@ -178,6 +178,43 @@ fn styled_text_saves() {
     assert!(!stale, "the `.[1]` node of a retexted object is removed");
 }
 
+/// Run tables over 1 000 bytes go out in pieces and come back whole, with
+/// character runs only and with paragraph runs too.
+#[test]
+fn long_styled_text_saves() {
+    let f = fmp12::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/blank.fmp12")).unwrap();
+    let mut ls = fmp12::layouts::layouts(&f).unwrap();
+    let black = [0, 0, 0, 255];
+    let chars: Vec<_> = (0..400).map(|i| (i / 2 * 3 + i % 2, i % 2)).collect();
+    let looks = [cs(0, 0, 0, 12, black), cs(0x10, 0, face::BOLD, 12, black)];
+    let chars = (1, block(&chars, &looks));
+    let lines: Vec<_> = (0..200).map(|i| (3 * i, i % 2)).collect();
+    let lines = (2, block(&lines, &[para(0x80, 2), para(0x80, 3)]));
+    let of = |id, text_runs| LayoutObject {
+        id,
+        kind: 2,
+        bounds: Bounds {
+            top: 10.0,
+            left: 20.0,
+            bottom: 50.0,
+            right: 420.0,
+        },
+        text: Some("ab\r".repeat(200)),
+        text_runs,
+        ..Default::default()
+    };
+    ls[0].objects = vec![of(1, vec![chars.clone()]), of(2, vec![chars, lines])];
+    let b = fmp12::save::save_layouts(&f, &ls).unwrap();
+    let items = fmstore::tree::scan_items(&b).unwrap();
+    let texts: Vec<_> = [vec![4], vec![5], vec![1], vec![5]].into();
+    let long = items.iter().filter(|(k, _)| k.full.starts_with(&texts));
+    assert_eq!(long.map(|(_, v)| v.len()).max(), Some(1000));
+    let back = fmp12::layouts::layouts(&fmp12::File::from_bytes(b).unwrap()).unwrap();
+    for (was, is) in ls[0].objects.iter().zip(&back[0].objects) {
+        assert_eq!((&is.text, &is.text_runs), (&was.text, &was.text_runs));
+    }
+}
+
 /// For FileMaker Pro to check: `STYLED_TEXT_OUT=<in.fmp12>|<layout>|<out.fmp12>`
 /// retexts the layout's first styled text object (its runs dropped) and
 /// adds a copy of it holding [`sample`] (a merge field by reference to

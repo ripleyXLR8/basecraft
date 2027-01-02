@@ -98,6 +98,29 @@ fn replace_all_keeps_the_runs() {
     assert_eq!(db.styled_rep(t, b, tf, 1), Some(bold("x", 0..1)));
 }
 
+/// A text with many styles and alignments is saved, and comes back with
+/// them.
+#[test]
+fn a_text_with_many_styles_is_saved() {
+    use fmstore::styled::{ParaStyle, align, para};
+    let mut f = new_file();
+    let tf = add(&mut f, &FieldSpec::new("t", DataType::Text));
+    let (file, mut db, t) = f;
+    let text = "ab\r".repeat(600);
+    let r = record(&mut db, t, &[(tf, &text)]);
+    let first = bold(&text, 1..2).chars;
+    let sides = [align::CENTER, align::RIGHT].map(|a| ParaStyle::new(para::ALIGN, 1.0, a));
+    let mut s = Styled::plain(&text);
+    for i in 0..600 {
+        s.chars
+            .extend([(3 * i, first[0].1), (3 * i + 1, first[1].1)]);
+        s.paras.push((3 * i, sides[i as usize % 2]));
+    }
+    db.set_styled(t, r, tf, Some(s.clone()));
+    let (_, db) = reload(&file, &db);
+    assert_eq!(db.styled_rep(t, 0, tf, 1), Some(s));
+}
+
 /// APP-11 §2.4: a stored calculation that copies a value follows its runs,
 /// set by the Format menu or by a styled result over the same text.
 #[test]

@@ -1460,11 +1460,20 @@ fn extras(file: &File) -> Result<BTreeMap<u32, Extra>, Error> {
                     let v = calcs.entry((*obj, *sub, *form)).or_default();
                     v.extend_from_slice(data);
                 }
-                [4, 5, l, 5, obj, 1, 255] if matches!(key, 1 | 2) => {
+                // Long: `.[255].[kind]`, cut as above.
+                [4, 5, l, 5, obj, 1, 255, rest @ ..] => {
+                    let kind = match rest {
+                        [] => *key,
+                        [kind] if *key >= 1 => *kind,
+                        _ => return,
+                    };
+                    if !matches!(kind, 1 | 2) {
+                        return;
+                    }
                     let runs = raw.entry(*l).or_default().runs.entry(*obj).or_default();
                     match runs.last_mut() {
-                        Some((k, v)) if k == key => v.extend_from_slice(data),
-                        _ => runs.push((*key, data.to_vec())),
+                        Some((k, v)) if *k == kind => v.extend_from_slice(data),
+                        _ => runs.push((kind, data.to_vec())),
                     }
                 }
                 _ => {}

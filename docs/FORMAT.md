@@ -1329,6 +1329,9 @@ such a file (`<<TO::Field>>` there) and FileMaker's display.
 * `[4].[5].[L].[3].[P]` key 7: the top-level objects whose top edge lies
   in the part (`top ≤ y < top + height`), ascending ids: u32 count, then
   `len 01 path-int id` each. The rule reproduces all 726 template parts.
+  Over 1000 bytes (250 to 300 objects) it moves to `[4].[5].[L].[3].[P].[7]`
+  (§6). FileMaker Pro 26 reads only the first 1000 bytes of a longer list
+  stored inline: the objects after them are neither shown nor printed.
 * Buttons (object field 16): `{1 options, 2, 3: step {1 id, 2 arg,
   3 options, 4 14-byte inline block}, 4 icon, 5 icon size (points), 6
   label position}`. The inline block is `len 01 id` then one byte

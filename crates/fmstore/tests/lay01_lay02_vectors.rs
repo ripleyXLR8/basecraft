@@ -1286,6 +1286,33 @@ fn x04_x06() -> R {
     check(t == 0x2C, || format!("next {t:X}"))
 }
 
+/// A part's object list over 1 000 bytes is cut, as the layout's own list:
+/// FileMaker Pro 26.0.1 reads 1 000 bytes of one stored whole.
+fn long_part_list() -> R {
+    let l = lay();
+    let mut f = cp(400)?;
+    let cut = |f: &[u8]| -> R {
+        is(f, "04/05/01/03/02/07", None)?;
+        is(f, "04/05/01/03/02/07/00", Some("000005BC"))?;
+        for (piece, len) in [("01", 1000), ("02", 468)] {
+            let v = val(f, &format!("04/05/01/03/02/07/{piece}"))?;
+            check(v.is_some_and(|v| v.len() == len), || piece.into())?;
+        }
+        check(part_list(f, 1)?.into_iter().eq(4..=400), || "400".into())
+    };
+    cut(&f)?;
+    let parts = e(read_layouts(&f))?.remove(&1).and_then(|l| l.parts);
+    e(set_parts(&mut f, 1, &parts.ok_or("parts")?, WHO, l))?;
+    cut(&f)?;
+    // Short again, it is stored whole.
+    let gone: Vec<u32> = (200..=400).collect();
+    e(delete_objects(&mut f, 1, &gone, WHO, l))?;
+    let v = val(&f, "04/05/01/03/02/07")?;
+    check(v.is_some_and(|v| v.len() == 664), || "whole".into())?;
+    is(&f, "04/05/01/03/02/07/00", None)?;
+    check(part_list(&f, 1)?.into_iter().eq(4..=199), || "199".into())
+}
+
 /// X08, Y07: five texts pasted at tops 804–904, below the body (768).
 fn x08_y07() -> R {
     let l = lay();
@@ -1844,6 +1871,7 @@ fn x15_x17() -> R {
 
 vectors!(LAY02V19:
     x04_x06 = "X04–X06, Y06",
+    long_part_list = "long part list",
     x08_y07 = "X08, Y07",
     y05 = "Y05",
     x01_x03 = "X01–X03",

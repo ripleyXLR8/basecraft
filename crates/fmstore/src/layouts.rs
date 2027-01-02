@@ -978,8 +978,8 @@ fn parts_of(m: &Items, e: &[Key]) -> Result<Option<Vec<Part>>, ScriptError> {
             Some(v) => Block::decode(v).ok_or(malformed("part block"))?,
             None => Block::default(),
         };
-        let objects = match get(m, join(&at, &[&[OBJECTS]])) {
-            Some(v) => parse_id_list(v).ok_or(malformed("part object list"))?,
+        let objects = match object_bytes(m, &at)? {
+            Some(v) => parse_id_list(&v).ok_or(malformed("part object list"))?,
             None => vec![],
         };
         out.push(Part { block, objects });
@@ -1184,10 +1184,7 @@ fn write_parts(m: &mut Items, e: &[Key], parts: &[Part]) -> Result<(), ScriptErr
         let at = join(&p, &[&knum(i)?]);
         marker(m, &at);
         m.insert(ItemKey::value(join(&at, &[&[PROPS]])), part.block.encode());
-        m.insert(
-            ItemKey::value(join(&at, &[&[OBJECTS]])),
-            encode_id_list(&part.objects)?,
-        );
+        write_object_bytes(m, &at, &encode_id_list(&part.objects)?)?;
     }
     Ok(())
 }
@@ -2465,6 +2462,8 @@ pub fn stored_exec(file: &[u8], source: &[u8]) -> Result<Option<Vec<u8>>, Script
         .map(|c| c.exec))
 }
 
+/// The object block of the layout at `e`, or the object list of the part
+/// there.
 fn object_bytes(m: &Items, e: &[Key]) -> Result<Option<Vec<u8>>, ScriptError> {
     scripts::read_cut(m, &join(e, &[&[OBJECTS]]))
 }
@@ -4129,10 +4128,10 @@ fn part_key(e: &[Key], i: usize, k: u8) -> Result<FullKey, ScriptError> {
     Ok(join(e, &[&[PARTS], &knum(n)?, &[k]]))
 }
 
+/// Cut when it is long, as the layout's own list: FileMaker Pro 26.0.1 reads
+/// 1 000 bytes of one stored whole, and does not show the other objects.
 fn write_part_list(m: &mut Items, e: &[Key], i: usize, ids: &[u32]) -> Result<(), ScriptError> {
-    let at = part_key(e, i, OBJECTS)?;
-    m.insert(ItemKey::value(at), encode_id_list(ids)?);
-    Ok(())
+    scripts::write_cut(m, &part_key(e, i, OBJECTS)?, &encode_id_list(ids)?)
 }
 
 /// LAY-06 §2.3: rewrites key `15` (keys from 1, without gaps). `ranked`

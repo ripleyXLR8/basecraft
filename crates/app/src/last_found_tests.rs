@@ -585,7 +585,9 @@ fn closed(file: &[u8], sorted: bool, boxes: u8, change: fn(&mut App)) -> Vec<u8>
         PEOPLE,
         vec![(vec![vec![10]], order), (gone, vec![])],
     );
-    let (p, mut app) = on_disk("list", &f);
+    // (Tests that run at the same time each have a folder.)
+    let test = format!("list_{:?}", std::thread::current().id());
+    let (p, mut app) = on_disk(&test, &f);
     let want = ["P2 P3* P5 unsorted", "P5 P3* P2 sorted"][usize::from(sorted)];
     assert_eq!(shown(&mut app, PEOPLE), want);
     change(&mut app);

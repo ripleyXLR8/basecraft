@@ -1404,9 +1404,10 @@ struct Extra {
     /// Keys 33 and 23, inline (part 0) or as a long value `[33]`, `[23]`
     /// (parts 1…), by (key, part).
     held: BTreeMap<(u32, u32), Vec<u8>>,
-    /// Text with style runs: `.[1]` key 1, whose header (key 0) has flags
-    /// beyond STO-04's text form (4 + 1 character runs + 2 paragraph runs).
-    texts: BTreeMap<u32, String>,
+    /// Text with style runs: `.[1]` keys 1…, its pieces as stored, whose
+    /// header (key 0) has flags beyond STO-04's text form (4 + 1 character
+    /// runs + 2 paragraph runs).
+    texts: BTreeMap<u32, Vec<u8>>,
     /// Style runs of a text object: `.[1].[255]` key → bytes.
     runs: BTreeMap<u32, Vec<(u32, Vec<u8>)>>,
     /// Tooltip (`.[3]`), accessibility title and help (`.[4]`, `.[5]`),
@@ -1445,11 +1446,9 @@ fn extras(file: &File) -> Result<BTreeMap<u32, Extra>, Error> {
                 [4, 5, l] if *key == 0x16 => {
                     raw.entry(*l).or_default().guides = decode_guides(data).unwrap_or_default();
                 }
-                [4, 5, l, 5, obj, 1] if *key == 1 => {
-                    raw.entry(*l)
-                        .or_default()
-                        .texts
-                        .insert(*obj, crate::text(data));
+                [4, 5, l, 5, obj, 1] if *key >= 1 => {
+                    let texts = &mut raw.entry(*l).or_default().texts;
+                    texts.entry(*obj).or_default().extend_from_slice(data);
                 }
                 [4, 5, l, 5, obj, sub @ (3..=6 | 146)] if matches!(key, 5 | 6) => {
                     raw.entry(*l)
@@ -1585,7 +1584,7 @@ fn object_of(o: &fmstore::layouts::Object, x: Option<&Extra>) -> LayoutObject {
         text: o
             .text
             .clone()
-            .or_else(|| x.and_then(|x| x.texts.get(&id)).cloned()),
+            .or_else(|| x.and_then(|x| x.texts.get(&id)).map(|t| crate::text(t))),
         // LAY-02 v1.9 §2.4: the character runs as `fmstore` reads them; the
         // paragraph runs (`FF` key 2, 🔸) from [`Extra`].
         text_flags: sub(o, 7)

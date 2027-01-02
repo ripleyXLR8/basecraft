@@ -958,10 +958,11 @@ pub(crate) fn kv_entry(path: &[u32], key: u32, data: Vec<u8>) -> Entry {
 /// A text object's text (FORMAT.md §10): node key 1, or the `.[1]` node
 /// when it holds merge references or style runs: key 0 = byte length,
 /// character count and 4 (+ 1 with character runs, + 2 with paragraph
-/// runs), key 1 = the text, `.[1].[255]` = the runs.
+/// runs), keys 1… = the text in pieces of [`INLINE_MAX`], `.[1].[255]` = the
+/// runs.
 fn text_entries(node: &[u32], t: &str, runs: &[(u32, Vec<u8>)]) -> Vec<Entry> {
     let enc = encode_text(t);
-    if runs.is_empty() && !t.contains('\u{1}') {
+    if runs.is_empty() && !t.contains('\u{1}') && enc.len() <= INLINE_MAX {
         return vec![kv_entry(node, 1, enc)];
     }
     let p: Vec<u32> = node.iter().copied().chain([1]).collect();
@@ -970,7 +971,9 @@ fn text_entries(node: &[u32], t: &str, runs: &[(u32, Vec<u8>)]) -> Vec<Entry> {
         .iter()
         .flat_map(|x| x.to_be_bytes())
         .collect();
-    let mut out = vec![marker(&p), kv_entry(&p, 0, k0), kv_entry(&p, 1, enc)];
+    let mut out = vec![marker(&p), kv_entry(&p, 0, k0)];
+    let pieces = (1..).zip(enc.chunks(INLINE_MAX));
+    out.extend(pieces.map(|(i, c)| kv_entry(&p, i, c.to_vec())));
     if !runs.is_empty() {
         let q: Vec<u32> = p.iter().copied().chain([255]).collect();
         out.push(marker(&q));
@@ -2594,6 +2597,51 @@ mod tests {
         let ls = crate::layouts::layouts(f).unwrap();
         let l = ls.iter().find(|l| l.id == layout).unwrap();
         l.objects.iter().map(|o| o.id).collect()
+    }
+
+    /// A text with paragraph runs, over 1 000 bytes, is stored in pieces, as
+    /// one without.
+    #[test]
+    fn a_long_text_with_paragraph_runs_is_cut() {
+        use crate::layouts::{Bounds, LayoutObject, layouts};
+        use fmstore::styled::encode_runs;
+        let blank = include_bytes!("../assets/blank.fmp12").to_vec();
+        let file = File::from_bytes(blank).unwrap();
+        let mut ls = layouts(&file).unwrap();
+        let l = ls.iter_mut().find(|l| !l.parts.is_empty()).unwrap();
+        let (id, oid) = (l.id, 1 + l.objects.iter().map(|o| o.id).max().unwrap_or(0));
+        l.objects.push(LayoutObject {
+            id: oid,
+            kind: 2,
+            bounds: Bounds {
+                top: 10.0,
+                left: 10.0,
+                bottom: 30.0,
+                right: 90.0,
+            },
+            text: Some("short".into()),
+            ..Default::default()
+        });
+        let file = File::from_bytes(save_layouts(&file, &ls).unwrap()).unwrap();
+        let mut ls = layouts(&file).unwrap();
+        let text = "Two words and more\r".repeat(140);
+        let mut centred = [0; 36];
+        (centred[1], centred[29]) = (0x80, 2);
+        let runs = vec![(2, encode_runs(&[(0, centred)]))];
+        let l = ls.iter_mut().find(|l| l.id == id).unwrap();
+        let o = l.objects.iter_mut().find(|o| o.id == oid).unwrap();
+        (o.text, o.text_runs) = (Some(text.clone()), runs.clone());
+        let file = File::from_bytes(save_layouts(&file, &ls).unwrap()).unwrap();
+        let ls = layouts(&file).unwrap();
+        let l = ls.iter().find(|l| l.id == id).unwrap();
+        let o = l.objects.iter().find(|o| o.id == oid).unwrap();
+        assert_eq!((o.text.as_ref(), &o.text_runs), (Some(&text), &runs));
+        let node = [4, 5, id, 5, oid as u32, 1];
+        let lengths: Vec<_> = (write::entries(&file).unwrap().iter())
+            .filter(|e| ipath(e).as_deref() == Some(&node))
+            .filter_map(|e| entry_kv(e).map(|(k, d)| (k, d.len())))
+            .collect();
+        assert_eq!(lengths, [(0, 12), (1, 1000), (2, 1000), (3, 660)]);
     }
 
     /// A marked object record that no stacking order, part or container

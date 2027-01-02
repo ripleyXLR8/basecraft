@@ -22,9 +22,9 @@ const BUTTON: u64 = 10;
 
 /// A font as both egui and the display list see it: the same face.
 pub struct Font {
-    /// The standalone TrueType file ([`render_layout`]'s metrics; none in
-    /// [`printed`]'s).
-    data: Vec<u8>,
+    /// The standalone TrueType file, whose metrics lines are broken with and
+    /// tabs led to their stops.
+    data: Arc<[u8]>,
     family: FontFamily,
     fake_bold: bool,
     fake_italic: bool,
@@ -40,8 +40,8 @@ pub fn printed(fonts: &[print::FontFile]) -> Vec<Arc<Font>> {
         None if f.family == "Hack" => FontFamily::Monospace,
         None => FontFamily::Proportional,
     };
-    let font = |f| Font {
-        data: Vec::new(),
+    let font = |f: &print::FontFile| Font {
+        data: f.data.clone(),
         family: family(f),
         fake_bold: false,
         fake_italic: false,
@@ -88,7 +88,7 @@ fn face(family: Option<&str>, bold: bool, italic: bool) -> Arc<Font> {
     });
     let ascent = TrueType::parse(&data).map_or(0.8, |t| f64::from(t.ascent) / f64::from(t.units));
     let f = Arc::new(Font {
-        data,
+        data: data.into(),
         family,
         fake_bold,
         fake_italic,

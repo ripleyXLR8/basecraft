@@ -1,24 +1,24 @@
 [package]
 name = "basecraft-cli"
-version = "0.1.6"
+version = "0.1.7"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-calc = { version = "0.1.6", path = "../calc" }
-engine = { version = "0.1.6", path = "../engine" }
-fmp12 = { version = "0.1.6", path = "../fmp12" }
-fmstore = { version = "0.1.6", path = "../fmstore" }
-print = { version = "0.1.6", path = "../print" }
-remote = { version = "0.1.6", path = "../remote" }
-script = { version = "0.1.6", path = "../script" }
+calc = { version = "0.1.7", path = "../calc" }
+engine = { version = "0.1.7", path = "../engine" }
+fmp12 = { version = "0.1.7", path = "../fmp12" }
+fmstore = { version = "0.1.7", path = "../fmstore" }
+print = { version = "0.1.7", path = "../print" }
+remote = { version = "0.1.7", path = "../remote" }
+script = { version = "0.1.7", path = "../script" }
 serde_json = "1.0.154"
 
 # import --odbc-dsn: Windows always has the driver manager (odbc32);
 # elsewhere build with `--features odbc` and unixODBC installed.
 [target.'cfg(windows)'.dependencies]
-engine = { version = "0.1.6", path = "../engine", features = ["odbc"] }
+engine = { version = "0.1.7", path = "../engine", features = ["odbc"] }
 
 [features]
 odbc = ["engine/odbc"]

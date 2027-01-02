@@ -1,29 +1,29 @@
 [package]
 name = "script"
-version = "0.1.6"
+version = "0.1.7"
 description = "FileMaker script engine: runs decoded scripts against an engine::Database"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-calc = { version = "0.1.6", path = "../calc" }
+calc = { version = "0.1.7", path = "../calc" }
 # CAL-32/34/37 window, field and device `Get` values (`host_gets.rs`).
 cal01 = { path = "../cal01" }
-engine = { version = "0.1.6", path = "../engine" }
-fmp12 = { version = "0.1.6", path = "../fmp12" }
+engine = { version = "0.1.7", path = "../engine" }
+fmp12 = { version = "0.1.7", path = "../fmp12" }
 # Import Records' stored option bits and map codes (IO-04).
 fmstore = { path = "../fmstore" }
 # Save a Copy as XML: the context of a stored formula (CAL-42a tokens).
 fmformula = { path = "../fmformula" }
-print = { version = "0.1.6", path = "../print" }
+print = { version = "0.1.7", path = "../print" }
 # Execute FileMaker Data API reads and writes JSON (in the tree via calc).
 serde_json = "1.0.154"
 
 # Insert from URL: the Data API client's HTTP stack (ureq, rustls). No
 # sockets in the web build.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-remote = { version = "0.1.6", path = "../remote" }
+remote = { version = "0.1.7", path = "../remote" }
 
 [lints]
 workspace = true

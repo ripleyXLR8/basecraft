@@ -1,6 +1,6 @@
 [package]
 name = "fmp12"
-version = "0.1.6"
+version = "0.1.7"
 description = "Reader for the FileMaker .fmp12 (HBAM7) file format"
 edition.workspace = true
 license.workspace = true

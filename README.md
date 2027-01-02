@@ -36,11 +36,12 @@
 
 > [!WARNING]
 > **This is an early test version: open copies of your files, never the originals.**
-> Use version 0.1.6 or later. Earlier versions have faults that can damage a file or lose data.
+> Use version 0.1.7 or later. Earlier versions have faults that can damage a file or lose data.
 
 <details>
-<summary><b>Did you save a file with version 0.1.5 or earlier? Read this first.</b></summary>
+<summary><b>Did you save a file with version 0.1.6 or earlier? Read this first.</b></summary>
 
+- **Version 0.1.6 and earlier: calculation fields that you made or changed with BaseCraft have the option "Do not evaluate if all referenced fields are empty" the wrong way round, and FileMaker can't read new records with an id above 2,113,663.** Version 0.1.7 fixes both for what you make from now on. Check that option in Manage Database. Such records are written correctly once you change them; it is safer to import them again.
 - **Version 0.1.5 and earlier: when FileMaker changes a file that BaseCraft has saved, it can store what it adds in the wrong place, and the file can then no longer be read. FileMaker also refuses a file after BaseCraft has renamed one of its scripts.** Version 0.1.6 fixes both. Before you change such a file in FileMaker, change anything in it with 0.1.6 first. That doesn't repair a file that FileMaker has already changed.
 - **Version 0.1.4 and earlier: a layout made with BaseCraft opens as an empty page in FileMaker, and deleting a record can delete every record of a table joined by a relationship without a match criterion.** Version 0.1.5 fixes both, and repairs those layouts the next time it saves the file.
 - **Version 0.1.3 and earlier: saving a record you have edited can change the stored results of its number, date and time calculations, and erases those your account may not see.** Version 0.1.4 fixes this.

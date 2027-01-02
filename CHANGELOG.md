@@ -6,6 +6,8 @@ All notable changes to BaseCraft are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.7] - 2027-01-02
+
 ### Added
 
 - A tab control prints its tabs with their names, and a slide control its dots. Thank you to [@rhaksw](https://github.com/rhaksw) (#143).
@@ -1633,7 +1635,8 @@ issue #1, among others:
   macOS and the web.
 - The builds are not code-signed.
 
-[Unreleased]: https://github.com/ripleyXLR8/basecraft/compare/v0.1.6...main
+[Unreleased]: https://github.com/ripleyXLR8/basecraft/compare/v0.1.7...main
+[0.1.7]: https://github.com/ripleyXLR8/basecraft/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/ripleyXLR8/basecraft/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/ripleyXLR8/basecraft/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/ripleyXLR8/basecraft/compare/v0.1.3...v0.1.4

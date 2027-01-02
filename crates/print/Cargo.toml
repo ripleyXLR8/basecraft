@@ -1,16 +1,16 @@
 [package]
 name = "print"
-version = "0.1.6"
+version = "0.1.7"
 description = "Preview mode pagination and PDF output for BaseCraft layouts"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-calc = { version = "0.1.6", path = "../calc" }
-engine = { version = "0.1.6", path = "../engine" }
-fmp12 = { version = "0.1.6", path = "../fmp12" }
-fmstore = { version = "0.1.6", path = "../fmstore" }
+calc = { version = "0.1.7", path = "../calc" }
+engine = { version = "0.1.7", path = "../engine" }
+fmp12 = { version = "0.1.7", path = "../fmp12" }
+fmstore = { version = "0.1.7", path = "../fmstore" }
 # Pictures (PNG, JPEG, BMP); already in the tree through eframe.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
 # Font metrics for embedded fonts; already in the tree through egui.

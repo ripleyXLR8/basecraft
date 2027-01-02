@@ -1,15 +1,15 @@
 [package]
 name = "remote"
-version = "0.1.6"
+version = "0.1.7"
 description = "FileMaker Data API client: hosted files for BaseCraft"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-calc = { version = "0.1.6", path = "../calc" }
-engine = { version = "0.1.6", path = "../engine" }
-fmp12 = { version = "0.1.6", path = "../fmp12" }
+calc = { version = "0.1.7", path = "../calc" }
+engine = { version = "0.1.7", path = "../engine" }
+fmp12 = { version = "0.1.7", path = "../fmp12" }
 serde_json = "1.0.154"
 
 # Native only: the web build has no sockets (see lib.rs).

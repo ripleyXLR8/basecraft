@@ -1,13 +1,13 @@
 [package]
 name = "engine"
-version = "0.1.6"
+version = "0.1.7"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-calc = { version = "0.1.6", path = "../calc" }
-fmp12 = { version = "0.1.6", path = "../fmp12" }
+calc = { version = "0.1.7", path = "../calc" }
+fmp12 = { version = "0.1.7", path = "../fmp12" }
 # Clean-room find, sort and found sets (FND-01/03/04/05).
 fmfind = { path = "../find" }
 fmlocale = { path = "../locale" }

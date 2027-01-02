@@ -1,6 +1,6 @@
 [package]
 name = "basecraft"
-version = "0.1.6"
+version = "0.1.7"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -24,19 +24,19 @@ assets = [
 ]
 
 [dependencies]
-calc = { version = "0.1.6", path = "../calc" }
+calc = { version = "0.1.7", path = "../calc" }
 eframe = "0.37"
-engine = { version = "0.1.6", path = "../engine" }
+engine = { version = "0.1.7", path = "../engine" }
 fmformula = { path = "../fmformula" }
-fmp12 = { version = "0.1.6", path = "../fmp12" }
-fmstore = { version = "0.1.6", path = "../fmstore" }
-print = { version = "0.1.6", path = "../print" }
+fmp12 = { version = "0.1.7", path = "../fmp12" }
+fmstore = { version = "0.1.7", path = "../fmstore" }
+print = { version = "0.1.7", path = "../print" }
 rfd = "0.18.0"
-script = { version = "0.1.6", path = "../script" }
+script = { version = "0.1.7", path = "../script" }
 
 # File › Open Remote… (FileMaker Data API); no sockets in the web build.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-remote = { version = "0.1.6", path = "../remote" }
+remote = { version = "0.1.7", path = "../remote" }
 
 # Web viewers: native child webviews (WebView2, WKWebView).
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
@@ -49,7 +49,7 @@ wry = { version = "0.58.2", default-features = false, features = ["os-webview"] 
 [target.'cfg(windows)'.dependencies]
 # Import Records › ODBC Data Source: Windows always has the driver manager
 # (odbc32); elsewhere build with `--features odbc` and unixODBC installed.
-engine = { version = "0.1.6", path = "../engine", features = ["odbc"] }
+engine = { version = "0.1.7", path = "../engine", features = ["odbc"] }
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 # IO-08: FileMaker's registered clipboard formats (`Mac-XM??`), as raw bytes.
 clipboard-win = "5.4.3"

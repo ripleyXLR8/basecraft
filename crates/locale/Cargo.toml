@@ -1,6 +1,6 @@
 [package]
 name = "fmlocale"
-version = "0.1.6"
+version = "0.1.7"
 edition.workspace = true
 license.workspace = true
 description = "Clean-room implementation of LOC-01 (file locale, system locale, Use System Formats state)"

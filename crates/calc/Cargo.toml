@@ -1,6 +1,6 @@
 [package]
 name = "calc"
-version = "0.1.6"
+version = "0.1.7"
 description = "FileMaker calculation language: lexer, parser and evaluator"
 edition.workspace = true
 license.workspace = true

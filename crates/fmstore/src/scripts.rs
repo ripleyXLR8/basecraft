@@ -2537,7 +2537,8 @@ pub(crate) fn put_flags(m: &mut Items, at: &[Key], k: u8, v: u64) {
 /// A value stored whole up to 1 000 bytes, else cut (LAY-02 v1.2 §2.1):
 /// `<at>/00` = the total length (4 bytes), then 1 000-byte pieces under
 /// `<at>/01`, `<at>/02`… (the last shorter). Used by the step list `04`,
-/// a layout's object block `07` and its parts' object lists `07`.
+/// a layout's object block `07`, its parts' object lists `07` and the runs
+/// of a layout's styled text.
 pub(crate) fn read_cut(m: &Items, at: &[Key]) -> Result<Option<Vec<u8>>, ScriptError> {
     let bad = |w| ScriptError::Malformed(w);
     if let Some(v) = get(m, at.to_vec()) {

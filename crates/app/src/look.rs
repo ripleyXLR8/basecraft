@@ -1653,11 +1653,15 @@ mod tests {
             let words = drawn(size, (mask::UNDERLINE, attr::WORD_UNDERLINE));
             assert_eq!(words.len(), if mac { 2 } else { 1 }, "{size}: {words:?}");
         }
-        // The line through a text grows with it on macOS.
+        // The line through a text grows with it on macOS. Elsewhere its middle
+        // is 5 points above the baseline, or 10, and half a pixel goes down.
         let strike = [12, 24].map(|size| drawn(size, (mask::STRIKE, attr::STRIKE)));
-        assert_eq!(strike[0], [(-6.0, -5.0, true)]);
-        let large = if mac { (-10.0, -8.0) } else { (-11.0, -10.0) };
-        assert_eq!(strike[1], [(large.0, large.1, true)]);
+        let places = if mac {
+            [(-6.0, -5.0), (-10.0, -8.0)]
+        } else {
+            [(-5.0, -4.0), (-10.0, -9.0)]
+        };
+        assert_eq!(strike, places.map(|(top, bottom)| [(top, bottom, true)]));
         // The bundled font's ascent and descent: 11.2 and 2.3 points of 12.
         let color = drawn(12, (mask::HIGHLIGHT, attr::HIGHLIGHT));
         assert_eq!(color, [(-11.0, 2.0, true)]);

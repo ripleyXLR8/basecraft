@@ -955,17 +955,17 @@ pub(crate) fn kv_entry(path: &[u32], key: u32, data: Vec<u8>) -> Entry {
     kv(spelled(path), key, data)
 }
 
-/// A text object's text (FORMAT.md §10): node key 1, or the `.[1]` node
+/// A text object's text (FORMAT.md §10): node key `key` (1), or the `.[1]` node
 /// when it holds merge references or style runs: key 0 = byte length,
 /// character count and 4 (+ 1 with character runs, + 2 with paragraph
 /// runs), keys 1… = the text in pieces of [`INLINE_MAX`], `.[1].[255]` = the
 /// runs.
-fn text_entries(node: &[u32], t: &str, runs: &[(u32, Vec<u8>)]) -> Vec<Entry> {
+fn text_entries(node: &[u32], key: u32, t: &str, runs: &[(u32, Vec<u8>)]) -> Vec<Entry> {
     let enc = encode_text(t);
     if runs.is_empty() && !t.contains('\u{1}') && enc.len() <= INLINE_MAX {
-        return vec![kv_entry(node, 1, enc)];
+        return vec![kv_entry(node, key, enc)];
     }
-    let p: Vec<u32> = node.iter().copied().chain([1]).collect();
+    let p: Vec<u32> = node.iter().copied().chain([key]).collect();
     let flags = 4 + runs.iter().map(|r| r.0).sum::<u32>();
     let k0 = [enc.len() as u32, t.encode_utf16().count() as u32, flags]
         .iter()
@@ -1160,8 +1160,8 @@ fn condition_entries(
         let i = 128 + i as u32;
         let p = [4, 5, l, 5, o.id as u32, 138, i];
         out.push(marker(&p));
-        out.push(kv_entry(&p, 1, encode_text(&c.value1)));
-        out.push(kv_entry(&p, 6, encode_text(&c.value2)));
+        out.extend(text_entries(&p, 1, &c.value1, &[]));
+        out.extend(text_entries(&p, 6, &c.value2, &[]));
         out.push(kv_entry(&p, 13, c.format.clone()));
         if let Some(t) = &c.calc {
             out.extend(calc(o.id, &[138, i, 5], t)?);
@@ -1776,7 +1776,7 @@ fn save_forms(
             {
                 match store_text(t, &n.text_runs) {
                     Some(styled) => texts.push((l, n.id as u32, t.clone(), styled)),
-                    None => add.extend(text_entries(&node(n.id), t, &n.text_runs)),
+                    None => add.extend(text_entries(&node(n.id), 1, t, &n.text_runs)),
                 }
                 if n.kind == 12 {
                     add.extend(calc_entries(n.id, &[2], &text_literal_tokens(t))?);
@@ -1892,9 +1892,15 @@ fn save_forms(
         // LAY-04 v1.4 §2.9, v1.6 §2.11: keys `21` (33) and `17` (23), the
         // theme changes and style names held by the layout, inline or as
         // a long value `[L].[33]` (as key 7); emptied to length 0.
+        // LAY-14 §2.5: the guides, key `16` (22), in the same way.
         for (k, was, out) in [
             (33, &old.styles_raw, &new.styles_raw),
             (23, &old.names_raw, &new.names_raw),
+            (
+                0x16,
+                &ly::encode_guides(&old.guides),
+                &ly::encode_guides(&new.guides),
+            ),
         ] {
             if was == out {
                 continue;
@@ -1904,16 +1910,7 @@ fn save_forms(
                 (Some([4, 5, x, key, ..]), _) => (*x, *key) != (l, k),
                 _ => true,
             });
-            if out.len() <= INLINE_MAX {
-                add.push(kv_entry(&lp, k, out.clone()));
-            } else {
-                let p = [4, 5, l, k];
-                add.push(marker(&p));
-                add.push(kv_entry(&p, 0, (out.len() as u32).to_be_bytes().to_vec()));
-                for (i, c) in out.chunks(INLINE_MAX).enumerate() {
-                    add.push(kv_entry(&p, i as u32 + 1, c.to_vec()));
-                }
-            }
+            add.extend(cut_entries(&lp, k, out.clone()));
         }
 
         // Header (key 2 of the layout and of its catalog entry): table
@@ -1936,15 +1933,6 @@ fn save_forms(
                 e.item = write::encode(&Item::Kv {
                     key,
                     data: v.to_be_bytes().to_vec(),
-                });
-                continue;
-            }
-            // LAY-14 §2.5: the guides, key `16` (hex) of the entry.
-            if header && key == 0x16 && old.guides != new.guides {
-                seen.insert((true, key));
-                e.item = write::encode(&Item::Kv {
-                    key,
-                    data: ly::encode_guides(&new.guides),
                 });
                 continue;
             }
@@ -1984,9 +1972,6 @@ fn save_forms(
                 key: 2,
                 data: m.encode(),
             });
-        }
-        if old.guides != new.guides && !seen.contains(&(true, 0x16)) {
-            add.push(kv_entry(&lp, 0x16, ly::encode_guides(&new.guides)));
         }
         // FileMaker writes key 240 of a layout only once it is not 0.
         for (header, key, v) in [
@@ -2597,6 +2582,44 @@ mod tests {
         let ls = crate::layouts::layouts(f).unwrap();
         let l = ls.iter().find(|l| l.id == layout).unwrap();
         l.objects.iter().map(|o| o.id).collect()
+    }
+
+    /// The guides of a layout and the values of a condition, over 1 000
+    /// bytes, are stored in pieces and read back; no value of the layout is
+    /// longer.
+    #[test]
+    fn long_guides_and_condition_values_are_cut() {
+        use crate::layouts::{Guide, layouts};
+        let blank = include_bytes!("../assets/blank.fmp12").to_vec();
+        let file = File::from_bytes(blank).unwrap();
+        let mut ls = layouts(&file).unwrap();
+        let guides: Vec<_> = (0..100)
+            .map(|i| Guide {
+                vertical: i % 2 == 0,
+                at: f64::from(i),
+            })
+            .collect();
+        ls[0].guides = guides.clone();
+        let file = File::from_bytes(save_layouts(&file, &ls).unwrap()).unwrap();
+        let mut ls = layouts(&file).unwrap();
+        assert_eq!(ls[0].guides, guides);
+        let long = (write::entries(&file).unwrap().iter())
+            .filter_map(|e| entry_kv(e).map(|(_, d)| d.len()))
+            .max();
+        assert_eq!(long, Some(INLINE_MAX));
+        ls[0].guides.clear();
+        let file = File::from_bytes(save_layouts(&file, &ls).unwrap()).unwrap();
+        assert_eq!(layouts(&file).unwrap()[0].guides, []);
+
+        let value = "a".repeat(1500);
+        let cut: Vec<_> = (text_entries(&[4, 5, 1], 6, &value, &[]).iter())
+            .filter_map(|e| entry_kv(e).map(|(k, d)| (ipath(e), k, d.len())))
+            .collect();
+        let at = Some(vec![4, 5, 1, 6]);
+        assert_eq!(
+            cut,
+            [(at.clone(), 0, 12), (at.clone(), 1, 1000), (at, 2, 500)]
+        );
     }
 
     /// A text with paragraph runs, over 1 000 bytes, is stored in pieces, as

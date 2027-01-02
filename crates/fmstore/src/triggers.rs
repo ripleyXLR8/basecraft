@@ -25,9 +25,9 @@
 use std::collections::BTreeMap;
 
 use crate::layouts::{edit_layout, entry_path, knum, objects_of};
-use crate::scripts::{Calc, ScriptError};
+use crate::scripts::{Calc, ScriptError, read_cut, write_cut};
 use crate::stream::{FileError, Key};
-use crate::tables::{Author, Items, TableError, get, items, join, marker, remove_under};
+use crate::tables::{Author, Items, TableError, items, join, marker, remove_under};
 use crate::tree::ItemKey;
 use crate::update::Layout as Storage;
 
@@ -148,9 +148,10 @@ fn read_at(m: &Items, at: &[Key]) -> Vec<Trigger> {
         })
         .filter_map(|(k, v)| {
             let p = join(&k.full[..=e.len()], &[&[PARAM]]);
-            let param = get(m, join(&p, &[&[0x06]])).map(|exec| Calc {
-                source: get(m, join(&p, &[&[0x05]])).cloned().unwrap_or_default(),
-                exec: exec.clone(),
+            let form = |k: u8| read_cut(m, &join(&p, &[&[k]])).ok().flatten();
+            let param = form(0x06).map(|exec| Calc {
+                source: form(0x05).unwrap_or_default(),
+                exec,
             });
             Trigger::decode(v, param)
         })
@@ -177,16 +178,27 @@ fn write_at(m: &mut Items, at: &[Key], triggers: &[Trigger]) -> Result<(), Scrip
         if let Some(c) = &t.param {
             let p = join(&te, &[&[PARAM]]);
             marker(m, &p);
-            for (k, v) in [
-                (0x04, vec![0x01, 0x00]),
-                (0x05, c.source.clone()),
-                (0x06, c.exec.clone()),
-            ] {
-                m.insert(ItemKey::value(join(&p, &[&[k]])), v);
-            }
+            m.insert(ItemKey::value(join(&p, &[&[0x04]])), vec![0x01, 0x00]);
+            write_cut(m, &join(&p, &[&[0x05]]), &c.source)?;
+            write_cut(m, &join(&p, &[&[0x06]]), &c.exec)?;
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_long_parameter_is_cut() {
+    let calc = |n| Calc {
+        source: vec![7; n],
+        exec: vec![9; n + 1],
+    };
+    for n in [10, 1000, 2500] {
+        let t = [Trigger::new(ON_LAYOUT_ENTER, 1, Some(calc(n)))];
+        let mut m = Items::new();
+        write_at(&mut m, &[vec![1]], &t).unwrap();
+        assert_eq!(read_at(&m, &[vec![1]]), t);
+        assert!(m.values().all(|v| v.len() <= 1000));
+    }
 }
 
 /// Triggers by (layout, object); object `None` is the layout's own.

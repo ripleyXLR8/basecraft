@@ -1401,7 +1401,8 @@ pub fn paragraph_aligns(text: &str, runs: &[(usize, u8)]) -> Vec<u8> {
 /// parameters and the style changes the layout holds.
 #[derive(Default)]
 struct Extra {
-    /// Keys 33 and 23, inline (part 0) or as a long value `[33]`, `[23]`
+    /// Keys 33, 23 and 22 (the guides, LAY-14 §2.5: key `16` in hex),
+    /// inline (part 0) or as a long value `[33]`, `[23]`, `[22]`
     /// (parts 1…), by (key, part).
     held: BTreeMap<(u32, u32), Vec<u8>>,
     /// Text with style runs: `.[1]` keys 1…, its pieces as stored, whose
@@ -1416,8 +1417,6 @@ struct Extra {
     calcs: BTreeMap<(u32, u32, u32), Vec<u8>>,
     /// Button step parameters: `[4].[5].[L].[5].[obj].[17]`.
     actions: BTreeMap<u32, crate::scripts::RawParams>,
-    /// LAY-14 §2.5: key `16` (hex), the guides.
-    guides: Vec<Guide>,
 }
 
 fn extras(file: &File) -> Result<BTreeMap<u32, Extra>, Error> {
@@ -1433,18 +1432,15 @@ fn extras(file: &File) -> Result<BTreeMap<u32, Extra>, Error> {
             }
             let Chunk::Kv { key, data } = c else { return };
             match p.as_slice() {
-                [4, 5, l] if matches!(key, 23 | 33) => {
+                [4, 5, l] if matches!(key, 0x16 | 23 | 33) => {
                     let held = &mut raw.entry(*l).or_default().held;
                     held.insert((*key, 0), data.to_vec());
                 }
                 // Too long to be inline: `[L].[33]`, key 0 its length,
                 // keys 1… its parts in order (as the theme's `[22]`).
-                [4, 5, l, k @ (23 | 33)] if *key >= 1 => {
+                [4, 5, l, k @ (0x16 | 23 | 33)] if *key >= 1 => {
                     let held = &mut raw.entry(*l).or_default().held;
                     held.insert((*k, *key), data.to_vec());
-                }
-                [4, 5, l] if *key == 0x16 => {
-                    raw.entry(*l).or_default().guides = decode_guides(data).unwrap_or_default();
                 }
                 [4, 5, l, 5, obj, 1] if *key >= 1 => {
                     let texts = &mut raw.entry(*l).or_default().texts;
@@ -1843,7 +1839,7 @@ pub fn layouts(file: &File) -> Result<Vec<Layout>, Error> {
             theme: e.theme.unwrap_or(0),
             style_raw: header.bytes(5).unwrap_or_default().to_vec(),
             css_raw: header.bytes(7).unwrap_or_default().to_vec(),
-            guides: x.as_ref().map(|x| x.guides.clone()).unwrap_or_default(),
+            guides: decode_guides(&held(0x16)).unwrap_or_default(),
             styles_raw: held(33),
             names_raw: held(23),
             parts: e

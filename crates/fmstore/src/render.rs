@@ -506,8 +506,16 @@ fn draw_object(
             break;
         }
         let base = first + fi * pitch;
+        // In a text object that does not wrap, FileMaker Pro 26.0.1 counts
+        // the spaces at the end of a line.
+        let end = line.iter().rev().take_while(|x| st.one_line && x.1 == ' ');
+        let spaces = end.filter_map(|x| block.runs.get(x.0)).map(|r| adv(r, ' '));
         let mut b = TextBlock {
-            bounds: Bounds { top: 0.0, ..area },
+            bounds: Bounds {
+                top: 0.0,
+                right: area.right - spaces.sum::<f64>(),
+                ..area
+            },
             runs: by_font(&run, line.iter().map(|x| x.1), fonts),
             align: st.align,
             wrap: false,

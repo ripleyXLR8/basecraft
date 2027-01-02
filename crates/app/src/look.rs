@@ -574,7 +574,10 @@ impl Look {
         f: impl Fn(&str) -> String,
     ) {
         let plain = runs.is_empty() && aligns.iter().all(|a| *a == 0) && self.simple();
-        if plain && !wrap && !text.contains('\t') {
+        // egui leaves the last spaces of an aligned line out.
+        let ends = |line: &str| self.align != 0 && line.ends_with(' ');
+        let own = text.contains('\t') || text.split(['\r', '\n']).any(ends);
+        if plain && !wrap && !own {
             let text = fmp12::layouts::filled(text, f);
             return self.paint_text_in(painter, r, clip, &text);
         }
@@ -1470,6 +1473,69 @@ mod tests {
             }
         }
         assert!(after_hyphens > 0);
+    }
+
+    /// In a text object that does not wrap, the spaces at the end of a line
+    /// count where it is aligned right or centred, and a line break after them
+    /// adds nothing (FileMaker Pro 26.0.1 on a Mac). They do not count in
+    /// other text objects, in fields and in labels.
+    #[test]
+    fn a_texts_last_spaces_count() {
+        use fmp12::layouts::{LayoutObject, kind};
+        use fmstore::styled::{CharStyle, encode_runs, mask};
+        let r = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(200.0, 90.0));
+        let red = CharStyle::new(mask::COLOR, 0, 0, 0, [200, 0, 0, 255]).0;
+        for align in 0..3 {
+            let lk = Look {
+                font_size: 24.0,
+                valign: 0,
+                align,
+                ..Look::default()
+            };
+            let width = |s: &str| crate::display::one_line_width(&lk, s) as f32;
+            let space = width("a b") - width("ab");
+            assert!(space > 4.0);
+            let object = |flags: Option<u64>, text: &str| LayoutObject {
+                kind: if flags.is_some() {
+                    kind::TEXT
+                } else {
+                    kind::FIELD
+                },
+                text: Some(text.into()),
+                text_flags: flags,
+                ..Default::default()
+            };
+            // Where the first line begins in Browse mode, in Layout mode and
+            // in red.
+            let begin = |o: &LayoutObject| {
+                let mut in_red = o.clone();
+                in_red.text_runs = vec![(1, encode_runs(&[(0, red)]))];
+                [
+                    lines_of(|p| crate::draw_text(p, o, &lk, r, str::to_string))[0].1,
+                    lines_of(|p| lk.paint_styled(p, r, o, str::to_string))[0].1,
+                    lines_of(|p| crate::draw_text(p, &in_red, &lk, r, str::to_string))[0].1,
+                ]
+            };
+            for (text, spaces) in [("abc ", 1.0), ("abc  ", 2.0), ("abc  \rde", 2.0)] {
+                for (flags, count) in [(Some(0), 1.0), (Some(2), 0.0), (Some(8), 0.0)] {
+                    let without = begin(&object(flags, "abc"));
+                    let with = begin(&object(flags, text));
+                    let want = count * spaces * space * [0.0, 0.5, 1.0][align as usize];
+                    for (a, b) in with.iter().zip(without) {
+                        assert!(
+                            (b - a - want).abs() <= 1.0,
+                            "{text:?}, {flags:?}, {align}: {with:?} {without:?} {want}"
+                        );
+                    }
+                }
+                let field = object(None, text);
+                let value =
+                    |s| lines_of(|p| crate::display::draw(p, &field, &lk, r, Some(s), false))[0].1;
+                let label = |s| lines_of(|p| lk.paint_label(p, r, s))[0].1;
+                assert!((value(text) - value("abc")).abs() <= 1.0, "{text:?}");
+                assert!((label(text) - label("abc")).abs() <= 1.0, "{text:?}");
+            }
+        }
     }
 
     /// What follows a tab stands at the next half inch from the start of its
